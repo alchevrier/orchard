@@ -29,9 +29,15 @@ import com.orchard.backend.workspace.ConversationCommandReference
 import com.orchard.backend.workspace.DefinitionProposalContent
 import com.orchard.backend.workspace.MESSAGE_DEFINITION_COLLABORATION
 import com.orchard.backend.workspace.DefinitionStepContext
+import com.orchard.backend.workspace.GRADLE_ROOT_BUILD_PATH
+import com.orchard.backend.workspace.GRADLE_SETTINGS_PATH
+import com.orchard.backend.workspace.GreenfieldFileAction
+import com.orchard.backend.workspace.GreenfieldFileOperation
+import com.orchard.backend.workspace.MAX_GREENFIELD_FILES
 import com.orchard.backend.workspace.ModelExecutionObservationDraft
 import com.orchard.backend.workspace.WorkspaceSnapshot
 import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.gradleModuleProjects
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -164,19 +170,31 @@ class DefinitionIntelligenceService(
         }
     }
 
-    suspend fun propose(workItemId: Int, conversationCommand: ConversationCommandReference? = null): ProposalGenerationResult {
+    suspend fun propose(
+        workItemId: Int,
+        conversationCommand: ConversationCommandReference? = null,
+        originalRequirement: String? = null,
+    ): ProposalGenerationResult {
         val mutex = workItemMutexes.computeIfAbsent(workItemId) { Mutex() }
         if (!mutex.tryLock()) return result(ProposalGenerationStatus.BUSY)
         return try {
-            generate(workItemId, conversationCommand)
+            generate(workItemId, conversationCommand, originalRequirement)
         } finally {
             mutex.unlock()
         }
     }
 
-    private suspend fun generate(workItemId: Int, conversationCommand: ConversationCommandReference?): ProposalGenerationResult {
+    private suspend fun generate(
+        workItemId: Int,
+        conversationCommand: ConversationCommandReference?,
+        originalRequirement: String?,
+    ): ProposalGenerationResult {
         val context = workspace.definitionStepContext(workItemId)
             ?: return result(ProposalGenerationStatus.WORK_ITEM_NOT_FOUND)
+        val greenfield = originalRequirement?.let {
+            workspace.greenfieldPlanningContext(workItemId)
+                ?: return result(ProposalGenerationStatus.INVALID_OUTPUT, "The greenfield planning basis is unavailable.")
+        }
         val step = context.systemWorkflow.stepDefinitions.single()
         val defaultProfile = runCatching {
             DefaultModelExecutionProfiles.resolve(requireNotNull(step.modelExecutionProfileId))
@@ -218,8 +236,31 @@ class DefinitionIntelligenceService(
             requiredOutputSchema = "work-definition-proposal-v2",
             context = context,
         )
-        val envelopeJson = json.encodeToString(envelope)
-        val prompt = "$systemPrompt\n\nAuthoritative workflow step envelope:\n$envelopeJson"
+        val envelopeJson = if (greenfield == null) json.encodeToString(envelope) else json.encodeToString(
+            GreenfieldPlanningEnvelope(
+                requireNotNull(originalRequirement), greenfield.genesis, greenfield.definition,
+                greenfield.basis, greenfield.trackedPaths.sorted(), greenfield.editablePaths,
+            ),
+        )
+        val moduleRequirement = greenfield?.genesis?.blueprint?.gradleModuleProjects().orEmpty()
+            .takeIf { it.isNotEmpty() }?.let {
+                "Include $GRADLE_SETTINGS_PATH and make its purpose register Gradle project paths ${it.joinToString()}. " +
+                    "Plan build wiring for each subproject that owns sources: include its own build script or include " +
+                    "$GRADLE_ROOT_BUILD_PATH with the purpose of configuring that subproject, not the root project. " +
+                    "Place tests under their owning subproject and plan for the admitted Gradle checks to execute them."
+            }.orEmpty()
+        val prompt = if (greenfield == null) "$systemPrompt\n\nAuthoritative workflow step envelope:\n$envelopeJson" else """
+            Plan one coherent first implementation of the original requirement using the admitted Genesis and verification commands below.
+            Return only {"files":[{"path":"exact/relative/name.ext","purpose":"what this file must implement or verify"}]}.
+            Use 1 to $MAX_GREENFIELD_FILES exact files, enough for the runnable implementation and all requested tests in a single change.
+            For an existing file, choose only one of editablePaths. Orchard decides whether to create or modify each file from the scaffold.
+            Do not include file contents, shell commands, glob paths, or metadata.
+            Allocate unit and integration test files when required. Include the build wiring necessary for the admitted commands to execute them,
+            not just report success. Keep the admitted module layout, behavior, decisions, and verification commands.
+            $moduleRequirement
+
+            $envelopeJson
+        """.trimIndent()
         val estimatedInputTokens = estimateModelTokens(prompt)
         if (estimatedInputTokens > profile.inputBudgetTokens) {
             return result(ProposalGenerationStatus.CONTEXT_BUDGET_EXCEEDED)
@@ -235,7 +276,11 @@ class DefinitionIntelligenceService(
         val startedAt = System.nanoTime()
         val generation = try {
             lease.use {
-                modelProvider.executeWorkDefinition(
+                if (greenfield != null) modelProvider.executeGreenfieldFilePlan(
+                    prompt,
+                    profile.outputBudgetTokens,
+                    profile.inputBudgetTokens + profile.outputBudgetTokens,
+                ) else modelProvider.executeWorkDefinition(
                     prompt,
                     profile.outputBudgetTokens,
                     profile.inputBudgetTokens + profile.outputBudgetTokens,
@@ -255,7 +300,7 @@ class DefinitionIntelligenceService(
                 resourceAdmission = admission.evidence,
             )
             throw exception
-        } catch (_: Exception) {
+        } catch (error: Exception) {
             val recorded = recordExecution(
                 profile,
                 binding,
@@ -269,12 +314,28 @@ class DefinitionIntelligenceService(
                 resourceAdmission = admission.evidence,
             ) ?: return result(ProposalGenerationStatus.STORAGE_UNAVAILABLE)
             check(recorded.outputHash == null)
-            return result(ProposalGenerationStatus.MODEL_UNAVAILABLE)
+            return result(ProposalGenerationStatus.MODEL_UNAVAILABLE,
+                "Provider execution for ${binding.bindingId} did not complete (${error.javaClass.simpleName}).")
         }
         val outputWithinBudget = generation.promptTokens <= profile.inputBudgetTokens &&
             generation.completionTokens <= profile.outputBudgetTokens
         val decoded = if (outputWithinBudget) {
-            runCatching { strictOutputJson.decodeFromString<DefinitionProposalOutput>(generation.text) }
+            runCatching {
+                if (greenfield == null) strictOutputJson.decodeFromString<DefinitionProposalOutput>(generation.text)
+                else {
+                    val files = Json.decodeFromString<GreenfieldFilePlanOutput>(generation.text).files.map { file ->
+                        GreenfieldFileOperation(
+                            file.path,
+                            if (file.path in greenfield.editablePaths) GreenfieldFileAction.MODIFY else GreenfieldFileAction.CREATE,
+                            file.purpose,
+                        )
+                    }
+                    val definition = greenfield.definitionFor(files)
+                    val diagnostic = greenfield.diagnostic(requireNotNull(definition.greenfieldDelivery))
+                    require(diagnostic == null) { requireNotNull(diagnostic) }
+                    DefinitionProposalOutput(definition)
+                }
+            }
         } else null
         val output = decoded?.getOrNull()
         val execution = recordExecution(
@@ -330,7 +391,7 @@ class DefinitionIntelligenceService(
             DefinitionCollaborationStatus.PROPOSAL_NOT_FOUND,
             DefinitionCollaborationStatus.INVALID_RECORD -> result(
                 ProposalGenerationStatus.INVALID_OUTPUT,
-                "Definition JSON decoded but failed semantic validation.",
+                recorded.diagnostic.ifBlank { "Definition JSON decoded but failed semantic validation." },
             )
         }
     }
@@ -391,6 +452,22 @@ class DefinitionIntelligenceService(
         }
     }
 }
+
+@Serializable
+internal data class GreenfieldFilePlanOutput(val files: List<GreenfieldFileIntent>)
+
+@Serializable
+internal data class GreenfieldFileIntent(val path: String, val purpose: String)
+
+@Serializable
+private data class GreenfieldPlanningEnvelope(
+    val originalRequirement: String,
+    val admittedGenesis: com.orchard.backend.workspace.ProjectGenesisRevision,
+    val admittedDefinition: com.orchard.backend.workspace.WorkDefinitionSubmission,
+    val basis: com.orchard.backend.workspace.GreenfieldDeliveryBasis,
+    val trackedPaths: List<String>,
+    val editablePaths: List<String>,
+)
 
 @Serializable
 private data class DefinitionWorkflowStepEnvelope(

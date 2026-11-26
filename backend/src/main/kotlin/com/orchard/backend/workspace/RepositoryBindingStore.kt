@@ -41,6 +41,7 @@ interface RepositoryBindingStore {
     fun bind(projectId: Int, requestedPath: String)
     fun views(projectIds: Set<Int>): Map<Int, RepositoryView>
     fun resolveHead(projectId: Int): RepositoryHead?
+    fun trackedPaths(head: RepositoryHead): Set<String>? = null
     fun validateRevision(projectId: Int, baseRevision: String, targetRevision: String): RevisionValidation? = null
     fun promoteLocal(
         projectId: Int,
@@ -72,6 +73,12 @@ class FileRepositoryBindingStore(private val directory: Path) : RepositoryBindin
     private val bindingPath = directory.resolve("repository-bindings.json")
     private val json = Json { encodeDefaults = true; prettyPrint = true }
     private var bindings = load()
+
+    override fun trackedPaths(head: RepositoryHead): Set<String>? {
+        if (!head.commitHash.matches(GIT_HASH)) return null
+        val result = runGit(Path.of(head.path), "ls-tree", "-r", "-z", "--name-only", head.commitHash)
+        return result.output.split('\u0000').filter(String::isNotEmpty).toSet().takeIf { result.exitCode == 0 }
+    }
 
     @Synchronized
     override fun bind(projectId: Int, requestedPath: String) {

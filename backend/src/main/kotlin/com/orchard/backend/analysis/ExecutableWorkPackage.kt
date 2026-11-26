@@ -156,10 +156,22 @@ fun compileExecutableWorkPackage(
     repositoryRevision: String = plan.baseRevision,
     restrictedPaths: Set<String> = emptySet(),
 ): ExecutableWorkPackage {
+    val greenfield = definition.definition.greenfieldDelivery != null
+    if (greenfield) require(plan.matchesGreenfieldDelivery(definition)) {
+        "The execution plan differs from the admitted initial file set."
+    }
     val sourceOperations = plan.content.operations
         .filter { it.action != PLAN_OPERATION_VERIFY }
         .filter { restrictedPaths.isEmpty() || it.path in restrictedPaths }
-        .take(MAX_SOURCE_OPERATIONS_PER_WORK_PACKAGE)
+        .let { if (greenfield) it else it.take(MAX_SOURCE_OPERATIONS_PER_WORK_PACKAGE) }
+    if (greenfield) {
+        require(repositoryRevision == plan.baseRevision) { "The initial file set requires its pinned scaffold revision." }
+        val citations = plan.content.evidence.associateBy { it.path }
+        val sources = repositoryContext.files.associateBy { it.path }
+        require(sourceOperations.filter { it.action == PLAN_OPERATION_MODIFY }.all {
+            citations[it.path]?.contentHash?.let { hash -> hash == sources[it.path]?.contentHash } == true
+        }) { "An initial MODIFY operation lacks exact pinned scaffold bytes." }
+    }
     val likelyPaths = sourceOperations.map { it.path }.distinct().sorted()
     val evidencePaths = plan.content.evidence
         .filter { restrictedPaths.isEmpty() || it.path in likelyPaths }

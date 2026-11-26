@@ -1,7 +1,25 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.agent.BoundedCodingToolBatch
+import com.orchard.backend.agent.BoundedCodingToolOperation
+import com.orchard.backend.agent.CodingWorkerService
+import com.orchard.backend.agent.CodingWorkerTickStatus
+import com.orchard.backend.agent.DefinitionIntelligenceService
 import com.orchard.backend.agent.GenesisIntelligenceService
 import com.orchard.backend.agent.GenesisProposalOutput
+import com.orchard.backend.agent.GreenfieldFileIntent
+import com.orchard.backend.agent.GreenfieldFilePlanOutput
+import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.analysis.FileRepositoryIntelligenceGraphStore
+import com.orchard.backend.analysis.FileRepositoryIntelligenceLifecycleStore
+import com.orchard.backend.analysis.RepositoryAnalysisService
+import com.orchard.backend.analysis.RepositoryAnalysisTickStatus
+import com.orchard.backend.analysis.RepositoryIntelligenceCoordinateAdmission
+import com.orchard.backend.analysis.RepositoryIntelligenceImporter
+import com.orchard.backend.analysis.RepositoryIntelligenceRunEnsureStatus
+import com.orchard.backend.analysis.RepositoryIntelligenceService
+import com.orchard.backend.analysis.compileExecutableWorkPackage
+import com.orchard.backend.analysis.verifyExecutableWorkPackage
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.company.CompanyCircuitService
 import com.orchard.backend.company.CompanyControlService
@@ -11,6 +29,7 @@ import com.orchard.backend.vector.ModelGeneration
 import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.ModelBindingProfile
 import com.orchard.backend.vector.MODEL_CAPABILITY_STRICT_JSON
+import com.orchard.backend.vector.MODEL_INPUT_FORMAT_GPT_OSS_HARMONY
 import com.orchard.backend.workspace.ACTION_CREATE
 import com.orchard.backend.workspace.ArchitectureComponent
 import com.orchard.backend.workspace.ArchitectureDecision
@@ -18,9 +37,18 @@ import com.orchard.backend.workspace.DEFAULT_DELIVERY_WORKFLOW_ID
 import com.orchard.backend.workspace.ENTITY_EPIC
 import com.orchard.backend.workspace.ENTITY_PROJECT
 import com.orchard.backend.workspace.ExperienceContract
+import com.orchard.backend.workspace.FileCircuitDispatchStore
+import com.orchard.backend.workspace.FileDefinitionCollaborationStore
+import com.orchard.backend.workspace.FileDesignGovernanceStore
+import com.orchard.backend.workspace.FileModelExperienceStore
 import com.orchard.backend.workspace.FileProjectGenesisStore
 import com.orchard.backend.workspace.FileRepositoryBindingStore
+import com.orchard.backend.workspace.FileStagedDeliveryPlanStore
+import com.orchard.backend.workspace.FileWorkDefinitionStore
+import com.orchard.backend.workspace.FileWorkflowMemoryStore
 import com.orchard.backend.workspace.FileWorkspaceRepository
+import com.orchard.backend.workspace.GreenfieldFileAction
+import com.orchard.backend.workspace.GreenfieldFileOperation
 import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.ProjectGenesisSubmission
 import com.orchard.backend.workspace.RepositoryBlueprint
@@ -35,18 +63,194 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class ProjectSetupWorkflowTest {
+    @Test
+    fun `production coordinates resume the same pending dispatch and compile the entire initial work package`() = runTest {
+        Fixture(graphAdmission = true, gradleModule = "app").use { fixture ->
+            repeat(7) { fixture.advance() }
+            val before = fixture.workspace.snapshot(MESSAGE_READY)
+            val dispatch = before.circuitDispatches.single().dispatch
+            assertTrue(before.workflowRuns.isEmpty())
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+            assertTrue(fixture.state().diagnostic.contains("exact repository coordinates"))
+
+            val proposal = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, proposal.status, proposal.diagnostic)
+            val command = requireNotNull(proposal.projection).commands.last().proposal
+            fixture.reload()
+            val pending = fixture.state()
+            assertEquals(ProjectSetupStatus.AWAITING_ADMISSION, pending.status)
+            assertEquals(command.commandId, pending.commandId)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+            val unadmitted = fixture.workspace.snapshot(MESSAGE_READY).definitionProposals.last().proposal
+            val wrongHash = fixture.workspace.acceptDefinitionProposal(unadmitted.proposalId, expectedProposalHash = "wrong")
+            assertTrue("exact work-definition proposal hash" in wrongHash.diagnostic, wrongHash.diagnostic)
+            val admitted = fixture.conductor.admitCommand(command.commandId, AdmitConversationCommandRequest(command.hash))
+            assertEquals(ConversationOperationStatus.RECORDED, admitted.status, admitted.diagnostic)
+            fixture.reload()
+            val after = fixture.workspace.snapshot(MESSAGE_READY)
+            val run = after.workflowRuns.single()
+            assertEquals(dispatch, after.circuitDispatches.single().dispatch)
+            assertEquals(dispatch.dispatchId, run.context.circuitDispatchId)
+            assertEquals(before.stagedPlans.map { it.plan }, after.stagedPlans.map { it.plan })
+            assertEquals(before.repositories, after.repositories)
+            assertEquals(ProjectSetupStatus.HANDED_OFF, fixture.state().status)
+            assertEquals(1, fixture.model.filePlanCalls)
+
+            val intelligence = RepositoryIntelligenceService(fixture.workspace, fixture.importer).ensure(run.runId)
+            assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.status, intelligence.message)
+            val analysis = RepositoryAnalysisService(fixture.workspace, emptyList(), repositoryIntelligenceImporter = fixture.importer)
+            val result = analysis.tick(run.runId)
+            assertEquals(RepositoryAnalysisTickStatus.PLAN_CREATED, result.status, result.diagnostic)
+            val plan = requireNotNull(result.plan)
+            assertEquals(plan, analysis.currentPlan(run.runId))
+            assertEquals(RepositoryAnalysisTickStatus.IDLE, analysis.tick(run.runId).status)
+            assertEquals(fixture.model.initialFiles.map { it.path }, plan.content.operations.map { it.path })
+            assertEquals("MODIFY", plan.content.operations.single { it.path == "build.gradle.kts" }.action)
+            val createPaths = fixture.model.initialFiles.filter { it.action == GreenfieldFileAction.CREATE }.map { it.path }
+            assertTrue(plan.content.evidence.none { it.path in createPaths })
+            val reservation = requireNotNull(run.context.workspaceReservation)
+            val definition = requireNotNull(run.workDefinition)
+            val context = LocalCodingWorkspaceGateway().collectIntelligenceContext(
+                reservation.path, reservation.baseRevision, plan.content.evidence.map { it.path },
+            )
+            val workPackage = compileExecutableWorkPackage(1, 1, definition, plan, context)
+            assertEquals(createPaths.sorted(), workPackage.ownership.createPaths)
+            assertEquals(fixture.model.initialFiles.map { it.path }.sorted(), workPackage.ownership.requiredImplementationPaths)
+            assertEquals(listOf("./gradlew test --no-daemon"), workPackage.checks.map { it.command })
+            assertTrue(verifyExecutableWorkPackage(workPackage).adequate)
+            assertFailsWith<IllegalArgumentException> {
+                compileExecutableWorkPackage(1, 1, definition, plan, context.copy(files = emptyList()))
+            }
+
+            var codingEnvelope: JsonObject? = null
+            val coder = object : ModelProvider by fixture.model {
+                override fun bindingProfile() = fixture.model.bindingProfile().let {
+                    it.copy(model = "gpt-oss:120b", configuration = it.configuration + mapOf(
+                        "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
+                    ))
+                }
+
+                override suspend fun executeGreenfieldCodingPatch(
+                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>,
+                ): ModelGeneration {
+                    assertEquals(fixture.model.initialFiles.map { it.path }.toSet(), requiredPaths)
+                    assertTrue(createPaths.all { "CREATE $it:" in prompt })
+                    assertTrue("MODIFY settings.gradle.kts: Configure Gradle. Register :app as Gradle subprojects" in prompt)
+                    val distribution = Files.readString(Path.of(reservation.path).resolve("gradle/wrapper/gradle-wrapper.properties"))
+                        .lines().single { it.startsWith("distributionUrl=") }.substringAfterLast('/')
+                    assertTrue("The scaffold pins Gradle ${distribution.removePrefix("gradle-").substringBeforeLast('-')}." in prompt)
+                    assertTrue("Configure the required plugins, dependencies, and test framework for :app using build.gradle.kts." in prompt)
+                    assertTrue(":app:test: example.ServiceTest" in prompt)
+                    codingEnvelope = Json.parseToJsonElement(prompt.substringAfter("Authoritative coding execution envelope:\n")).jsonObject
+                    return ModelGeneration(Json.encodeToString(BoundedCodingToolBatch(
+                        "Partial batch", reservation.baseRevision, listOf(
+                            BoundedCodingToolOperation("CREATE_FILE", createPaths.first(), content = "Must not be written."),
+                        ),
+                    )), 64, 64)
+                }
+            }
+            val coding = CodingWorkerService(fixture.workspace, listOf(coder), repositoryAnalysis = analysis).tick(run.runId)
+            assertEquals(CodingWorkerTickStatus.INVALID_PROPOSAL, coding.status, coding.diagnostic)
+            assertEquals("Greenfield coding requires exactly one operation per admitted path (4 total).", coding.diagnostic)
+            assertEquals(listOf(":app"), coding.execution?.claim?.requiredGradleProjects)
+            assertTrue(createPaths.none { Files.exists(Path.of(reservation.path).resolve(it)) })
+            val envelope = requireNotNull(codingEnvelope) { "Coding stopped before inference: ${coding.diagnostic}" }
+            assertEquals("null", envelope.getValue("priorRejectedCodingDiagnostic").toString())
+            val suppliedFiles = envelope.getValue("repositoryContext").jsonObject.getValue("files").jsonArray
+                .associate { it.jsonObject.getValue("path").jsonPrimitive.content to it.jsonObject.getValue("contentHash").jsonPrimitive.content }
+            assertEquals(plan.content.evidence.associate { it.path to it.contentHash }, suppliedFiles)
+            val attention = envelope.getValue("attention").jsonObject
+            val destinations = attention.getValue("sources").jsonObject.values.mapNotNull { it.jsonObject["path"]?.jsonPrimitive?.content }
+            assertEquals(createPaths.toSet(), destinations.toSet())
+            assertTrue(envelope.getValue("allowedActions").jsonArray.any { it.jsonPrimitive.content == "CREATE_FILE" })
+        }
+    }
+
+    @Test
+    fun `file planning cannot omit settings for an admitted Gradle subproject`() = runTest {
+        Fixture(graphAdmission = true, gradleModule = "app").use { fixture ->
+            repeat(7) { fixture.advance() }
+            fixture.model.initialFiles = fixture.model.initialFiles.filterNot { it.path == "settings.gradle.kts" }
+            val workItem = requireNotNull(fixture.state().workItemId)
+            val result = DefinitionIntelligenceService(fixture.workspace, fixture.model).propose(workItem, originalRequirement = REQUIREMENT)
+            assertTrue("must modify settings.gradle.kts to register Gradle projects :app" in result.diagnostic, result.diagnostic)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+    }
+
+    @Test
+    fun `file planning rejects an unconfigured Gradle subproject and sources placed in the root project`() = runTest {
+        Fixture(graphAdmission = true, gradleModule = "app").use { fixture ->
+            repeat(7) { fixture.advance() }
+            val initialFiles = fixture.model.initialFiles
+            val workItem = requireNotNull(fixture.state().workItemId)
+            val service = DefinitionIntelligenceService(fixture.workspace, fixture.model)
+            fixture.model.initialFiles = initialFiles.filterNot { it.path == "build.gradle.kts" }
+            val unconfigured = service.propose(workItem, originalRequirement = REQUIREMENT)
+            assertTrue("must authorize build wiring for Gradle projects :app" in unconfigured.diagnostic, unconfigured.diagnostic)
+
+            fixture.model.initialFiles = initialFiles.map {
+                if (it.path.startsWith("app/src/test/")) it.copy(path = it.path.removePrefix("app/")) else it
+            }
+            val misplaced = service.propose(workItem, originalRequirement = REQUIREMENT)
+            assertTrue("must belong to a declared project (app/src/): src/test/java/example/ServiceTest.java" in misplaced.diagnostic,
+                misplaced.diagnostic)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+    }
+
+    @Test
+    fun `file planning rejects an overwrite and a path outside the scaffold`() = runTest {
+        Fixture(graphAdmission = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val workItem = requireNotNull(fixture.state().workItemId)
+            val service = DefinitionIntelligenceService(fixture.workspace, fixture.model)
+            val root = Path.of(fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path)
+            Files.writeString(root.resolve(".git/info/exclude"), "occupied.txt\n")
+            Files.writeString(root.resolve("occupied.txt"), "Do not replace an ignored file.")
+            for ((path, reason) in listOf("occupied.txt" to "already exists", "../Escape.java" to "invalid path")) {
+                fixture.model.initialFiles = listOf(GreenfieldFileOperation(path, GreenfieldFileAction.CREATE, "Implement the service."))
+                val result = service.propose(workItem, originalRequirement = REQUIREMENT)
+                assertTrue(reason in result.diagnostic, result.diagnostic)
+            }
+            assertEquals(1, fixture.workspace.snapshot(MESSAGE_READY).definitionProposals.size)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a changed scaffold head invalidates the pending initial file plan`() = runTest {
+        Fixture(graphAdmission = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val proposed = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            val command = requireNotNull(proposed.projection).commands.last().proposal
+            val root = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val git = ProcessBuilder("git", "-C", root, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+                "commit", "--allow-empty", "-m", "New scaffold revision").redirectErrorStream(true).start()
+            val output = git.inputStream.bufferedReader().use { it.readText() }
+            assertEquals(0, git.waitFor(), output)
+            val result = fixture.conductor.admitCommand(command.commandId, AdmitConversationCommandRequest(command.hash))
+            assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+        }
+    }
+
     @Test
     fun `persisted setup advances through exact admissions to company delivery without model routing`() = runTest {
         Fixture().use { fixture ->
@@ -213,7 +417,7 @@ class ProjectSetupWorkflowTest {
             assertEquals(ProjectSetupStatus.AWAITING_ADMISSION, state.status)
             val admission = pilot.status().authorizedActions.single { it.id == "admit-project-setup" }
             assertEquals("/api/conversation-commands/${state.commandId}/admission", admission.path)
-            assertEquals(state.commandHash, admission.requestBody["commandHash"])
+            assertEquals(state.commandHash, admission.requestBody["commandHash"]?.jsonPrimitive?.content)
             assertEquals("HUMAN_AUTHORITY", admission.costClass)
             val rejection = pilot.status().authorizedActions.single { it.id == "reject-project-setup" }
             assertEquals("/api/conversation-commands/${state.commandId}/rejection", rejection.path)
@@ -222,13 +426,14 @@ class ProjectSetupWorkflowTest {
         }
     }
 
-    private class Fixture : AutoCloseable {
+    private class Fixture(private val graphAdmission: Boolean = false, gradleModule: String? = null) : AutoCloseable {
         val directory = createTempDirectory("orchard-setup-fsm-")
-        val model = Architect()
+        val model = Architect(gradleModule)
         var interpretations = 0
         lateinit var workspace: WorkspaceStore
         lateinit var conductor: ConversationConductorService
         lateinit var store: FileConversationStore
+        lateinit var importer: RepositoryIntelligenceImporter
         val conversationId: Long
         val objectiveId: Long
 
@@ -264,7 +469,20 @@ class ProjectSetupWorkflowTest {
             workspace = WorkspaceStore(
                 repository = FileWorkspaceRepository(directory), repositoryBindings = bindings,
                 projectGenesisStore = FileProjectGenesisStore(directory), enforceProjectGenesis = true,
+                workflowMemory = FileWorkflowMemoryStore(directory),
+                definitionStore = FileWorkDefinitionStore(directory),
+                collaborationStore = FileDefinitionCollaborationStore(directory),
+                modelExperienceStore = FileModelExperienceStore(directory),
+                stagedPlanStore = FileStagedDeliveryPlanStore(directory),
+                circuitDispatchStore = FileCircuitDispatchStore(directory),
+                designGovernanceStore = FileDesignGovernanceStore(directory),
+                requireRepositoryCoordinateAdmission = graphAdmission,
             )
+            importer = RepositoryIntelligenceImporter(
+                workspace, FileRepositoryIntelligenceGraphStore(directory),
+                lifecycleStore = FileRepositoryIntelligenceLifecycleStore(directory),
+            )
+            if (graphAdmission) workspace.configureRepositoryCoordinateAdmission(RepositoryIntelligenceCoordinateAdmission(importer))
             val company = CompanyControlService(workspace, listOf(model), repositories = bindings)
             val circuit = CompanyCircuitService(workspace, company, directory.resolve("projects"))
             store = FileConversationStore(directory)
@@ -275,7 +493,8 @@ class ProjectSetupWorkflowTest {
                     error("The FSM must not ask a model to select a workflow action.")
                 },
                 defaultConversationCapabilities(workspace, companyControl = company, companyCircuit = circuit),
-                projectSetup = ProjectSetupWorkflow(workspace, GenesisIntelligenceService(workspace, model)),
+                projectSetup = ProjectSetupWorkflow(workspace, GenesisIntelligenceService(workspace, model),
+                    definitionIntelligence = DefinitionIntelligenceService(workspace, model)),
             )
         }
 
@@ -292,8 +511,15 @@ class ProjectSetupWorkflowTest {
         override fun close() { directory.toFile().deleteRecursively() }
     }
 
-    private class Architect : ModelProvider {
+    private class Architect(private val gradleModule: String?) : ModelProvider {
         val phases = mutableListOf<String>()
+        var filePlanCalls = 0
+        var initialFiles = listOfNotNull(
+            gradleModule?.let { GreenfieldFileOperation("settings.gradle.kts", GreenfieldFileAction.MODIFY, "Configure Gradle.") },
+            GreenfieldFileOperation("build.gradle.kts", GreenfieldFileAction.MODIFY, "Configure the application and test toolchain."),
+            GreenfieldFileOperation("${gradleModule?.let { "$it/" }.orEmpty()}src/main/java/example/Service.java", GreenfieldFileAction.CREATE, "Implement the content lookup."),
+            GreenfieldFileOperation("${gradleModule?.let { "$it/" }.orEmpty()}src/test/java/example/ServiceTest.java", GreenfieldFileAction.CREATE, "Verify content lookup branches."),
+        )
         var invalid = false
         var bindingRevision = 0
         var toolchain = "gradle"
@@ -303,6 +529,18 @@ class ProjectSetupWorkflowTest {
         )
         override suspend fun triage(prompt: String): String = error("unused")
         override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("unused")
+        override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+            assertTrue(REQUIREMENT in prompt)
+            assertTrue("build.gradle.kts" in prompt)
+            if (gradleModule != null) {
+                assertTrue("Include settings.gradle.kts and make its purpose register Gradle project paths :$gradleModule" in prompt)
+                assertTrue("build.gradle.kts with the purpose of configuring that subproject, not the root project" in prompt)
+            }
+            filePlanCalls++
+            return ModelGeneration(Json.encodeToString(GreenfieldFilePlanOutput(initialFiles.map {
+                GreenfieldFileIntent(it.path, it.purpose)
+            })), 64, 64)
+        }
         override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
             val envelope = Json.parseToJsonElement(prompt.substringAfter("Authoritative genesis envelope:\n")).jsonObject
             val phase = envelope.getValue("current").jsonObject.getValue("phase").jsonPrimitive.content
@@ -327,7 +565,7 @@ class ProjectSetupWorkflowTest {
                         .getValue("epicId").jsonPrimitive.content.toInt(),
                 )
                 "BLUEPRINT" -> ProjectGenesisSubmission(baseRevision = 0, blueprint = RepositoryBlueprint(
-                    rootName = "local-content", toolchain = toolchain, modules = listOf("src"),
+                    rootName = "local-content", toolchain = toolchain, modules = listOf(gradleModule ?: "src"),
                     verificationCommands = listOf("./gradlew test --no-daemon"), policyPackIds = listOf("orchard.default-toolchains"),
                 ))
                 else -> error("Unexpected model-backed phase $phase")

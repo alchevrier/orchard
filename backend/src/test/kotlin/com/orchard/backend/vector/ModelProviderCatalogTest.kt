@@ -32,6 +32,55 @@ import kotlinx.serialization.json.jsonPrimitive
 
 class ModelProviderCatalogTest {
     @Test
+    fun `greenfield coding keeps the native batch schema and accounts for final-channel framing`() = runTest {
+        val requiredPaths = setOf("src/Service.java", "src/ServiceTest.java")
+        var wirePrompt = ""
+        val engine = MockEngine { request ->
+            val payload = Json.parseToJsonElement((request.body as TextContent).text).jsonObject
+            wirePrompt = payload.getValue("prompt").jsonPrimitive.content
+            val operations = payload.getValue("format").jsonObject.getValue("properties").jsonObject.getValue("operations").jsonObject
+            assertEquals("2", operations.getValue("minItems").jsonPrimitive.content)
+            assertEquals("2", operations.getValue("maxItems").jsonPrimitive.content)
+            val paths = operations.getValue("items").jsonObject.getValue("properties").jsonObject.getValue("path").jsonObject
+            assertEquals(requiredPaths, paths.getValue("enum").jsonArray.map { it.jsonPrimitive.content }.toSet())
+            respond("""{"response":"{}","done":true}""", headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val catalog = defaultLocalModelProviderCatalog()
+        val provider = CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single().copy(model = "gpt-oss:120b"), engine = engine)
+        try {
+            val prompt = "Implement only the admitted file plan."
+            val accounting = accountModelInput(prompt, provider.bindingProfile().withGptOssFinalChannel())
+            val result = provider.executeGreenfieldCodingPatch(prompt, 512, 4_096, requiredPaths)
+            assertTrue(wirePrompt.endsWith("<|start|>assistant<|channel|>final<|message|>"))
+            assertEquals(com.orchard.backend.workspace.stagedPlanHash(wirePrompt), accounting.serializedInputHash)
+            assertEquals(accounting.totalTokens, result.promptTokens)
+        } finally {
+            provider.close()
+        }
+    }
+
+    @Test
+    fun `greenfield planning sends a bounded native schema and the final-channel prompt`() = runTest {
+        val engine = MockEngine { request ->
+            val payload = Json.parseToJsonElement((request.body as TextContent).text).jsonObject
+            val files = payload.getValue("format").jsonObject.getValue("properties").jsonObject.getValue("files").jsonObject
+            assertEquals("12", files.getValue("maxItems").jsonPrimitive.content)
+            assertEquals(setOf("path", "purpose"), files.getValue("items").jsonObject.getValue("properties").jsonObject.keys)
+            assertTrue(payload.getValue("prompt").jsonPrimitive.content.endsWith("<|start|>assistant<|channel|>final<|message|>"))
+            respond("""{"response":"{\"files\":[{\"path\":\"src/main.kt\",\"purpose\":\"Implement the first outcome\"}]}","done":true}""",
+                headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val catalog = defaultLocalModelProviderCatalog()
+        val provider = CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single().copy(model = "gpt-oss:120b"), engine = engine)
+        try {
+            val result = provider.executeGreenfieldFilePlan("Plan exact new files.", 512, 4_096)
+            assertEquals("src/main.kt", Json.decodeFromString<com.orchard.backend.agent.GreenfieldFilePlanOutput>(result.text).files.single().path)
+        } finally {
+            provider.close()
+        }
+    }
+
+    @Test
     fun `Genesis owns invalid-output recovery instead of an implicit plain retry`() = runTest {
         var requests = 0
         val engine = MockEngine {

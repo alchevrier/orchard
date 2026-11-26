@@ -43,6 +43,8 @@ data class WorkDefinitionSubmission(
     val repositoryEvidenceSelectors: List<RepositoryEvidenceSelector> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val repositoryCoordinates: List<RepositoryCoordinate> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val greenfieldDelivery: GreenfieldDeliveryPlan? = null,
 )
 
 @Serializable

@@ -87,6 +87,22 @@ data class VerificationObservation(
     val testExecution: TestExecutionEvidence? = null,
 )
 
+internal fun CodingWorkspaceGateway.verifyGradleModuleRegistration(
+    workspacePath: String,
+    requiredProjects: List<String>,
+): VerificationObservation {
+    val command = VerificationCommand("./gradlew", listOf("--no-daemon", "--console=plain", "-q", "projects"))
+    val observation = executeVerification(workspacePath, command)
+    if (observation.exitCode != 0) return observation
+    val registeredProjects = GRADLE_PROJECT_ENTRY.findAll(observation.summary).mapTo(hashSetOf()) { it.groupValues[1] }
+    val missing = requiredProjects.filterNot { it in registeredProjects }
+    return if (missing.isEmpty()) {
+        observation.copy(summary = "Gradle projects registered ${requiredProjects.joinToString()} (${observation.command}).")
+    } else observation.copy(exitCode = 1, summary = "Gradle projects did not report required subprojects: ${missing.joinToString()}.")
+}
+
+private val GRADLE_PROJECT_ENTRY = Regex("""(?m)^[ |]*[+\\]--- Project '(:[^'\r\n]+)'(?: .*)?\r?$""")
+
 interface CodingWorkspaceGateway {
     fun collectContext(workspacePath: String, query: String): CodingRepositoryContext
     fun collectAnalysisContext(workspacePath: String, query: String): CodingRepositoryContext = collectContext(workspacePath, query)

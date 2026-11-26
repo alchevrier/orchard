@@ -1,5 +1,7 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.agent.DefinitionIntelligenceService
+import com.orchard.backend.vector.ModelOutputContract
 import com.orchard.backend.agent.GenesisIntelligenceService
 import com.orchard.backend.agent.GenesisProposalRequest
 import com.orchard.backend.workspace.ENTITY_EPIC
@@ -33,6 +35,8 @@ enum class ProjectSetupStep(val capabilityId: String, val modelBacked: Boolean =
     DEFINE_BLUEPRINT(CAPABILITY_ADVANCE_PROJECT_GENESIS, true),
     ADMIT_GENESIS(CAPABILITY_ADMIT_PROJECT_GENESIS),
     START_DELIVERY(CAPABILITY_START_COMPANY),
+    PLAN_FIRST_SLICE(CAPABILITY_ACCEPT_WORK_DEFINITION, true),
+    ADMIT_FIRST_SLICE(CAPABILITY_ACCEPT_WORK_DEFINITION),
 }
 
 @Serializable
@@ -47,6 +51,9 @@ data class ProjectSetupState(
     val commandId: Long? = null,
     val commandHash: String? = null,
     val diagnostic: String = "",
+    val workItemId: Int? = null,
+    val proposalId: Long? = null,
+    val proposalHash: String? = null,
 )
 
 @Serializable
@@ -61,14 +68,19 @@ class ProjectSetupWorkflow(
     private val workspace: WorkspaceStore,
     private val architect: GenesisIntelligenceService,
     private val json: Json = Json { encodeDefaults = true },
+    private val definitionIntelligence: DefinitionIntelligenceService? = null,
 ) {
     fun generationBasisHash(objective: ConversationObjectiveRevision): String {
         val state = state(objective.projectId)
         val revision = workspace.snapshot(MESSAGE_READY).projectGenesis.singleOrNull { it.projectId == objective.projectId }?.revision
-        return stagedPlanHash(json.encodeToString(listOf(
+        val genesisBasis = listOf(
             objective.hash, state.phase.orEmpty(), state.step?.name.orEmpty(), revision?.hash.orEmpty(),
             architect.bindingFingerprint(), "genesis-final-channel-recovery-v1",
-        )))
+        )
+        val planningBasis = state.workItemId?.let { workspace.greenfieldPlanningContext(it)?.basis }?.let {
+            listOf(ModelOutputContract.GREENFIELD_FILE_PLAN.versionedId, json.encodeToString(it))
+        }.orEmpty()
+        return stagedPlanHash(json.encodeToString(genesisBasis + planningBasis))
     }
 
     internal fun isCurrentCommandBasis(state: ProjectSetupState, command: ConversationCommandProposal): Boolean {
@@ -79,6 +91,9 @@ class ProjectSetupWorkflow(
             LoggerFactory.getLogger(ProjectSetupWorkflow::class.java)
                 .warn("Failed command {} has invalid JSON; it cannot represent the current setup basis.", command.commandId, error)
             return false
+        }
+        if (state.step == ProjectSetupStep.ADMIT_FIRST_SLICE) {
+            return (payload["proposalHash"] as? JsonPrimitive)?.contentOrNull == state.proposalHash
         }
         if ((payload["projectId"] as? JsonPrimitive)?.intOrNull != state.projectId) return false
         val genesis = workspace.snapshot(MESSAGE_READY).projectGenesis.singleOrNull { it.projectId == state.projectId }
@@ -94,6 +109,7 @@ class ProjectSetupWorkflow(
                 (payload["firstOutcomeGenesisHash"] as? JsonPrimitive)?.contentOrNull == genesis.revision?.hash
             ProjectSetupStep.ADMIT_GENESIS, ProjectSetupStep.START_DELIVERY ->
                 (payload["genesisHash"] as? JsonPrimitive)?.contentOrNull == genesis.revision?.hash
+            ProjectSetupStep.PLAN_FIRST_SLICE, ProjectSetupStep.ADMIT_FIRST_SLICE -> false
         }
     }
 
@@ -119,6 +135,27 @@ class ProjectSetupWorkflow(
                 if (snapshot.workflowRuns.any { it.context.projectId == projectId }) {
                     return ProjectSetupState(ProjectSetupStatus.HANDED_OFF, projectId, genesis.phase,
                         diagnostic = "Setup has handed off to the existing delivery workflow.")
+                }
+                workspace.greenfieldDispatch(requireNotNull(projectId))?.let { dispatch ->
+                    val context = workspace.greenfieldPlanningContext(dispatch.workItemId)
+                        ?: return ProjectSetupState(ProjectSetupStatus.BLOCKED, projectId, genesis.phase,
+                            diagnostic = "Pending dispatch ${dispatch.dispatchId} cannot start: its clean scaffold or current initial definition is unavailable.")
+                    val proposal = snapshot.definitionProposals.lastOrNull {
+                        it.proposal.workItemId == dispatch.workItemId && it.acceptedDefinitionId == null &&
+                            it.proposal.content.definition.greenfieldDelivery?.let { plan -> context.diagnostic(plan) == null } == true
+                    }?.proposal
+                    return ProjectSetupState(
+                        ProjectSetupStatus.READY, projectId, genesis.phase,
+                        if (proposal == null) ProjectSetupStep.PLAN_FIRST_SLICE else ProjectSetupStep.ADMIT_FIRST_SLICE,
+                        diagnostic = if (proposal == null) {
+                            val definition = snapshot.workDefinitions.lastOrNull { it.workItemId == dispatch.workItemId }
+                            val blocker = snapshot.definitionProposals.singleOrNull {
+                                it.proposal.proposalId == definition?.sourceProposal?.proposalId
+                            }?.proposal?.content?.coordinateRepairDiagnostic
+                            listOfNotNull("Pending dispatch ${dispatch.dispatchId} needs an exact initial file plan.", blocker).joinToString(" ")
+                        } else "Initial file proposal ${proposal.proposalId} is ready for exact admission.",
+                        workItemId = dispatch.workItemId, proposalId = proposal?.proposalId, proposalHash = proposal?.hash,
+                    )
                 }
                 ProjectSetupStep.START_DELIVERY
             }
@@ -168,6 +205,18 @@ class ProjectSetupWorkflow(
             }
             ProjectSetupStep.ADMIT_GENESIS,
             ProjectSetupStep.START_DELIVERY -> json.encodeToString(ProjectCapabilityPayload(projectId, requireNotNull(genesis.revision).hash))
+            ProjectSetupStep.PLAN_FIRST_SLICE -> {
+                val basis = generationBasisHash(objective)
+                val result = definitionIntelligence?.propose(requireNotNull(state.workItemId), originalRequirement = originalRequirement)
+                    ?: return ProjectSetupProposal.Blocked("Initial file planning is unavailable.", basis)
+                val next = state(projectId)
+                if (next.step != ProjectSetupStep.ADMIT_FIRST_SLICE) {
+                    return ProjectSetupProposal.Blocked("Initial file planning: ${result.status}. ${result.diagnostic}".trim(), basis)
+                }
+                json.encodeToString(ProposalCapabilityPayload(requireNotNull(next.proposalId), requireNotNull(next.proposalHash)))
+            }
+            ProjectSetupStep.ADMIT_FIRST_SLICE ->
+                json.encodeToString(ProposalCapabilityPayload(requireNotNull(state.proposalId), requireNotNull(state.proposalHash)))
         }
         return ProjectSetupProposal.Proposed(ConversationInterpretation(
             speechAct = SPEECH_PROPOSE_DOMAIN_ACTION,

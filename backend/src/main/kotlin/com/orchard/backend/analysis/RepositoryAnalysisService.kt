@@ -529,7 +529,8 @@ class RepositoryAnalysisService(
         admittedDesignOverride: com.orchard.backend.workspace.DesignAuthorityReference? = null,
     ): RepositoryAnalysisTickResult {
         val plans = planStore.load()
-        val run = workspace.snapshot(MESSAGE_READY).workflowRuns.asSequence()
+        val snapshot = workspace.snapshot(MESSAGE_READY)
+        val run = snapshot.workflowRuns.asSequence()
             .filter { it.state in ACTIONABLE_STATES && it.context.workspaceReservation != null }
             .singleOrNull { it.runId == runId }
             ?: return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.IDLE, runId)
@@ -567,6 +568,88 @@ class RepositoryAnalysisService(
             run.runId,
             diagnostic = "Repository analysis has no admitted work-definition authority.",
         )
+        val initial = definition.definition.greenfieldDelivery
+        if (initial != null) {
+            if (plans.any { it.runId == runId && it.matchesGreenfieldDelivery(definition) }) {
+                return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.IDLE, runId)
+            }
+            fun blocked(diagnostic: String) = blockAttempt(
+                runId, baseRevision, null, RepositoryAnalysisTickStatus.CONTEXT_UNAVAILABLE, diagnostic,
+            )
+            attemptStore.blockedAttempt(runId, baseRevision)?.takeUnless {
+                attemptStore.load().lastOrNull { it.runId == runId && it.baseRevision == baseRevision }?.state == ANALYSIS_ATTEMPT_RETRY_AUTHORIZED
+            }?.let { return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.ATTEMPT_BLOCKED, runId, diagnostic = it.diagnostic) }
+            val source = definition.sourceProposal ?: return blocked("The initial file plan is missing exact proposal authority.")
+            val provenance = snapshot.definitionProposals.singleOrNull {
+                it.proposal.proposalId == source.proposalId && it.proposal.hash == source.proposalHash
+            }?.proposal?.provenance ?: return blocked("The initial file plan is missing its model proposal provenance.")
+            if (currentRevision != initial.basis.repositoryRevision || baseRevision != currentRevision ||
+                run.context.circuitDispatchId != initial.basis.dispatchId ||
+                intelligenceGraph == null || coordinateResolutions.isEmpty()
+            ) return blocked("The initial file plan is missing exact dispatch, revision, or scaffold evidence.")
+            if (admittedDesignOverride != null && admittedDesignOverride != run.context.acceptanceContract?.design) {
+                return blocked("The design authority changed after the initial file plan was admitted.")
+            }
+            val sourcePaths = coordinateResolutions.map { it.path }
+            val context = try {
+                workspaceGateway.collectIntelligenceContext(workspacePath, baseRevision, sourcePaths)
+            } catch (error: Exception) {
+                return blocked("The pinned scaffold could not be read: ${error.message.orEmpty()}")
+            }
+            val files = context.files.associateBy { it.path }
+            if (coordinateResolutions.any { files[it.path]?.contentHash != it.contentHash }) {
+                return blocked("Pinned scaffold bytes do not match coordinate admission evidence.")
+            }
+            val criteria = definition.definition.acceptanceCriteria.map { it.description }.distinct()
+            val checks = definition.definition.acceptanceCriteria.map { it.verification }.distinct()
+            val operations = initial.files.mapIndexed { index, file ->
+                ExecutionPlanOperation(index + 1, file.action.name, file.path, instruction = file.purpose, acceptanceCriteria = criteria)
+            }
+            val buildAnchors = sourcePaths.filterNot { path -> operations.any { it.path == path } }
+            val content = RepositoryAnalysisPlanContent(
+                disposition = DISPOSITION_SCAFFOLD_ONLY,
+                summary = "Implement the first working outcome in the exact admitted initial file set.",
+                evidence = coordinateResolutions.map {
+                    RepositoryEvidenceCitation(it.path, observation = "Tracked scaffold at the pinned revision.", contentHash = it.contentHash)
+                },
+                reuse = emptyList(),
+                preservedInvariants = definition.definition.constraints,
+                nonGoals = definition.definition.nonGoals,
+                coveredScope = definition.definition.scope,
+                scopeCoverage = definition.definition.scope.map { scope ->
+                    ExecutionPlanScopeCoverage(scope, (operations.map { it.path } + buildAnchors).distinct(),
+                        operations.map { it.order }, compliantEvidencePaths = buildAnchors)
+                },
+                operations = operations,
+                verificationCommands = checks,
+            )
+            repositoryOperationShapeDiagnostic(context, content)?.let { return blocked(it) }
+            return runCatching {
+                planStore.appendNext(runId) { planId, revision ->
+                    newRepositoryExecutionPlan(
+                        planId, runId, revision, run.context.projectId, baseRevision, content,
+                        AnalysisExecutionProvenance(
+                            provenance.executionProfileId, provenance.bindingFingerprint, provenance.promptHash,
+                            provenance.contextHash, provenance.outputHash, provenance.executionId,
+                            manifestKey = intelligenceGraph.effectiveManifestKey(),
+                            graphContextTrace = RepositoryIntelligenceContextTrace(
+                                graphQuery = "greenfield-scaffold-coordinates-v1",
+                                acceptedScope = definition.definition.scope,
+                                anchorPaths = sourcePaths,
+                                selectedNodeIds = coordinateResolutions.map { it.nodeId }.distinct(),
+                                selectedPaths = sourcePaths,
+                            ),
+                            coordinateResolutions = coordinateResolutions,
+                            initialFilePlanSource = source,
+                        ),
+                        admittedDesign = run.context.acceptanceContract?.design,
+                    )
+                }
+            }.fold(
+                onSuccess = { RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.PLAN_CREATED, runId, it) },
+                onFailure = { RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.STORAGE_UNAVAILABLE, runId, diagnostic = it.message.orEmpty()) },
+            )
+        }
         val analysisAttention = compileRepositoryAnalysisAttentionFrame(
             DefaultModelExecutionProfiles.broadRepositoryAnalysis.id,
             baseRevision,
@@ -1678,6 +1761,7 @@ internal fun repositoryAnalysisIdentityDiagnostic(
 }
 
 private fun RepositoryExecutionPlan.coversAcceptedScope(run: WorkflowRunView): Boolean {
+    run.workDefinition?.takeIf { it.definition.greenfieldDelivery != null }?.let { return matchesGreenfieldDelivery(it) }
     return repositoryScopeCoverageDiagnostic(run.workDefinition?.definition?.scope.orEmpty(), content) == null
 }
 
@@ -1813,6 +1897,7 @@ private fun RepositoryExecutionPlan.coversAcceptedScope(
     complianceContext: CodingRepositoryContext = context,
 ): Boolean {
     val definition = run.workDefinition?.definition
+    if (definition?.greenfieldDelivery != null) return coversAcceptedScope(run)
     val scope = definition?.scope.orEmpty()
     return coversAcceptedScope(run) && repositoryUniversalScopeCoverageDiagnostic(
         scope,

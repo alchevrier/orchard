@@ -113,10 +113,13 @@ enum class DefinitionCollaborationStatus {
 }
 
 @Serializable
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 data class DefinitionCollaborationResult(
     val status: DefinitionCollaborationStatus,
     val snapshot: WorkspaceSnapshot,
     val proposal: DefinitionProposal? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val diagnostic: String = "",
 )
 
 interface DefinitionCollaborationStore {

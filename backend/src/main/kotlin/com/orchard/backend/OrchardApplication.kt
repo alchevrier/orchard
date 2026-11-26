@@ -79,6 +79,7 @@ import com.orchard.backend.report.RepositoryBaselineCompiler
 import com.orchard.backend.report.projectReportRoutes
 import com.orchard.backend.pilot.PilotService
 import com.orchard.backend.pilot.pilotRoutes
+import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.FileModelProviderCatalogStore
 import com.orchard.backend.vector.FileModelProfileSettingsStore
 import com.orchard.backend.vector.ModelProviderAuditLog
@@ -205,6 +206,7 @@ fun main() {
         FileProjectGenesisStore(OrchardPaths.WORKSPACE_DIR),
         enforceProjectGenesis = true,
         projectArchiveStore = FileProjectArchiveStore(OrchardPaths.WORKSPACE_DIR),
+        requireRepositoryCoordinateAdmission = true,
     )
     val machineCapacityMonitor = SystemMachineCapacityMonitor()
     val modelProviderCatalogStore = FileModelProviderCatalogStore(OrchardPaths.WORKSPACE_DIR)
@@ -438,7 +440,7 @@ fun main() {
             modelProviderRegistry,
         ),
         contextCompiler = ConversationContextCompiler(workspace = workspace),
-        projectSetup = ProjectSetupWorkflow(workspace, genesisIntelligence),
+        projectSetup = ProjectSetupWorkflow(workspace, genesisIntelligence, definitionIntelligence = definitionIntelligence),
     )
     val pilotService = PilotService(
         workspace,
@@ -447,6 +449,11 @@ fun main() {
         resourceController,
         repositoryIntelligenceImporter,
         operationMode,
+        codingWorker = codingWorker,
+        codingProfile = {
+            definitionIntelligence.profileConfigurations()
+                .singleOrNull { it.effectiveProfile.id == DefaultModelExecutionProfiles.boundedCodingPatch.id }
+        },
     )
     val projectReports = ProjectReportService(
         workspace,
@@ -1736,7 +1743,7 @@ fun Application.workspaceApi(
                 call.respond(HttpStatusCode.BadRequest)
                 return@post
             }
-            val result = workspace.acceptDefinitionProposal(proposalId, request.definition)
+            val result = workspace.acceptDefinitionProposal(proposalId, request.definition, request.proposalHash)
             val status = when (result.status) {
                 WorkDefinitionStatus.RECORDED -> HttpStatusCode.Created
                 WorkDefinitionStatus.WORK_ITEM_NOT_FOUND -> HttpStatusCode.NotFound
@@ -2207,7 +2214,7 @@ private fun projectGenesisFirstOutcomeDiagnostic(status: ProjectGenesisFirstOutc
 data class DefinitionFeedbackRequest(val content: String)
 
 @Serializable
-data class AcceptDefinitionProposalRequest(val definition: WorkDefinitionSubmission? = null)
+data class AcceptDefinitionProposalRequest(val definition: WorkDefinitionSubmission? = null, val proposalHash: String? = null)
 
 private fun Application.configureJson() {
     install(ContentNegotiation) {

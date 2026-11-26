@@ -10,14 +10,22 @@ import com.orchard.backend.agent.CODING_EXECUTION_COMPLETED
 import com.orchard.backend.agent.CODING_EXECUTION_DEFERRED
 import com.orchard.backend.agent.CODING_EXECUTION_FAILED
 import com.orchard.backend.agent.CODING_EXECUTION_INTERRUPTED
+import com.orchard.backend.agent.CODING_PROVIDER_FORMAT_DIAGNOSTIC
+import com.orchard.backend.agent.CodingWorkerAttempt
+import com.orchard.backend.agent.CodingWorkerExecutionView
+import com.orchard.backend.agent.CodingWorkerService
+import com.orchard.backend.agent.LEGACY_CODING_SOURCE_EVIDENCE_DIAGNOSTIC
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_BLOCKED
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_RETRY_AUTHORIZED
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_RUNNING
+import com.orchard.backend.analysis.PLAN_OPERATION_CREATE
 import com.orchard.backend.analysis.RepositoryAnalysisAttempt
 import com.orchard.backend.analysis.RepositoryAnalysisService
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.analysis.RepositoryIntelligenceImporter
 import com.orchard.backend.attention.PERSISTENCE_ABANDONED
+import com.orchard.backend.attention.CODING_UNTRACED_PATH_PREFIX
+import com.orchard.backend.attention.CODING_MISSING_PATH_PREFIX
 import com.orchard.backend.attention.PERSISTENCE_ARCHITECTURE_REQUIRED
 import com.orchard.backend.attention.PERSISTENCE_BUDGET_EXHAUSTED
 import com.orchard.backend.attention.PERSISTENCE_CONTINUE
@@ -42,6 +50,7 @@ import com.orchard.backend.conversation.COMMAND_REJECTED
 import com.orchard.backend.conversation.ConversationConductorService
 import com.orchard.backend.conversation.ConversationObjectiveRevision
 import com.orchard.backend.conversation.ProjectSetupStatus
+import com.orchard.backend.conversation.ProjectSetupStep
 import com.orchard.backend.conversation.OBJECTIVE_ACTIVE
 import com.orchard.backend.conversation.OBJECTIVE_AWAITING_ADMISSION
 import com.orchard.backend.conversation.OBJECTIVE_BLOCKED
@@ -57,6 +66,11 @@ import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ResourceAdmissionDecision
 import com.orchard.backend.vector.ModelProviderAuditEvent
 import com.orchard.backend.vector.ModelProviderAuditLog
+import com.orchard.backend.vector.ModelProfileConfiguration
+import com.orchard.backend.vector.PROVIDER_LOCALITY_LOCAL
+import com.orchard.backend.vector.formatModelInput
+import com.orchard.backend.vector.modelBindingFingerprint
+import com.orchard.backend.vector.withGptOssFinalChannel
 import com.orchard.backend.workspace.DEFINITION_NEEDS_CLARIFICATION
 import com.orchard.backend.workspace.DEFINITION_NEEDS_INVESTIGATION
 import com.orchard.backend.workspace.DEFINITION_NEEDS_SPLIT
@@ -67,6 +81,7 @@ import com.orchard.backend.workspace.GENESIS_BLUEPRINT
 import com.orchard.backend.workspace.GENESIS_CLASSIFICATION
 import com.orchard.backend.workspace.GENESIS_EXPERIENCE
 import com.orchard.backend.workspace.GENESIS_READY
+import com.orchard.backend.workspace.GRADLE_SETTINGS_PATH
 import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.PLAN_NODE_BLOCKED_DEFINITION
 import com.orchard.backend.workspace.PLAN_NODE_BLOCKED_DEPENDENCY
@@ -82,10 +97,14 @@ import com.orchard.backend.workspace.RUN_STATE_EVIDENCE_PENDING
 import com.orchard.backend.workspace.WorkflowRunView
 import com.orchard.backend.workspace.WorkspaceSnapshot
 import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.gradleModuleProjects
 import com.orchard.backend.analysis.coordinateAdmissionMatchesGraph
 import java.time.Duration
 import java.time.Instant
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 @Serializable
 data class PilotObjectiveStatus(
@@ -158,7 +177,7 @@ data class PilotAction(
     val path: String,
     val costClass: String,
     val reason: String,
-    val requestBody: Map<String, String> = emptyMap(),
+    val requestBody: JsonObject = JsonObject(emptyMap()),
 )
 
 @Serializable
@@ -207,6 +226,8 @@ class PilotService(
     private val operationMode: OrchardOperationMode = OrchardOperationMode.AUTONOMOUS,
     private val providerEvents: () -> List<ModelProviderAuditEvent> = { ModelProviderAuditLog.recent() },
     private val now: () -> Instant = Instant::now,
+    private val codingWorker: CodingWorkerService? = null,
+    private val codingProfile: () -> ModelProfileConfiguration? = { null },
 ) {
     fun status(): PilotStatus {
         val status = compilePilotStatus(
@@ -235,6 +256,11 @@ class PilotService(
             },
             repairBasisCurrent = { proposal -> workspace.coordinateRepairBasisCurrent(proposal.proposal) },
             now = now(),
+            codingAttempts = codingWorker?.attempts().orEmpty(),
+            codingRunning = { runId -> codingWorker?.isExecuting(runId) == true },
+            codingProfile = codingProfile,
+            legacyCodingFraming = ::hasLegacyCodingFraming,
+            latestCodingExecution = ::latestCodingExecution,
         )
         if (status.currentRun != null || status.state == "RUNNING") return status
         val objectiveId = status.activeObjective?.objectiveId ?: return status
@@ -246,13 +272,20 @@ class PilotService(
             setup.status == ProjectSetupStatus.AWAITING_ADMISSION -> PilotAction(
                 "admit-project-setup", "POST", "/api/conversation-commands/${setup.commandId}/admission",
                 "HUMAN_AUTHORITY", setup.diagnostic,
-                mapOf("actor" to "HUMAN", "commandHash" to requireNotNull(setup.commandHash)),
+                buildJsonObject {
+                    put("actor", "HUMAN")
+                    put("commandHash", requireNotNull(setup.commandHash))
+                },
             )
             else -> PilotAction(
                 "continue-project-setup", "POST", "/api/conversation-objectives/$objectiveId/continue",
-                if (setup.step?.modelBacked == true) "MODEL_GENESIS_PROPOSAL" else "DETERMINISTIC",
+                when {
+                    setup.step == ProjectSetupStep.PLAN_FIRST_SLICE -> "MODEL_GREENFIELD_FILE_PLAN"
+                    setup.step?.modelBacked == true -> "MODEL_GENESIS_PROPOSAL"
+                    else -> "DETERMINISTIC"
+                },
                 "The setup FSM selected ${setup.step}. This proposes the next command without admitting it.",
-                mapOf("actor" to "HUMAN"),
+                buildJsonObject { put("actor", "HUMAN") },
             )
         }
         return status.copy(
@@ -269,13 +302,29 @@ class PilotService(
                 listOf(PilotAction(
                     "reject-project-setup", "POST", "/api/conversation-commands/${setup.commandId}/rejection",
                     "HUMAN_AUTHORITY", "Reject this exact pending proposal without changing Genesis or creating a repository.",
-                    mapOf("actor" to "HUMAN", "commandHash" to requireNotNull(setup.commandHash)),
+                    buildJsonObject {
+                        put("actor", "HUMAN")
+                        put("commandHash", requireNotNull(setup.commandHash))
+                    },
                 ))
             } else emptyList(),
         )
     }
 
     fun atlas(): List<PilotStateDomain> = PilotStateAtlas.domains
+
+    private fun hasLegacyCodingFraming(plan: RepositoryExecutionPlan): Boolean {
+        val settings = codingProfile() ?: return false
+        val binding = settings.installedBindings.singleOrNull { it.bindingId == settings.override?.preferredBindingId } ?: return false
+        if (binding == binding.withGptOssFinalChannel()) return false
+        val execution = latestCodingExecution(plan) ?: return false
+        return execution.result?.modelExecutionId != null && execution.claim.bindingFingerprint == modelBindingFingerprint(binding)
+    }
+
+    private fun latestCodingExecution(plan: RepositoryExecutionPlan): CodingWorkerExecutionView? =
+        codingWorker?.executions()?.lastOrNull {
+            it.claim.runId == plan.runId && it.claim.executionPlanId == plan.planId && it.claim.executionPlanHash == plan.hash
+        }
 
     private fun activeObjectives(): List<ConversationObjectiveRevision> = conversationConductor?.list().orEmpty()
         .mapNotNull { conversationConductor?.projection(it.conversation.conversationId) }
@@ -294,6 +343,11 @@ internal fun compilePilotStatus(
     coordinatesReady: (WorkflowRunView) -> Boolean = { true },
     repairBasisCurrent: (com.orchard.backend.workspace.DefinitionProposalView) -> Boolean = { true },
     now: Instant,
+    codingAttempts: List<CodingWorkerAttempt> = emptyList(),
+    codingRunning: (Long) -> Boolean = { false },
+    codingProfile: () -> ModelProfileConfiguration? = { null },
+    legacyCodingFraming: (RepositoryExecutionPlan) -> Boolean = { false },
+    latestCodingExecution: (RepositoryExecutionPlan) -> CodingWorkerExecutionView? = { null },
 ): PilotStatus {
     val activeRuns = snapshot.workflowRuns.filter { it.state !in TERMINAL_RUN_STATES }
     val latestActiveAttempt = analysisAttempts.asReversed().firstOrNull { attempt ->
@@ -307,9 +361,22 @@ internal fun compilePilotStatus(
     val run = activeRuns.lastOrNull { it.context.workItemId in successorWorkItemIds } ?: selectedRun
     val attempt = run?.let { selected -> analysisAttempts.lastOrNull { it.runId == selected.runId } }
     val plan = run?.let { selected -> analysisPlans.lastOrNull { it.runId == selected.runId } }
+    val codingAttempt = plan?.let { accepted ->
+        codingAttempts.lastOrNull {
+            it.runId == accepted.runId && it.executionPlanId == accepted.planId && it.executionPlanHash == accepted.hash
+        }
+    }
+    val codingInProgress = run?.let { codingRunning(it.runId) } == true
+    val codingBlocked = codingAttempt?.state in setOf(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_CONSUMED)
     val objective = selectObjective(objectives, run)
     val providerCycle = currentProviderCycle(providerEvents, attempt?.promptHash)
-    val operation = compileOperation(run, attempt, plan, now)
+    val operation = when {
+        codingInProgress -> PilotOperationStatus("CODING_ATTEMPT", CODING_EXECUTION_CLAIMED, diagnostic = "The coding worker owns this run.")
+        codingAttempt != null -> PilotOperationStatus(
+            "CODING_ATTEMPT", codingAttempt.state, attemptId = codingAttempt.attemptId, diagnostic = codingAttempt.diagnostic,
+        )
+        else -> compileOperation(run, attempt, plan, now)
+    }
     val evidence = compileEvidence(run)
     val coordinateSuccessor = run?.let { selected -> snapshot.definitionProposals.lastOrNull { it.proposal.content.successorOfRunId == selected.runId } }
     val actions = compileActions(
@@ -320,11 +387,30 @@ internal fun compilePilotStatus(
         run?.let(coordinatesReady) ?: true,
         coordinateSuccessor,
         coordinateSuccessor?.let(repairBasisCurrent) ?: true,
+        codingAttempt,
+        codingInProgress,
+        codingBlocked,
+        codingProfile,
+        legacyCodingFraming,
+        legacyGradleSettingsRejection = {
+            if (run == null || plan?.provenance?.initialFilePlanSource == null) false else {
+                val basis = run.workDefinition?.definition?.greenfieldDelivery?.basis
+                val blueprint = snapshot.projectGenesis.singleOrNull { it.projectId == run.context.projectId }
+                    ?.revision?.takeIf { it.admitted && it.hash == basis?.genesisHash }?.blueprint
+                !blueprint?.gradleModuleProjects().isNullOrEmpty() &&
+                    latestCodingExecution(plan)?.let { execution ->
+                        execution.claim.requiredGradleProjects.isEmpty() &&
+                            execution.result?.diagnostic == codingAttempt?.diagnostic
+                    } == true
+            }
+        },
     )
     val state = when {
         run == null -> "IDLE"
-        attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> "RUNNING"
+        codingInProgress || attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> "RUNNING"
         attempt?.state == ANALYSIS_ATTEMPT_BLOCKED -> "BLOCKED"
+        codingBlocked -> "BLOCKED"
+        codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED -> "ACTION_REQUIRED"
         attempt?.state == ANALYSIS_ATTEMPT_RETRY_AUTHORIZED -> "ACTION_REQUIRED"
         run.state == RUN_STATE_EVIDENCE_BLOCKED -> "BLOCKED"
         plan != null -> "READY"
@@ -452,10 +538,16 @@ private fun compileActions(
     coordinatesReady: Boolean,
     coordinateSuccessor: com.orchard.backend.workspace.DefinitionProposalView?,
     repairBasisCurrent: Boolean,
+    codingAttempt: CodingWorkerAttempt?,
+    codingInProgress: Boolean,
+    codingBlocked: Boolean,
+    codingProfile: () -> ModelProfileConfiguration?,
+    legacyCodingFraming: (RepositoryExecutionPlan) -> Boolean,
+    legacyGradleSettingsRejection: () -> Boolean,
 ): Pair<List<PilotAction>, List<PilotAction>> {
     if (run == null) return emptyList<PilotAction>() to emptyList()
     val authorized = when {
-        attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> listOf(
+        codingInProgress || attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> listOf(
             PilotAction("inspect-provider-progress", "GET", "/api/model-providers/audit-events?limit=20", "READ_ONLY", "A model call owns this run; inspect progress without starting another inference."),
         )
         !intelligenceReady && coordinateSuccessor == null &&
@@ -482,11 +574,40 @@ private fun compileActions(
         attempt?.state == ANALYSIS_ATTEMPT_BLOCKED -> listOf(
             PilotAction("authorize-repository-analysis-retry", "POST", "/api/repository-analysis/runs/${run.runId}/retry", "HUMAN_AUTHORITY", "The blocked attempt requires explicit retry authority or a different intervention."),
         )
+        codingBlocked -> when {
+            codingAttempt?.state != CODING_ATTEMPT_BLOCKED -> emptyList()
+            codingAttempt.diagnostic == CODING_PROVIDER_FORMAT_DIAGNOSTIC ->
+                codingProfile()?.let { providerFormatRecoveryActions(run.runId, it) }.orEmpty()
+            codingAttempt.diagnostic == LEGACY_CODING_SOURCE_EVIDENCE_DIAGNOSTIC &&
+                plan?.provenance?.initialFilePlanSource != null && plan.content.operations.any { it.action == PLAN_OPERATION_CREATE } &&
+                run.context.workspaceReservation?.baseRevision == plan.baseRevision -> listOf(
+                authorizeCodingRetry(run.runId, "Orchard now separates admitted creation destinations from pinned source evidence. Authorize one successor on the corrected context basis."),
+            )
+            codingAttempt.diagnostic.startsWith(CODING_UNTRACED_PATH_PREFIX) &&
+                plan?.provenance?.initialFilePlanSource != null && legacyCodingFraming(plan) -> listOf(
+                authorizeCodingRetry(run.runId, "The rejected output used legacy GPT-OSS framing. Authorize one successor with the verified final-channel format and unchanged path scope."),
+            )
+            codingAttempt.diagnostic.startsWith(CODING_MISSING_PATH_PREFIX) &&
+                plan?.provenance?.initialFilePlanSource != null -> listOf(
+                authorizeCodingRetry(run.runId, "The native greenfield schema now requires the complete admitted file count and exact paths. Authorize one successor on that changed basis."),
+            )
+            codingAttempt.diagnostic ==
+                "The bounded coding tool batch could not be applied: WRITE $GRADLE_SETTINGS_PATH content matches the existing file; every required operation must change its target" &&
+                legacyGradleSettingsRejection() -> listOf(
+                authorizeCodingRetry(run.runId, "The greenfield prompt now specifies exact Gradle module registration, and the build gate requires a matching Gradle projects report. Authorize one successor on that changed basis."),
+            )
+            else -> emptyList()
+        }
+        codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED -> listOf(
+            PilotAction("retry-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", codingAttempt.diagnostic),
+        )
         plan != null -> listOf(
             PilotAction("run-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", "An admitted execution plan is ready for implementation."),
         )
         else -> listOf(
-            PilotAction("run-repository-analysis", "POST", "/api/repository-analysis/runs/${run.runId}/tick", "MODEL_DELIVERY", "The selected workflow has no repository execution plan; dispatch only its admitted analysis."),
+            PilotAction("run-repository-analysis", "POST", "/api/repository-analysis/runs/${run.runId}/tick",
+                if (run.workDefinition?.definition?.greenfieldDelivery != null) "DETERMINISTIC" else "MODEL_DELIVERY",
+                "The selected workflow has no repository execution plan; dispatch only its admitted analysis."),
         )
     }
     val disallowed = buildList {
@@ -496,9 +617,41 @@ private fun compileActions(
         if (attempt?.state == ANALYSIS_ATTEMPT_BLOCKED) add(
             PilotAction("retry-without-authority", "POST", "/api/repository-analysis/tick", "MODEL_DELIVERY", "The latest blocked attempt has no admitted successor basis."),
         )
+        if (codingInProgress || codingBlocked) add(
+            PilotAction("repeat-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY",
+                if (codingInProgress) "The coding worker already owns this run." else "The current plan has no unconsumed coding retry authority."),
+        )
     }
     return authorized to disallowed
 }
+
+private fun providerFormatRecoveryActions(runId: Long, configuration: ModelProfileConfiguration): List<PilotAction> {
+    val profile = configuration.effectiveProfile
+    val candidates = configuration.installedBindings.filter {
+        it.bindingId in configuration.compatibleBindingIds &&
+            it.configuration["locality"] == PROVIDER_LOCALITY_LOCAL && formatModelInput("", it) != null
+    }
+    if (candidates.any { it.bindingId == configuration.override?.preferredBindingId }) {
+        return listOf(authorizeCodingRetry(runId,
+            "The selected coding binding has verified input accounting. Authorize one successor for the same execution plan.",
+        ))
+    }
+    return candidates.map { binding ->
+        PilotAction(
+            "select-coding-binding", "PUT", "/api/model-profiles/${profile.id}", "HUMAN_AUTHORITY",
+            "Select ${binding.bindingId}, which has verified input accounting, without changing the configured budgets.",
+            buildJsonObject {
+                put("profileId", profile.id)
+                put("inputBudgetTokens", profile.inputBudgetTokens)
+                put("outputBudgetTokens", profile.outputBudgetTokens)
+                put("preferredBindingId", binding.bindingId)
+            },
+        )
+    }
+}
+
+private fun authorizeCodingRetry(runId: Long, reason: String) =
+    PilotAction("authorize-coding-retry", "POST", "/api/coding-worker/runs/$runId/retry", "HUMAN_AUTHORITY", reason)
 
 object PilotStateAtlas {
     val domains: List<PilotStateDomain> = listOf(
@@ -549,8 +702,11 @@ object PilotStateAtlas {
             transition("AWAITING_ADMISSION", "DISPATCHING", "command.admit", "EXACT_COMMAND_HASH",
                 projection = "existing command dispatch", meaning = "Execute through the owning service without bypassing admission."),
             transition("DISPATCHING", "READY", "command.correlate", "OWNING_SERVICE",
-                projection = "persisted Genesis or first-outcome authority", meaning = "Recompute the next step from persisted state."),
-            transition("DISPATCHING", "HANDED_OFF", "company.start", "OWNING_SERVICE",
+                projection = "persisted Genesis, first-outcome, or pending dispatch authority", meaning = "Recompute the next step from persisted state."),
+            transition("READY", "AWAITING_ADMISSION", "setup.plan-first-slice", "PINNED_SCAFFOLD_AND_MODEL_LEASE",
+                projection = "one source-pinned file-plan proposal and exact acceptance command",
+                meaning = "Plan absent destinations separately from tracked scaffold evidence; do not replay company startup."),
+            transition("DISPATCHING", "HANDED_OFF", "definition.accept", "EXACT_FILE_PLAN_PROPOSAL",
                 projection = "delivery workflow run exists", meaning = "The existing delivery workflow now owns implementation and evidence.", terminal = true),
             transition(null, "BLOCKED", "setup.blocked", "DETERMINISTIC_POLICY",
                 projection = "explicit diagnostic", meaning = "Resolve the authority or failed command; do not loop model calls."),
@@ -604,6 +760,7 @@ object PilotStateAtlas {
             listOf(CODING_ATTEMPT_SCOPE_ACCEPTED, CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_AUTHORIZED, CODING_ATTEMPT_RETRY_CONSUMED),
             transition(null, CODING_ATTEMPT_SCOPE_ACCEPTED, "scope.validate", "DETERMINISTIC_VALIDATOR", projection = "scope accepted", meaning = "The bounded implementation may proceed."),
             transition(null, CODING_ATTEMPT_BLOCKED, "attempt.reject", "DETERMINISTIC_VALIDATOR", projection = "attempt blocked", meaning = "Inspect the exact rejection."),
+            transition(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_BLOCKED, "model-profile.update", "HUMAN_AUTHORITY", evidence = listOf("compatible local binding with verified input accounting"), projection = "pilot coding binding selection", meaning = "Correct an unverified provider format without modifying the execution plan or consuming a retry."),
             transition(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_AUTHORIZED, "retry.authorize", "HUMAN_OR_POLICY", projection = "retry authorized", meaning = "One corrective successor may run."),
             transition(CODING_ATTEMPT_RETRY_AUTHORIZED, CODING_ATTEMPT_RETRY_CONSUMED, "coding.tick", "CODING_WORKER", projection = "retry consumed", meaning = "Do not reuse this authority.", terminal = true),
         ),

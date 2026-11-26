@@ -431,7 +431,11 @@ fun attentionFrameHash(frame: AttentionFrame): String = stagedPlanHash(
     attentionJson.encodeToString(frame.copy(hash = ""))
 )
 
-fun codingAttentionContextPaths(frame: AttentionFrame, plan: RepositoryExecutionPlan): List<String> {
+fun codingAttentionContextPaths(
+    frame: AttentionFrame,
+    plan: RepositoryExecutionPlan,
+    sourceRevision: String = frame.repositoryRevision,
+): List<String> {
     require(frame.executionPlanId == plan.planId && frame.executionPlanHash == plan.hash) {
         "Attention context does not match the accepted execution plan."
     }
@@ -443,15 +447,20 @@ fun codingAttentionContextPaths(frame: AttentionFrame, plan: RepositoryExecution
             "Attention prerequisite $order has no accepted operation."
         }
     }.filter { it.action != "VERIFY" }.map { it.path }
-    return (correlatedPaths + prerequisitePaths).distinct()
+    val paths = (correlatedPaths + prerequisitePaths).distinct()
+    if (plan.provenance.initialFilePlanSource == null || sourceRevision != plan.baseRevision) return paths
+    val citedPaths = frame.correlations.flatMap { it.evidence }.mapTo(hashSetOf()) { it.path }
+    val createDestinations = plan.content.operations.filter { it.action == PLAN_OPERATION_CREATE }.mapTo(hashSetOf()) { it.path }
+    return paths.filter { it !in createDestinations || it in citedPaths }
 }
 
 fun codingAttentionContextDiagnostic(
     frame: AttentionFrame,
     plan: RepositoryExecutionPlan,
     availablePaths: Set<String>,
+    sourceRevision: String = frame.repositoryRevision,
 ): String? {
-    val expectedPaths = codingAttentionContextPaths(frame, plan).toSet()
+    val expectedPaths = codingAttentionContextPaths(frame, plan, sourceRevision).toSet()
     val missing = expectedPaths - availablePaths
     if (missing.isNotEmpty()) return "Coding context omits Attention evidence: ${missing.sorted().joinToString()}."
     val unrelated = availablePaths - expectedPaths
@@ -475,6 +484,9 @@ fun codingAttentionContextQuery(frame: AttentionFrame): String = buildString {
     frame.nonGoals.forEach(::appendLine)
 }
 
+internal const val CODING_UNTRACED_PATH_PREFIX = "Proposed paths do not reverse-trace to the admitted objective:"
+internal const val CODING_MISSING_PATH_PREFIX = "Proposed operations omit actionable task-code correlations:"
+
 fun attentionOperationDiagnostic(frame: AttentionFrame, proposedOperations: List<AttentionProposedOperation>): String? {
     val actionable = frame.correlations.asSequence()
         .filter { it.disposition == ATTENTION_DISPOSITION_ACTIONABLE }
@@ -486,11 +498,11 @@ fun attentionOperationDiagnostic(frame: AttentionFrame, proposedOperations: List
     val proposed = proposedOperations.mapTo(sortedSetOf()) { it.path }
     val drift = proposed - actionablePaths
     if (drift.isNotEmpty()) {
-        return "Proposed paths do not reverse-trace to the admitted objective: ${drift.joinToString()}."
+        return "$CODING_UNTRACED_PATH_PREFIX ${drift.joinToString()}."
     }
     val missing = actionablePaths - proposed
     if (missing.isNotEmpty()) {
-        return "Proposed operations omit actionable task-code correlations: ${missing.joinToString()}."
+        return "$CODING_MISSING_PATH_PREFIX ${missing.joinToString()}."
     }
     proposedOperations.forEach { operation ->
         if (operation.action !in actionable.getValue(operation.path)) {

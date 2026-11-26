@@ -66,7 +66,7 @@ const val CAPABILITY_ASSIGN_MODEL_PROFILE = "ASSIGN_MODEL_PROFILE"
 @Serializable data class RepositoryCapabilityPayload(val projectId: Int, val path: String)
 @Serializable data class WorkItemCapabilityPayload(val workItemId: Int)
 @Serializable data class ScopeCapabilityPayload(val scopeId: Int)
-@Serializable data class ProposalCapabilityPayload(val proposalId: Long)
+@Serializable data class ProposalCapabilityPayload(val proposalId: Long, val proposalHash: String? = null)
 @Serializable data class RunCapabilityPayload(val runId: Long)
 @Serializable data class CreateWorkItemCapabilityPayload(
     val entityTypeId: Int,
@@ -762,7 +762,7 @@ fun defaultConversationCapabilities(
             CAPABILITY_ACCEPT_WORK_DEFINITION,
             "Accept one exact existing work-definition proposal unchanged.",
             mutation = true,
-            payloadSchema = "{\"proposalId\": positive integer}",
+            payloadSchema = "{\"proposalId\": positive integer, \"proposalHash\": optional exact hash}",
             states = executableStates,
             owningService = "WorkspaceStore",
             resultType = "WORK_DEFINITION",
@@ -787,9 +787,10 @@ fun defaultConversationCapabilities(
             val before = workspace.snapshot(MESSAGE_READY).definitionProposals
                 .singleOrNull { it.proposal.proposalId == payload.proposalId }
                 ?: return failure("Work-definition proposal ${payload.proposalId} does not exist.", "WORK_DEFINITION_PROPOSAL", payload.proposalId.toString())
-            val result = workspace.acceptDefinitionProposal(payload.proposalId)
+            val result = workspace.acceptDefinitionProposal(payload.proposalId, expectedProposalHash = payload.proposalHash)
             if (result.status != WorkDefinitionStatus.RECORDED) {
-                return failure("Work-definition proposal was not accepted: ${result.status}.", "WORK_DEFINITION_PROPOSAL", payload.proposalId.toString(), before.proposal.hash)
+                return failure("Work-definition proposal was not accepted: ${result.status}. ${result.diagnostic}".trim(),
+                    "WORK_DEFINITION_PROPOSAL", payload.proposalId.toString(), before.proposal.hash)
             }
             val definition = result.snapshot.workDefinitions
                 .filter { it.workItemId == before.proposal.workItemId }

@@ -54,9 +54,12 @@ import com.orchard.backend.vector.accountModelInput
 import com.orchard.backend.vector.accountModelOutput
 import com.orchard.backend.vector.MODEL_TOKEN_COUNT_BYTE_FALLBACK
 import com.orchard.backend.vector.modelBindingFingerprint
+import com.orchard.backend.vector.withGptOssFinalChannel
 import com.orchard.backend.workspace.CRITERION_HUMAN
 import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.EvidenceSubmission
+import com.orchard.backend.workspace.GRADLE_SETTINGS_PATH
+import com.orchard.backend.workspace.GRADLE_WRAPPER_PROPERTIES_PATH
 import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.ModelExecutionObservationDraft
 import com.orchard.backend.workspace.RUN_STATE_CONTEXT_READY
@@ -67,9 +70,15 @@ import com.orchard.backend.workspace.WorkflowRunView
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.workspace.admittedAcceptanceVerification
 import com.orchard.backend.workspace.admittedAcceptanceVerifications
+import com.orchard.backend.workspace.buildWiringDiagnostic
+import com.orchard.backend.workspace.gradleModuleProjects
+import com.orchard.backend.workspace.gradleSourceOwnershipDiagnostic
+import com.orchard.backend.workspace.greenfieldGradleModules
+import java.io.StringReader
 import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
+import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -167,6 +176,8 @@ class CodingWorkerService(
     fun executions(): List<CodingWorkerExecutionView> = codingWorkerExecutions(workerStore.loadEvents())
 
     fun attempts(): List<CodingWorkerAttempt> = attemptStore.load()
+
+    fun isExecuting(runId: Long): Boolean = runMutexes[runId]?.isLocked == true
 
     fun pullRequests(): List<CandidatePullRequest> = pullRequestStore.load()
 
@@ -350,13 +361,14 @@ class CodingWorkerService(
         val modelProvider = resolveProvider(profile, profileOverride)
             ?: assignment?.let { companyControl?.provider(it) }
             ?: return CodingWorkerTickResult(CodingWorkerTickStatus.MODEL_FAILED)
-        val binding = modelProvider.bindingProfile()
+        val greenfieldCoding = executionPlan?.provenance?.initialFilePlanSource != null
+        val binding = modelProvider.bindingProfile().let { if (greenfieldCoding) it.withGptOssFinalChannel() else it }
         val toolchainResolution = runCatching { workspaceGateway.resolveToolchainPolicy(workspacePath) }
         val toolchainPolicy = toolchainResolution.getOrNull()
         val workPackage = executionPlan?.let { plan ->
             val definition = run.workDefinition
                 ?: return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "The accepted plan has no work-definition authority.")
-            val restrictedCorrectionPaths = executions.asReversed().firstNotNullOfOrNull { execution ->
+            val restrictedCorrectionPaths = if (definition.definition.greenfieldDelivery != null) null else executions.asReversed().firstNotNullOfOrNull { execution ->
                 externalVerificationRetryPaths(execution)
                     ?.takeIf { execution.claim.runId == run.runId && it.isNotEmpty() }
             } ?: executions.asReversed().firstNotNullOfOrNull { execution ->
@@ -410,12 +422,65 @@ class CodingWorkerService(
                 diagnostic = "The executable work package is invalidated by a newer admitted design revision.",
             )
         }
-        val attention = workPackage?.let { packageAuthority ->
-            val plan = requireNotNull(executionPlan)
-            val projectPurpose = workspace.snapshot(MESSAGE_READY).projectGenesis
+        val projectPurpose = if (workPackage != null) {
+            workspace.snapshot(MESSAGE_READY).projectGenesis
                 .singleOrNull { it.projectId == run.context.projectId }
                 ?.revision
                 ?.takeIf { it.admitted }
+        } else null
+        val admittedBlueprint = if (greenfieldCoding) {
+            val initial = requireNotNull(run.workDefinition?.definition?.greenfieldDelivery)
+            projectPurpose?.takeIf { it.hash == initial.basis.genesisHash }?.blueprint
+                ?: return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "The initial file plan has no matching admitted repository blueprint.")
+        } else null
+        val requiredGradleProjects = admittedBlueprint?.gradleModuleProjects().orEmpty()
+        if (requiredGradleProjects.isNotEmpty() && requireNotNull(workPackage).operations.operations.none { it.path == GRADLE_SETTINGS_PATH }) {
+            return CodingWorkerTickResult(
+                CodingWorkerTickStatus.PLAN_BLOCKED,
+                diagnostic = "The admitted work package does not authorize $GRADLE_SETTINGS_PATH for ${requiredGradleProjects.joinToString()}.",
+            )
+        }
+        val admittedPaths = workPackage?.ownership?.paths.orEmpty().toSet()
+        val gradleModules = greenfieldGradleModules(requiredGradleProjects, admittedPaths)
+        (admittedBlueprint?.gradleSourceOwnershipDiagnostic(admittedPaths) ?: gradleModules.buildWiringDiagnostic())?.let {
+            return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = it)
+        }
+        val gradleSuites = buildSet {
+            for (module in gradleModules) {
+                for (path in admittedPaths.filter { it.startsWith(module.sourceRoot) }) {
+                    val testSource = GRADLE_TEST_SOURCE.matchEntire(path.removePrefix(module.sourceRoot)) ?: continue
+                    add(GradleTestSuite(
+                        "${module.projectPath}:${testSource.groupValues[1]}",
+                        testSource.groupValues[2].replace('/', '.'),
+                    ))
+                }
+            }
+        }
+        val gradleSetupPrompt = if (gradleModules.isEmpty()) "" else {
+            val wrapperVersion = runCatching {
+                pinnedGradleWrapperVersion(workspacePath, requireNotNull(executionPlan).baseRevision)
+            }.getOrElse { error ->
+                return CodingWorkerTickResult(
+                    CodingWorkerTickStatus.PLAN_BLOCKED,
+                    diagnostic = "The Gradle setup contract could not establish the pinned wrapper version: ${error.message.orEmpty()}",
+                )
+            }
+            buildString {
+                appendLine()
+                appendLine("Gradle setup contract (verify as a single build, not independent file edits):")
+                appendLine("The scaffold pins Gradle $wrapperVersion. Keep the wrapper unchanged and use compatible plugin versions and the admitted Java toolchain.")
+                for (module in gradleModules) {
+                    appendLine("${module.projectPath} owns ${module.sourceRoot}. Configure the required plugins, dependencies, and test framework for ${module.projectPath} using ${module.buildScripts.joinToString(" or ")}. Applying plugins only to the root project does not configure this subproject.")
+                }
+                if (gradleSuites.isNotEmpty()) {
+                    appendLine("Wire the admitted Gradle checks to execute every listed suite. Use each source path's package and file name for its test class:")
+                    gradleSuites.forEach { appendLine("${it.taskPath}: ${it.className}") }
+                    appendLine("Orchard requires passing JUnit reports from those exact subproject tasks; no-op or root-only tests do not count.")
+                }
+            }
+        }
+        val attention = workPackage?.let { packageAuthority ->
+            val plan = requireNotNull(executionPlan)
             val frame = runCatching {
                 compileCodingAttentionFrame(
                     CODING_WORKFLOW_STEP_ID,
@@ -501,7 +566,7 @@ class CodingWorkerService(
         val claim = try {
             requireNotNull(workerStore.appendNext { eventId, preceding ->
                 val currentExecutions = codingWorkerExecutions(preceding)
-                val claim = newClaim(eventId, currentExecutions, run, binding, toolchainPolicy, assignment, executionPlan, workPackage)
+                val claim = newClaim(eventId, currentExecutions, run, binding, toolchainPolicy, assignment, executionPlan, workPackage, requiredGradleProjects)
                 CodingWorkerEvent(eventId = eventId, claim = claim)
             }.claim)
         } catch (_: Exception) {
@@ -548,10 +613,13 @@ class CodingWorkerService(
 
         val contextQuery = attention?.let(::codingAttentionContextQuery) ?: codingContextQuery(run, executionPlan)
         val contextPaths = attention?.let {
-            codingAttentionContextPaths(it, requireNotNull(executionPlan))
+            codingAttentionContextPaths(it, requireNotNull(executionPlan), requireNotNull(currentRevision))
         } ?: codingPlanContextPaths(executionPlan)
+        val sourceFreeScaffold = contextPaths.isEmpty() && executionPlan?.provenance?.initialFilePlanSource != null &&
+            currentRevision == executionPlan.baseRevision
         fun outputContract(retryDiagnostic: String?): ModelOutputContract = when {
             workPackage == null -> ModelOutputContract.JSON_OBJECT
+            greenfieldCoding -> ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH
             workPackage.ownership.paths.isNotEmpty() && workPackage.ownership.paths.all(::isCandidateTestSourcePath) ||
                 retryDiagnostic?.contains("appears truncated; use bounded replacements") == true -> ModelOutputContract.BOUNDED_LITERAL_REPLACEMENTS
             else -> ModelOutputContract.BOUNDED_CODING_TOOL_BATCH
@@ -588,12 +656,21 @@ class CodingWorkerService(
                 ?.takeIf { it.isNotEmpty() && it.all(::isCandidateTestSourcePath) }
                 ?.let { "\nREQUIRE_LITERAL_REPLACEMENTS" }
                 .orEmpty()
-            return "$promptPolicy$literalOnlyMarker\n${outputContract(retryDiagnostic).instruction}\nAttention is a canonical projection: frame contains relationships, sources maps references to repositoryContext.files fileIndex or deferred path, authorities resolves authorityRef, and hashes resolves hashRef. sourceHashRef resolves the supplied file hash. Only supplied source references establish behavior; deferred references do not grant mutation authority.\n\nAuthoritative coding execution envelope:\n$envelopeJson"
+            val filePlan = if (greenfieldCoding) requireNotNull(workPackage).operations.operations.joinToString(
+                separator = "\n", prefix = "\nImplement the required change beside each exact file path. Do not return unchanged file content:\n",
+            ) {
+                val registration = if (it.path == GRADLE_SETTINGS_PATH && requiredGradleProjects.isNotEmpty()) {
+                    " Register ${requiredGradleProjects.joinToString()} as Gradle subprojects in this file. " +
+                        "Orchard will verify the exact project paths using Gradle's projects report."
+                } else ""
+                "${it.action} ${it.path}: ${it.instruction}$registration"
+            } else ""
+            return "$promptPolicy$literalOnlyMarker\n${outputContract(retryDiagnostic).instruction}\nAttention is a canonical projection: frame contains relationships, sources maps references to repositoryContext.files fileIndex or deferred path, authorities resolves authorityRef, and hashes resolves hashRef. sourceHashRef resolves the supplied file hash. Only supplied source references establish behavior. A deferred path does not grant mutation authority; an absent destination may be created only when its actionable correlation authorizes CREATE_FILE.$gradleSetupPrompt$filePlan\n\nAuthoritative coding execution envelope:\n$envelopeJson"
         }
         val emptyInputAccounting = accountModelInput(prompt(CodingRepositoryContext(emptyList(), 0)), binding)
         if (!emptyInputAccounting.capacityEstablished) {
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.INVALID_PROPOSAL,
-                "PROVIDER_FORMAT_UNAVAILABLE: automatic provider templates have no verified input accounting.")
+                CODING_PROVIDER_FORMAT_DIAGNOSTIC)
         }
         if (emptyInputAccounting.totalTokens > profile.inputBudgetTokens) {
             val diagnostic = if (emptyInputAccounting.method == MODEL_TOKEN_COUNT_BYTE_FALLBACK) {
@@ -601,7 +678,7 @@ class CodingWorkerService(
             } else "Coding envelope exceeds the tokenizer-counted model input budget."
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.INVALID_PROPOSAL, diagnostic)
         }
-        val collectedContext = runCatching {
+        val collectedContext = if (sourceFreeScaffold) CodingRepositoryContext(emptyList(), 0) else runCatching {
             executionPlan?.let { plan ->
                 workspaceGateway.collectPlanContext(
                     workspacePath = workspacePath,
@@ -614,12 +691,16 @@ class CodingWorkerService(
         }.getOrElse { error ->
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED, error.message)
         }
+        if (executionPlan != null && collectedContext.omittedFileCount != 0) return finish(
+            claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED,
+            "SOURCE_EVIDENCE_INADEQUATE: ${collectedContext.omittedFileCount} required source paths are missing from the pinned coding context.",
+        )
         repositoryContextAdequacyDiagnostic(collectedContext)?.let { diagnostic ->
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED, diagnostic)
         }
         val queryTokens = contextQuery.lowercase().split(Regex("[^a-z0-9_]+")).filter { it.length >= 3 }.toSet()
         val evidenceAnchors = repositoryEvidenceAnchors(collectedContext, contextPaths.toSet())
-        val repositoryContext = compactRepositoryContextToBudget(
+        val repositoryContext = if (sourceFreeScaffold) collectedContext else compactRepositoryContextToBudget(
             collectedContext,
             profile.inputBudgetTokens,
             if (executionPlan == null) emptySet() else contextPaths.toSet(),
@@ -629,7 +710,7 @@ class CodingWorkerService(
             promptFor = { prompt(it) },
         ) ?: return finish(
             claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED,
-            "SOURCE_EVIDENCE_INADEQUATE: complete coding evidence cannot fit the admitted input allowance.",
+            "SOURCE_EVIDENCE_INADEQUATE: complete coding evidence for ${contextPaths.size} required paths cannot fit the ${profile.inputBudgetTokens}-token input allowance.",
         )
         if (executionPlan != null && repositoryContext.omittedFileCount != 0) return finish(
             claim,
@@ -638,7 +719,7 @@ class CodingWorkerService(
             "Accepted execution-plan paths are missing from the pinned coding context.",
         )
         attention?.let { frame ->
-            codingAttentionContextDiagnostic(frame, requireNotNull(executionPlan), repositoryContext.files.mapTo(hashSetOf()) { it.path })
+            codingAttentionContextDiagnostic(frame, requireNotNull(executionPlan), repositoryContext.files.mapTo(hashSetOf()) { it.path }, requireNotNull(currentRevision))
         }?.let { diagnostic ->
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED, diagnostic)
         }
@@ -667,9 +748,12 @@ class CodingWorkerService(
             )
         }
         val startedAt = System.nanoTime()
+        val requiredGreenfieldPaths = if (greenfieldCoding) requireNotNull(attention).ownershipPaths.toSet() else null
         val generation = try {
             lease.use {
-                modelProvider.executeCodingPatch(
+                if (requiredGreenfieldPaths != null) modelProvider.executeGreenfieldCodingPatch(
+                    prompt, profile.outputBudgetTokens, profile.inputBudgetTokens + profile.outputBudgetTokens, requiredGreenfieldPaths,
+                ) else modelProvider.executeCodingPatch(
                     prompt,
                     profile.outputBudgetTokens,
                     profile.inputBudgetTokens + profile.outputBudgetTokens,
@@ -713,7 +797,10 @@ class CodingWorkerService(
         val toolBatch = toolBatchDecode?.getOrNull()
         val schemaValid = proposal != null || toolBatch != null
         val toolBatchBehaviorDiagnostic = toolBatch?.let { batch ->
-            outputContract(groundedRetryDiagnostic).diagnostic(strictOutputJson.encodeToJsonElement(BoundedCodingToolBatch.serializer(), batch) as kotlinx.serialization.json.JsonObject) ?: attentionOperationDiagnostic(
+            if (requiredGreenfieldPaths != null &&
+                (batch.operations.size != requiredGreenfieldPaths.size || batch.operations.mapTo(hashSetOf()) { it.path } != requiredGreenfieldPaths)
+            ) "Greenfield coding requires exactly one operation per admitted path (${requiredGreenfieldPaths.size} total)."
+            else outputContract(groundedRetryDiagnostic).diagnostic(strictOutputJson.encodeToJsonElement(BoundedCodingToolBatch.serializer(), batch) as kotlinx.serialization.json.JsonObject) ?: attentionOperationDiagnostic(
                 requireNotNull(attention),
                 batch.operations.map { AttentionProposedOperation(it.action, it.path) },
             ) ?: boundedCodingToolBehaviorDiagnostic(batch)
@@ -954,7 +1041,7 @@ class CodingWorkerService(
             }
             return failed
         }
-        val evidenceResult = submitEvidence(run, candidate, toolchainPolicy)
+        val evidenceResult = submitEvidence(run, candidate, toolchainPolicy, requiredGradleProjects, gradleSuites)
         return if (evidenceResult == null) {
             if (workPackage != null) {
                 val pullRequest = runCatching {
@@ -1123,6 +1210,7 @@ class CodingWorkerService(
         assignment: com.orchard.backend.company.StaffAssignment?,
         executionPlan: RepositoryExecutionPlan?,
         workPackage: ExecutableWorkPackage?,
+        requiredGradleProjects: List<String>,
     ): CodingWorkerClaim {
         val draft = CodingWorkerClaim(
             executionId = executionId,
@@ -1143,6 +1231,7 @@ class CodingWorkerService(
             toolchainProfileId = toolchainPolicy?.profileId,
             toolchainPolicyHash = toolchainPolicy?.policyHash,
             hash = "",
+            requiredGradleProjects = requiredGradleProjects,
         )
         return draft.copy(hash = codingWorkerClaimHash(draft))
     }
@@ -1205,17 +1294,46 @@ class CodingWorkerService(
         }.exceptionOrNull()?.message.orEmpty().ifBlank { null }
     }
 
+    private fun pinnedGradleWrapperVersion(workspacePath: String, revision: String): String {
+        val context = workspaceGateway.collectIntelligenceContext(workspacePath, revision, listOf(GRADLE_WRAPPER_PROPERTIES_PATH))
+        val file = requireNotNull(context.files.singleOrNull { it.path == GRADLE_WRAPPER_PROPERTIES_PATH }) {
+            "$GRADLE_WRAPPER_PROPERTIES_PATH is missing from scaffold revision $revision."
+        }
+        val distribution = Properties().apply { load(StringReader(file.content)) }.getProperty("distributionUrl").orEmpty()
+        return requireNotNull(GRADLE_DISTRIBUTION.find(distribution)?.groupValues?.get(1)) {
+            "$GRADLE_WRAPPER_PROPERTIES_PATH has no recognized Gradle distribution."
+        }
+    }
+
     private fun submitEvidence(
         run: WorkflowRunView,
         candidate: CodingCandidate,
         toolchainPolicy: ResolvedToolchainPolicy,
+        requiredGradleProjects: List<String>,
+        requiredGradleSuites: Set<GradleTestSuite>,
     ): String? {
         val requirements = run.workflow.evidenceContract.requirements
+        val workspacePath = requireNotNull(run.context.workspaceReservation).path
         for (requirement in requirements) {
             if (requirement.gate == CRITERION_HUMAN) continue
-            if (run.evidence.any { it.kind == requirement.kind && it.revision == candidate.revision && it.passed }) continue
+            val verifyModules = requirement.kind == "BUILD" && requiredGradleProjects.isNotEmpty()
+            val verifySuites = requirement.kind == "TEST" && requiredGradleSuites.isNotEmpty()
+            if (!verifyModules && !verifySuites && run.evidence.any { it.kind == requirement.kind && it.revision == candidate.revision && it.passed }) continue
+            val moduleProof = if (verifyModules) {
+                if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
+                    return "Gradle project registration is not running at candidate revision ${candidate.revision}."
+                }
+                val proof = runCatching { workspaceGateway.verifyGradleModuleRegistration(workspacePath, requiredGradleProjects) }
+                    .getOrElse { return "Gradle project registration could not be verified: ${it.message.orEmpty()}" }
+                if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
+                    return "Gradle project registration changed away from candidate revision ${candidate.revision}."
+                }
+                proof
+            } else null
             val observation = if (requirement.kind == "SOURCE_DIFF") {
                 VerificationObservation("", 0, sha256(candidate.changedPaths.joinToString("\n")), "Candidate source diff was committed.")
+            } else if (moduleProof != null && moduleProof.exitCode != 0) {
+                moduleProof
             } else {
                 val commands = runCatching {
                     verificationCommands(
@@ -1229,18 +1347,18 @@ class CodingWorkerService(
                     }
                 if (commands.isEmpty()) return "Evidence ${requirement.kind} has no admitted or repository verification command."
                 val observations = commands.map { command ->
-                        if (workspaceGateway.currentRevision(requireNotNull(run.context.workspaceReservation).path) != candidate.revision) {
+                        if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
                             return "Verification ${requirement.kind} is not running at candidate revision ${candidate.revision}."
                         }
                     runCatching {
                         workspaceGateway.executeVerification(
-                            requireNotNull(run.context.workspaceReservation).path,
+                            workspacePath,
                             command.command,
                             command.evidenceCommand,
                         )
                     }.getOrElse { return "Verification ${requirement.kind} could not run: ${it.message.orEmpty()}" }
                             .also {
-                                if (workspaceGateway.currentRevision(requireNotNull(run.context.workspaceReservation).path) != candidate.revision) {
+                                if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
                                     return "Verification ${requirement.kind} changed away from candidate revision ${candidate.revision}."
                                 }
                             }
@@ -1251,6 +1369,11 @@ class CodingWorkerService(
                     }
                 }
                 val failed = observations.firstOrNull { it.exitCode != 0 }
+                if (failed == null && verifySuites) {
+                    gradleTestSuiteDiagnostic(requiredGradleSuites, observations)?.let {
+                        return "Verification ${requirement.kind} did not establish test execution: $it"
+                    }
+                }
                 val externalModule = failed?.let { externalVerificationModule(it, candidate) }
                 if (failed != null && externalModule != null) {
                     val bugId = workspace.recordExternalVerificationBug(
@@ -1265,12 +1388,13 @@ class CodingWorkerService(
                 if (failed != null) failed else VerificationObservation(
                     commands.last().evidenceCommand,
                     0,
-                    sha256(observations.joinToString("\n") { it.outputHash }),
+                    sha256((listOfNotNull(moduleProof) + observations).joinToString("\n") { it.outputHash }),
                     "Verified ${commands.size} admitted acceptance command${if (commands.size == 1) "" else "s"}: " +
                         commands.joinToString("; ") { it.evidenceCommand } +
                         observations.mapNotNull { it.testExecution }.takeIf { it.isNotEmpty() }?.let { tests ->
                             ". JUnit evidence: ${tests.sumOf { it.executedTests }} executed, ${tests.sumOf { it.failedTests }} failed."
-                        }.orEmpty(),
+                        }.orEmpty() + moduleProof?.let { ". ${it.summary}" }.orEmpty() +
+                        if (verifySuites) " Verified admitted suites: ${requiredGradleSuites.joinToString { "${it.taskPath} (${it.className})" }}." else "",
                 )
             }
             val result = workspace.submitEvidence(
@@ -1447,7 +1571,7 @@ class CodingWorkerService(
         status: CodingWorkerTickStatus,
     ): CodingWorkerTickResult = try {
         workerStore.appendNext { eventId, _ -> CodingWorkerEvent(eventId = eventId, result = result) }
-        CodingWorkerTickResult(status, CodingWorkerExecutionView(claim, result))
+        CodingWorkerTickResult(status, CodingWorkerExecutionView(claim, result), diagnostic = result.diagnostic)
     } catch (_: Exception) {
         CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE, CodingWorkerExecutionView(claim))
     }
@@ -1701,6 +1825,11 @@ class CodingWorkerService(
 
 internal fun codingExecutionBlockRemains(executionStatus: String?, authorityState: String?): Boolean =
     executionStatus == CODING_EXECUTION_BLOCKED && authorityState != CODING_ATTEMPT_RETRY_AUTHORIZED
+
+internal const val CODING_PROVIDER_FORMAT_DIAGNOSTIC =
+    "PROVIDER_FORMAT_UNAVAILABLE: automatic provider templates have no verified input accounting."
+internal const val LEGACY_CODING_SOURCE_EVIDENCE_DIAGNOSTIC =
+    "SOURCE_EVIDENCE_INADEQUATE: complete coding evidence cannot fit the admitted input allowance."
 
 private fun codingWorkerRunProjection(run: WorkflowRunView): CodingWorkerRunAuthority = CodingWorkerRunAuthority(
     runId = run.runId,
@@ -2405,6 +2534,8 @@ private const val MAX_RETRY_COMPILER_WINDOWS = 2
 private const val RETRY_COMPILER_WINDOW_RADIUS = 6
 private const val MAX_RETRY_PROPOSAL_BYTES = 16 * 1024
 private val GRADLE_TASK_MODULE = Regex("(?m):([A-Za-z][A-Za-z0-9_-]*):[A-Za-z][A-Za-z0-9_-]*")
+private val GRADLE_DISTRIBUTION = Regex("""(?:^|/)gradle-([0-9][A-Za-z0-9.+-]*)-(?:bin|all)\.zip(?:[?#].*)?$""")
+private val GRADLE_TEST_SOURCE = Regex("""(test|integrationTest)/(?:java|kotlin)/(.+)\.(?:java|kt)""")
 private val CLIENT_ENDPOINT_CALL = Regex("\\bclient\\.([A-Za-z_][A-Za-z0-9_]*)\\s*\\(")
 private val KOTLIN_FUNCTION_START = Regex("\\bfun\\b[^\\n{]*\\{")
 private val KOTLIN_LOCAL_DECLARATION = Regex("\\b(?:val|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b")

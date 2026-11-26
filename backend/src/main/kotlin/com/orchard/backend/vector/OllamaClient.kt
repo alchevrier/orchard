@@ -40,6 +40,8 @@ interface ModelProvider : AutoCloseable {
     }
     suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens)
+    suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
+        executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
     suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
     suspend fun executeCircuitSynthesis(
@@ -69,6 +71,12 @@ interface ModelProvider : AutoCloseable {
         contextWindowTokens: Int,
         contract: ModelOutputContract,
     ): ModelGeneration = executeCodingPatch(prompt, maxOutputTokens, contextWindowTokens)
+    suspend fun executeGreenfieldCodingPatch(
+        prompt: String,
+        maxOutputTokens: Int,
+        contextWindowTokens: Int,
+        requiredPaths: Set<String>,
+    ): ModelGeneration = executeCodingPatch(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH)
     suspend fun executeConversation(
         prompt: String,
         maxOutputTokens: Int,

@@ -8,13 +8,27 @@ import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 
+data class GradleTestSuite(val taskPath: String, val className: String)
+
 data class TestExecutionEvidence(
     val executedTests: Int,
     val failedTests: Int,
     val reportsHash: String,
     val verifiedForRevision: Boolean,
     val missingTestTasks: List<String> = emptyList(),
+    val executedGradleSuites: Set<GradleTestSuite> = emptySet(),
 )
+
+internal fun gradleTestSuiteDiagnostic(required: Set<GradleTestSuite>, observations: List<VerificationObservation>): String? {
+    val observed = observations.filter { it.exitCode == 0 }.flatMapTo(hashSetOf()) {
+        it.testExecution?.takeIf { evidence -> evidence.verifiedForRevision }?.executedGradleSuites.orEmpty()
+    }
+    val missing = required - observed
+    return missing.takeIf { it.isNotEmpty() }?.joinToString(
+        prefix = "No passing JUnit evidence at this revision for admitted Gradle suites: ",
+        postfix = ".",
+    ) { "${it.taskPath} (${it.className})" }
+}
 
 internal fun jvmTestEvidenceDiagnostic(kind: String, observation: VerificationObservation): String? {
     val tokens = observation.command.split(' ')
@@ -67,6 +81,7 @@ internal class JvmTestEvidenceCollector {
         var failed = 0
         var allVerified = reports.isNotEmpty()
         val executedByTask = tasks.associateWith { 0 }.toMutableMap()
+        val executedGradleSuites = mutableSetOf<GradleTestSuite>()
         val identities = reports.map { path ->
             val bytes = Files.newInputStream(path).use { it.readNBytes(4 * 1024 * 1024 + 1) }
             require(bytes.size <= 4 * 1024 * 1024) { "JUnit report is too large: ${root.relativize(path)}" }
@@ -95,6 +110,11 @@ internal class JvmTestEvidenceCollector {
             failed += failures
             if (gradle) {
                 val match = requireNotNull(GRADLE_REPORT.matchEntire(root.relativize(path).toString().replace('\\', '/')))
+                val taskPath = ":" + match.groupValues[1].replace('/', ':') + match.groupValues[2]
+                val suiteClass = suite.getAttribute("name").substringBefore('$')
+                if (trusted && tests > skipped && failures == 0 && suiteClass.isNotBlank()) {
+                    executedGradleSuites += GradleTestSuite(taskPath, suiteClass)
+                }
                 tasks.forEach { task ->
                     val module = task.trimStart(':').substringBeforeLast(':', "")
                     if (match.groupValues[2] == task.substringAfterLast(':') &&
@@ -109,7 +129,7 @@ internal class JvmTestEvidenceCollector {
             verified[root] = VerifiedReports(revision, prior?.hashes.orEmpty() + verifiedHashes)
         }
         return TestExecutionEvidence(executed, failed, sha256Content(identities.joinToString("\n")), allVerified,
-            if (gradle) executedByTask.filterValues { it == 0 }.keys.toList() else emptyList())
+            if (gradle) executedByTask.filterValues { it == 0 }.keys.toList() else emptyList(), executedGradleSuites)
     }
 
     private fun Element.count(name: String, optional: Boolean = false): Int {

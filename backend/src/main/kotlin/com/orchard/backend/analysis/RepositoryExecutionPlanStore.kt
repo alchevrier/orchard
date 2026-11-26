@@ -5,6 +5,8 @@ package com.orchard.backend.analysis
 import com.orchard.backend.workspace.loadRecoverableJsonl
 import com.orchard.backend.workspace.stagedPlanHash
 import com.orchard.backend.workspace.DesignAuthorityReference
+import com.orchard.backend.workspace.DefinitionProposalReference
+import com.orchard.backend.workspace.WorkDefinitionManifest
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -89,7 +91,18 @@ data class AnalysisExecutionProvenance(
     val graphContextTrace: RepositoryIntelligenceContextTrace? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val coordinateResolutions: List<RepositoryCoordinateResolution> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val initialFilePlanSource: DefinitionProposalReference? = null,
 )
+
+internal fun RepositoryExecutionPlan.matchesGreenfieldDelivery(definition: WorkDefinitionManifest): Boolean {
+    val initial = definition.definition.greenfieldDelivery ?: return false
+    return baseRevision == initial.basis.repositoryRevision &&
+        definition.sourceProposal != null && provenance.initialFilePlanSource == definition.sourceProposal &&
+        content.operations.filter { it.action != PLAN_OPERATION_VERIFY }.map { Triple(it.path, it.action, it.instruction) } ==
+        initial.files.map { Triple(it.path, it.action.name, it.purpose) } &&
+        content.verificationCommands == definition.definition.acceptanceCriteria.map { it.verification }.distinct()
+}
 
 @Serializable
 data class RepositoryExecutionPlan(

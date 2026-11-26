@@ -45,23 +45,27 @@ data class GenesisProposalOutputDomain(
 enum class ModelOutputContract {
     JSON_OBJECT,
     GENESIS_PROPOSAL,
+    GREENFIELD_FILE_PLAN,
     REPOSITORY_ANALYSIS_CANDIDATE,
     BOUNDED_CODING_TOOL_BATCH,
+    GREENFIELD_CODING_TOOL_BATCH,
     BOUNDED_LITERAL_REPLACEMENTS;
 
     val versionedId: String
         get() = when (this) {
             JSON_OBJECT -> "json-object-v1"
             GENESIS_PROPOSAL -> "genesis-proposal-v2"
+            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v2"
             REPOSITORY_ANALYSIS_CANDIDATE -> "repository-analysis-candidate-v4"
-            BOUNDED_CODING_TOOL_BATCH -> "bounded-coding-tool-batch-v1"
+            BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH -> "bounded-coding-tool-batch-v1"
             BOUNDED_LITERAL_REPLACEMENTS -> "bounded-literal-replacements-v1"
         }
 
     val arrayLimits: Map<String, Int>
         get() = when (this) {
             REPOSITORY_ANALYSIS_CANDIDATE -> mapOf("evidence" to 3, "reuse" to 2, "preservedInvariants" to 2, "nonGoals" to 2, "sourcePaths" to 12)
-            BOUNDED_CODING_TOOL_BATCH, BOUNDED_LITERAL_REPLACEMENTS -> mapOf("operations" to 12)
+            GREENFIELD_FILE_PLAN -> mapOf("files" to com.orchard.backend.workspace.MAX_GREENFIELD_FILES)
+            BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH, BOUNDED_LITERAL_REPLACEMENTS -> mapOf("operations" to 12)
             JSON_OBJECT, GENESIS_PROPOSAL -> emptyMap()
         }
 
@@ -83,6 +87,9 @@ enum class ModelOutputContract {
     internal fun schemaFor(outputDomain: RepositoryAnalysisOutputDomain?): JsonObject? {
         if (this == GENESIS_PROPOSAL) return serializedOutputSchema(
             com.orchard.backend.agent.GenesisProposalOutput.serializer().descriptor,
+        )
+        if (this == GREENFIELD_FILE_PLAN) return serializedOutputSchema(
+            com.orchard.backend.agent.GreenfieldFilePlanOutput.serializer().descriptor, arrayLimits,
         )
         if (this != REPOSITORY_ANALYSIS_CANDIDATE) return null
         val schema = serializedOutputSchema(com.orchard.backend.analysis.RepositoryAnalysisCandidate.serializer().descriptor, arrayLimits)
@@ -402,6 +409,11 @@ const val MODEL_INPUT_FORMAT_GPT_OSS_HARMONY = "gpt-oss-harmony-v1"
 const val MODEL_INPUT_FORMAT_GPT_OSS_HARMONY_FINAL = "gpt-oss-harmony-final-v2"
 const val MODEL_TOKEN_COUNT_FORMATTED_UPPER_BOUND = "FORMATTED_INPUT_TOKEN_UPPER_BOUND"
 private const val GPT_OSS_OPTIONAL_BOUNDARY_TOKENS = 2
+
+internal fun ModelBindingProfile.withGptOssFinalChannel(): ModelBindingProfile =
+    if (configuration["input.format"] == MODEL_INPUT_FORMAT_GPT_OSS_HARMONY) {
+        copy(configuration = configuration + ("input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY_FINAL))
+    } else this
 
 internal data class FormattedModelInput(val prompt: String, val providerFormat: String)
 

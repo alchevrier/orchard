@@ -16,6 +16,49 @@ import kotlinx.serialization.json.Json
 
 class CodingWorkspaceGatewayTest {
     @Test
+    fun `Gradle project discovery proves the exact module not an existing directory or similar name`() {
+        val repository = createTempDirectory("orchard-gradle-projects-")
+        try {
+            git(repository, "init")
+            val launcherRoot = generateSequence(Path.of(System.getProperty("user.dir")).toAbsolutePath()) { it.parent }
+                .first { Files.isRegularFile(it.resolve("gradlew")) }
+            Files.createDirectories(repository.resolve("gradle/wrapper"))
+            for (file in listOf("gradlew", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties")) {
+                Files.copy(launcherRoot.resolve(file), repository.resolve(file))
+            }
+            assertTrue(repository.resolve("gradlew").toFile().setExecutable(true))
+            Files.createDirectories(repository.resolve("app"))
+            Files.createDirectories(repository.resolve("application"))
+            val settings = repository.resolve("settings.gradle.kts")
+            Files.writeString(settings, "rootProject.name = \"fixture\"\ninclude(\"application\")\n")
+            val gateway = LocalCodingWorkspaceGateway()
+            val missing = gateway.verifyGradleModuleRegistration(repository.toString(), listOf(":app"))
+            assertEquals(1, missing.exitCode, missing.summary)
+            assertEquals("Gradle projects did not report required subprojects: :app.", missing.summary)
+
+            Files.writeString(settings, "rootProject.name = \"fixture\"\ninclude(\"app\", \"application\")\n")
+            val registered = gateway.verifyGradleModuleRegistration(repository.toString(), listOf(":app"))
+            assertEquals(0, registered.exitCode, registered.summary)
+            assertTrue(registered.summary.startsWith("Gradle projects registered :app "), registered.summary)
+            assertNotEquals(missing.outputHash, registered.outputHash)
+
+            val build = repository.resolve("build.gradle.kts")
+            Files.writeString(build, "plugins { java }\n")
+            val test = VerificationCommand("./gradlew", listOf("--no-daemon", "--console=plain", ":app:test"))
+            val rootOnly = gateway.executeVerification(repository.toString(), test)
+            assertNotEquals(0, rootOnly.exitCode)
+            assertTrue("task 'test' not found in project ':app'" in rootOnly.summary, rootOnly.summary)
+
+            Files.writeString(build, "project(\":app\") { pluginManager.apply(\"java\") }\n")
+            val moduleTest = gateway.executeVerification(repository.toString(), test)
+            assertEquals(0, moduleTest.exitCode, moduleTest.summary)
+            assertTrue(requireNotNull(jvmTestEvidenceDiagnostic("TEST", moduleTest)).contains("no tests"))
+        } finally {
+            repository.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `successful placeholder command is not test evidence but real reports are observed`() {
         val repository = createTempDirectory("orchard-observed-tests-")
         try {
@@ -87,6 +130,39 @@ class CodingWorkspaceGatewayTest {
             assertEquals(true, collector.collect(root, command, 3_000, "candidate-a")?.verifiedForRevision)
             assertEquals(false, collector.collect(root, command, 3_000, "candidate-b")?.verifiedForRevision)
             assertEquals(false, JvmTestEvidenceCollector().collect(root, command, 3_000, "candidate-a")?.verifiedForRevision)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `both admitted Gradle suites must execute in the owning module even when they share one task`() {
+        val root = createTempDirectory("orchard-gradle-suite-ownership-")
+        try {
+            val unit = GradleTestSuite(":app:test", "example.ControllerTest")
+            val integration = GradleTestSuite(":app:test", "example.ContentIntegrationTest")
+            val required = setOf(unit, integration)
+            val command = VerificationCommand("./gradlew", listOf("check"))
+            fun writeReport(module: String, suite: GradleTestSuite, skipped: Boolean = false) {
+                val report = root.resolve("${module}build/test-results/test/TEST-${suite.className}.xml")
+                Files.createDirectories(report.parent)
+                Files.writeString(report, """<testsuite name="${suite.className}" tests="1" skipped="${if (skipped) 1 else 0}"><testcase name="verifies">${if (skipped) "<skipped/>" else ""}</testcase></testsuite>""")
+                Files.setLastModifiedTime(report, FileTime.fromMillis(2_000))
+            }
+            fun diagnostic(startedAt: Long = 1_000): String? {
+                val evidence = JvmTestEvidenceCollector().collect(root, command, startedAt, "candidate")
+                return gradleTestSuiteDiagnostic(required, listOf(VerificationObservation(command.canonical(), 0, "hash", "", evidence)))
+            }
+            writeReport("app/", unit)
+            writeReport("", integration)
+            val wrongModule = requireNotNull(diagnostic())
+            assertTrue(":app:test (${integration.className})" in wrongModule)
+            assertTrue(unit.className !in wrongModule)
+            writeReport("app/", integration, skipped = true)
+            assertTrue(integration.className in requireNotNull(diagnostic()))
+            writeReport("app/", integration)
+            assertEquals(null, diagnostic())
+            assertTrue(integration.className in requireNotNull(diagnostic(startedAt = 3_000)))
         } finally {
             root.toFile().deleteRecursively()
         }

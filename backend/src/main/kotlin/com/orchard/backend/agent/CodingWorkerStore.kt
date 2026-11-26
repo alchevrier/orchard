@@ -8,6 +8,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Instant
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -21,6 +23,7 @@ const val CODING_EXECUTION_FAILED = "FAILED"
 const val CODING_EXECUTION_INTERRUPTED = "INTERRUPTED"
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class CodingWorkerClaim(
     val executionId: Long,
     val runId: Long,
@@ -41,6 +44,8 @@ data class CodingWorkerClaim(
     val toolchainPolicyHash: String? = null,
     val claimedAt: String = Instant.now().toString(),
     val hash: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val requiredGradleProjects: List<String> = emptyList(),
 )
 
 @Serializable
@@ -197,7 +202,8 @@ internal fun codingWorkerClaimHash(claim: CodingWorkerClaim): String = stagedPla
         "${claim.executionPlanId}:${claim.executionPlanHash.orEmpty()}:" +
         "${claim.workPackageId}:${claim.workPackageHash.orEmpty()}:" +
         "${claim.toolchainPackId.orEmpty()}:${claim.toolchainPackVersion}:" +
-        "${claim.toolchainProfileId.orEmpty()}:${claim.toolchainPolicyHash.orEmpty()}:${claim.claimedAt}"
+        "${claim.toolchainProfileId.orEmpty()}:${claim.toolchainPolicyHash.orEmpty()}:${claim.claimedAt}" +
+        if (claim.requiredGradleProjects.isEmpty()) "" else ":${Json.encodeToString(claim.requiredGradleProjects)}"
 )
 
 private fun preWorkPackageCodingWorkerClaimHash(claim: CodingWorkerClaim): String = stagedPlanHash(
@@ -306,8 +312,8 @@ private fun validateCodingWorkerEvent(
         val prePlanHash = if (planAuthority.isEmpty()) prePlanCodingWorkerClaimHash(claim.copy(hash = "")) else null
         val preCompanyHash = if (staffingAuthority.isEmpty()) preCompanyCodingWorkerClaimHash(claim.copy(hash = "")) else null
         val legacyHash = if (toolchainAuthority.isEmpty()) legacyCodingWorkerClaimHash(claim.copy(hash = "")) else null
-        require(claim.hash == currentHash || claim.hash == preWorkPackageHash || claim.hash == prePlanHash ||
-            claim.hash == preCompanyHash || claim.hash == legacyHash) {
+        require(claim.hash == currentHash || claim.requiredGradleProjects.isEmpty() &&
+            claim.hash in setOf(preWorkPackageHash, prePlanHash, preCompanyHash, legacyHash)) {
             "Coding worker claim hash mismatch"
         }
         require(executions.none { it.claim.runId == claim.runId && it.result == null }) {

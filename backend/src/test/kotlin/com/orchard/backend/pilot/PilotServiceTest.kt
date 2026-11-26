@@ -1,16 +1,29 @@
 package com.orchard.backend.pilot
 
+import com.orchard.backend.agent.CODING_ATTEMPT_BLOCKED
+import com.orchard.backend.agent.CODING_ATTEMPT_RETRY_AUTHORIZED
+import com.orchard.backend.agent.CODING_PROVIDER_FORMAT_DIAGNOSTIC
+import com.orchard.backend.agent.CodingWorkerAttempt
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_BLOCKED
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_RUNNING
+import com.orchard.backend.analysis.AnalysisExecutionProvenance
 import com.orchard.backend.analysis.RepositoryAnalysisAttempt
+import com.orchard.backend.analysis.RepositoryAnalysisPlanContent
 import com.orchard.backend.analysis.RepositoryAnalysisTickStatus
+import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.conversation.ConversationObjectiveRevision
 import com.orchard.backend.conversation.OBJECTIVE_ACTIVE
 import com.orchard.backend.config.OrchardOperationMode
 import com.orchard.backend.resource.MachineCapacitySnapshot
 import com.orchard.backend.resource.MachineResourceConfiguration
 import com.orchard.backend.resource.MachineUsagePolicy
+import com.orchard.backend.vector.DefaultModelExecutionProfiles
+import com.orchard.backend.vector.MODEL_INPUT_FORMAT_GPT_OSS_HARMONY
+import com.orchard.backend.vector.ModelBindingProfile
+import com.orchard.backend.vector.ModelProfileConfiguration
+import com.orchard.backend.vector.ModelProfileOverride
 import com.orchard.backend.vector.ModelProviderAuditEvent
+import com.orchard.backend.vector.PROVIDER_LOCALITY_LOCAL
 import com.orchard.backend.workspace.ContextManifest
 import com.orchard.backend.workspace.DispatchWorkspaceReservation
 import com.orchard.backend.workspace.ENTITY_TASK
@@ -36,6 +49,66 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.Json
 
 class PilotServiceTest {
+    @Test
+    fun `provider format block requires compatible binding selection and explicit retry before coding`() {
+        val run = run()
+        val plan = RepositoryExecutionPlan(
+            3, run.runId, 1, run.context.projectId, run.context.repository.commitHash,
+            RepositoryAnalysisPlanContent(
+                "UNIMPLEMENTED", "Implement owner", emptyList(), emptyList(), emptyList(), emptyList(),
+                operations = emptyList(), verificationCommands = emptyList(),
+            ),
+            AnalysisExecutionProvenance("analysis", "c".repeat(64), "d".repeat(64), "e".repeat(64), "f".repeat(64), 1),
+            hash = "1".repeat(64),
+        )
+        val profile = DefaultModelExecutionProfiles.boundedCodingPatch.copy(inputBudgetTokens = 16_000, outputBudgetTokens = 4_000)
+        val automatic = ModelBindingProfile(
+            "ollama:qwen", "ollama", "qwen", 32_000, profile.requiredCapabilities,
+            mapOf("locality" to PROVIDER_LOCALITY_LOCAL, "protocol" to "OLLAMA_NATIVE"),
+        )
+        val verified = automatic.copy(
+            bindingId = "ollama:gpt-oss", model = "gpt-oss:120b",
+            configuration = automatic.configuration + mapOf(
+                "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
+            ),
+        )
+        fun settings(binding: ModelBindingProfile) =
+            ModelProfileOverride(profile.id, profile.inputBudgetTokens, profile.outputBudgetTokens, binding.bindingId)
+
+        val blocked = CodingWorkerAttempt(
+            4, run.runId, plan.planId, plan.hash, CODING_ATTEMPT_BLOCKED, "PLAN_BLOCKED", CODING_PROVIDER_FORMAT_DIAGNOSTIC,
+        )
+        fun status(selected: ModelBindingProfile, attempt: CodingWorkerAttempt = blocked, running: Boolean = false) = compilePilotStatus(
+            snapshot = WorkspaceSnapshot(emptyMap(), workflowRuns = listOf(run)),
+            analysisAttempts = emptyList(), analysisPlans = listOf(plan), providerEvents = emptyList(), resources = null,
+            objectives = emptyList(), now = Instant.parse("2026-11-26T00:00:00Z"),
+            codingAttempts = listOf(attempt), codingRunning = { it == run.runId && running },
+            codingProfile = {
+                ModelProfileConfiguration(profile, profile, settings(selected), listOf(automatic, verified), listOf(automatic.bindingId, verified.bindingId))
+            },
+        )
+
+        val formatBlock = status(automatic)
+        assertEquals("BLOCKED", formatBlock.state)
+        assertEquals(CODING_PROVIDER_FORMAT_DIAGNOSTIC, formatBlock.currentOperation?.diagnostic)
+        val select = formatBlock.authorizedActions.single()
+        assertEquals("PUT", select.method)
+        assertEquals("/api/model-profiles/${profile.id}", select.path)
+        assertEquals(settings(verified), Json.decodeFromString<ModelProfileOverride>(select.requestBody.toString()))
+        assertEquals("/api/coding-worker/runs/7/tick", formatBlock.disallowedActions.single().path)
+
+        val authorize = status(verified).authorizedActions.single()
+        assertEquals("/api/coding-worker/runs/7/retry", authorize.path)
+        assertEquals("HUMAN_AUTHORITY", authorize.costClass)
+        val authorized = blocked.copy(attemptId = 5, state = CODING_ATTEMPT_RETRY_AUTHORIZED, diagnostic = "One successor authorized.")
+        val retry = status(verified, authorized).authorizedActions.single()
+        assertEquals("/api/coding-worker/runs/7/tick", retry.path)
+        assertEquals("MODEL_DELIVERY", retry.costClass)
+        assertEquals("RUNNING", status(verified, authorized, running = true).state)
+        assertEquals("inspect-provider-progress", status(verified, authorized, running = true).authorizedActions.single().id)
+        assertEquals("run-coding-worker", status(automatic, blocked.copy(executionPlanHash = "2".repeat(64))).authorizedActions.single().id)
+    }
+
     @Test
     fun `pilot initial analysis dispatch targets the selected run`() {
         val status = compilePilotStatus(

@@ -110,7 +110,7 @@ enum class WorkDefinitionStatus {
     STORAGE_UNAVAILABLE,
 }
 
-data class WorkDefinitionResult(val status: WorkDefinitionStatus, val snapshot: WorkspaceSnapshot)
+data class WorkDefinitionResult(val status: WorkDefinitionStatus, val snapshot: WorkspaceSnapshot, val diagnostic: String = "")
 
 enum class WorkflowMutationStatus {
     RECORDED,
@@ -150,6 +150,7 @@ class WorkspaceStore(
     private val enforceProjectGenesis: Boolean = false,
     private var repositoryCoordinateAdmission: RepositoryCoordinateAdmission? = null,
     private val projectArchiveStore: ProjectArchiveStore = TransientProjectArchiveStore(),
+    private val requireRepositoryCoordinateAdmission: Boolean = false,
 ) {
     private val entities = mutableListOf<WorkspaceEntity>()
     private var nextEntityId = 1
@@ -231,7 +232,7 @@ class WorkspaceStore(
         restoreCircuitProposals(circuitProposalStore.load())
         restoreCircuitDispatches(circuitDispatchStore.load())
         reconcileCircuitDispatches()
-        advanceCircuitDispatches()
+        if (!requireRepositoryCoordinateAdmission || repositoryCoordinateAdmission != null) advanceCircuitDispatches()
     }
 
     @Synchronized
@@ -769,6 +770,45 @@ class WorkspaceStore(
     }
 
     @Synchronized
+    internal fun greenfieldDispatch(projectId: Int): CircuitDispatch? {
+        if (!requireRepositoryCoordinateAdmission && repositoryCoordinateAdmission == null) return null
+        val genesis = currentProjectGenesis(projectId)
+            ?.takeIf { it.admitted && it.classification == PROJECT_GREENFIELD_LOCAL } ?: return null
+        return circuitDispatches.singleOrNull { dispatch ->
+            dispatch.state == CIRCUIT_DISPATCH_PENDING && dispatchRun(dispatch) == null &&
+                dispatch.stageId == "implementation" && dispatch.nodeId == "first-slice" &&
+                committedEntity(dispatch.scopeId, ENTITY_STORY)?.parentId == genesis.firstEpicId &&
+                activeStagedPlan(dispatch.scopeId)?.let { it.planId == dispatch.planId && it.hash == dispatch.planHash } == true
+        }
+    }
+
+    @Synchronized
+    internal fun greenfieldPlanningContext(workItemId: Int, priorHash: String? = null): GreenfieldPlanningContext? {
+        val project = committedEntity(workItemId)?.let(::projectFor) ?: return null
+        val dispatch = greenfieldDispatch(project.id)?.takeIf { it.workItemId == workItemId } ?: return null
+        val genesis = currentProjectGenesis(project.id) ?: return null
+        val head = repositoryBindings.resolveHead(project.id)?.takeIf { it.clean && it.remote.isEmpty() } ?: return null
+        val tracked = repositoryBindings.trackedPaths(head) ?: return null
+        if (!isGreenfieldScaffold(genesis.blueprint ?: return null, head, tracked)) return null
+        val definition = workDefinitions.lastOrNull {
+            it.workItemId == workItemId && (priorHash == null || it.hash == priorHash)
+        }?.takeIf { it.assessment.status == DEFINITION_READY && it.definition.greenfieldDelivery == null } ?: return null
+        return GreenfieldPlanningContext(
+            GreenfieldDeliveryBasis(dispatch.dispatchId, genesis.hash, definition.hash, head.commitHash),
+            definition.definition, genesis, head, tracked,
+        )
+    }
+
+    private fun greenfieldPlanDiagnostic(workItemId: Int, definition: WorkDefinitionSubmission): String? {
+        val plan = definition.greenfieldDelivery ?: return null
+        val context = greenfieldPlanningContext(workItemId)
+            ?: return "Initial file planning requires the pending first slice and its clean, bound scaffold."
+        return context.diagnostic(plan) ?: if (definition != context.definitionFor(plan.files)) {
+            "The initial file plan may not change admitted behavior, checks, scope, or scaffold evidence."
+        } else null
+    }
+
+    @Synchronized
     fun prepareCoordinateSuccessor(runId: Long): DefinitionCollaborationResult {
         val run = workflowRuns.singleOrNull { it.runId == runId }
             ?: return collaborationFailure(DefinitionCollaborationStatus.WORK_ITEM_NOT_FOUND, "The source run does not exist.")
@@ -864,6 +904,9 @@ class WorkspaceStore(
             "The work definition cannot change after delivery has started.",
         )
         val definition = normalizeDefinition(submission)
+        greenfieldPlanDiagnostic(workItemId, definition)?.let { diagnostic ->
+            return definitionFailure(WorkDefinitionStatus.INVALID_DEFINITION, diagnostic)
+        }
         if (!validDefinitionSize(definition)) return definitionFailure(
             WorkDefinitionStatus.INVALID_DEFINITION,
             "The work definition exceeds the supported size or contains an empty entry.",
@@ -948,12 +991,22 @@ class WorkspaceStore(
             "Definition collaboration is closed after delivery starts.",
         )
         val originalDefinition = normalizeDefinition(content.definition)
+        if (originalDefinition.greenfieldDelivery != null && actor != COLLABORATOR_LOCAL_LLM) return collaborationFailure(
+            DefinitionCollaborationStatus.INVALID_RECORD, "Admit the exact model-generated initial file plan without edits.",
+        )
+        greenfieldPlanDiagnostic(workItemId, originalDefinition)?.let { diagnostic ->
+            return collaborationFailure(DefinitionCollaborationStatus.INVALID_RECORD, diagnostic)
+        }
         val project = projectFor(workItem)
         val head = project?.let { runCatching { repositoryBindings.resolveHead(it.id) }.getOrNull() }
         val repair = if (head != null && repositoryCoordinateAdmission != null && validDefinitionSize(originalDefinition)) {
             repositoryCoordinateAdmission?.repair(requireNotNull(project).id, head.path, head.commitHash, originalDefinition)
         } else null
         val definition = repair?.definition ?: originalDefinition
+        if (originalDefinition.greenfieldDelivery != null && repair?.evidence == null) return collaborationFailure(
+            DefinitionCollaborationStatus.INVALID_RECORD,
+            repair?.diagnostic ?: "The initial file plan has no pinned scaffold evidence.",
+        )
         if (
             actor !in setOf(COLLABORATOR_HUMAN, COLLABORATOR_LOCAL_LLM) ||
             (actor == COLLABORATOR_LOCAL_LLM && provenance == null) ||
@@ -1053,9 +1106,13 @@ class WorkspaceStore(
     fun acceptDefinitionProposal(
         proposalId: Long,
         editedDefinition: WorkDefinitionSubmission? = null,
+        expectedProposalHash: String? = null,
     ): WorkDefinitionResult {
         val proposal = collaborationEvents.mapNotNull { it.proposal }.firstOrNull { it.proposalId == proposalId }
             ?: return definitionFailure(WorkDefinitionStatus.WORK_ITEM_NOT_FOUND, "The proposal does not exist.")
+        if ((expectedProposalHash != null || proposal.content.definition.greenfieldDelivery != null) &&
+            proposal.hash != expectedProposalHash
+        ) return definitionFailure(WorkDefinitionStatus.INVALID_DEFINITION, "The exact work-definition proposal hash is required.")
         val workItem = committedEntity(proposal.workItemId)
             ?: return definitionFailure(WorkDefinitionStatus.WORK_ITEM_NOT_FOUND, "The proposal work item does not exist.")
         if (!WorkflowStepEngine.canPerform(
@@ -1437,11 +1494,30 @@ class WorkspaceStore(
             WorkflowStartStatus.REPOSITORY_DIRTY,
             "Commit or discard existing repository changes before pinning workflow context.",
         )
+        val firstDispatch = greenfieldDispatch(project.id)?.takeIf { it.workItemId == workItemId }
+        val initialPlan = workDefinition.definition.greenfieldDelivery
+        if (firstDispatch != null || initialPlan != null) {
+            if (initialPlan == null) return workflowFailure(
+                WorkflowStartStatus.WORK_DEFINITION_NOT_READY,
+                "The pending greenfield first slice requires an admitted initial file plan.",
+            )
+            val initialContext = greenfieldPlanningContext(workItemId, initialPlan.basis.definitionHash)
+            val diagnostic = when {
+                firstDispatch?.dispatchId != circuitDispatchId -> "The initial file plan requires its exact staged dispatch."
+                initialContext == null -> "The admitted initial file plan no longer matches the bound scaffold."
+                else -> initialContext.diagnostic(initialPlan)
+            }
+            if (diagnostic != null) return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY, diagnostic)
+        }
         val coordinateAdmission = repositoryCoordinateAdmission?.assess(
             project.id,
             head.path,
             head.commitHash,
             workDefinition.definition.repositoryCoordinates,
+        )
+        if (coordinateAdmission == null && requireRepositoryCoordinateAdmission) return workflowFailure(
+            WorkflowStartStatus.COORDINATE_ADMISSION_BLOCKED,
+            "Repository coordinate admission is not available.",
         )
         if (coordinateAdmission != null && coordinateAdmission.status != RepositoryCoordinateAdmissionStatus.READY) {
             return workflowFailure(
@@ -3202,7 +3278,7 @@ class WorkspaceStore(
 
     private fun definitionFailure(status: WorkDefinitionStatus, message: String): WorkDefinitionResult {
         workflowMessage = message
-        return WorkDefinitionResult(status, snapshot(MESSAGE_WORK_DEFINITION))
+        return WorkDefinitionResult(status, snapshot(MESSAGE_WORK_DEFINITION), message)
     }
 
     private fun collaborationFailure(
@@ -3210,7 +3286,7 @@ class WorkspaceStore(
         message: String,
     ): DefinitionCollaborationResult {
         workflowMessage = message
-        return DefinitionCollaborationResult(status, snapshot(MESSAGE_DEFINITION_COLLABORATION))
+        return DefinitionCollaborationResult(status, snapshot(MESSAGE_DEFINITION_COLLABORATION), diagnostic = message)
     }
 
     private fun definitionFailureFromCollaboration(result: DefinitionCollaborationResult): WorkDefinitionResult {
@@ -3222,7 +3298,7 @@ class WorkspaceStore(
             DefinitionCollaborationStatus.STORAGE_UNAVAILABLE -> WorkDefinitionStatus.STORAGE_UNAVAILABLE
             DefinitionCollaborationStatus.RECORDED -> WorkDefinitionStatus.STORAGE_UNAVAILABLE
         }
-        return WorkDefinitionResult(status, result.snapshot)
+        return WorkDefinitionResult(status, result.snapshot, result.diagnostic)
     }
 
     private fun normalizeDefinition(submission: WorkDefinitionSubmission): WorkDefinitionSubmission = submission.copy(
