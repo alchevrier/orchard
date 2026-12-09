@@ -52,10 +52,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 cd "$ROOT_DIR"
-orchard_activate_java
-require_command java
-if ! orchard_java_is_supported; then
-	echo "Orchard requires JDK 21 or newer. Run ./setup_orchard.sh first." >&2
+if ! orchard_activate_java; then
+	echo "Orchard requires JDK $ORCHARD_JAVA_LTS_MAJOR LTS. Run ./setup_orchard.sh first." >&2
 	exit 1
 fi
 require_command git

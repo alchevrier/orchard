@@ -10,12 +10,12 @@ CHECK_ONLY=0
 SKIP_MODEL=0
 
 usage() {
-	cat <<'EOF'
+	cat <<EOF
 Usage: ./setup_orchard.sh [--check] [--skip-ollama]
 
 Install Orchard's runtime prerequisites on macOS or Linux, download the default
 Ollama models for this machine, and build the application. Existing installations
-are preserved. Java is installed through SDKMAN when JDK 21+ is unavailable.
+are preserved. Setup asks before installing the required JDK $ORCHARD_JAVA_LTS_MAJOR LTS through SDKMAN.
 Override selection with ORCHARD_MODELS=model-a,model-b.
 
 	--check        Report missing prerequisites without installing anything
@@ -142,10 +142,9 @@ start_ollama() {
 }
 
 check_prerequisites() {
-	orchard_activate_java
 	local missing=()
-	if ! orchard_java_is_supported; then
-		missing+=("JDK 21+")
+	if ! orchard_activate_java; then
+		missing+=("JDK $ORCHARD_JAVA_LTS_MAJOR LTS")
 	fi
 	local commands=(git curl zip unzip)
 	if [[ "$SKIP_MODEL" -eq 0 ]]; then
@@ -181,7 +180,7 @@ case "$(uname -s)" in
 	*) echo "Orchard setup supports macOS and Linux." >&2; exit 1 ;;
 esac
 
-log "Ensuring JDK 21+ through SDKMAN"
+log "Ensuring JDK $ORCHARD_JAVA_LTS_MAJOR LTS"
 orchard_install_java
 check_prerequisites
 

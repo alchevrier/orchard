@@ -7,11 +7,12 @@ The supported setup scripts target Linux and macOS.
 Required for every installation:
 
 - Git on `PATH`.
+- JDK 25 LTS.
 - `curl` for launcher readiness checks.
 - `zip` and `unzip` for SDKMAN.
 - A Compose Desktop-compatible graphical environment.
 
-`./setup_orchard.sh` preserves an existing JDK 21+ or installs the current stable Java through SDKMAN without modifying shell startup files. Set `ORCHARD_JAVA_CANDIDATE` to an exact SDKMAN Java identifier when a specific distribution or patch version is required.
+Setup and launch reuse an installed JDK 25, including a non-default SDKMAN candidate, without changing the SDKMAN default or shell startup files. If none is available, setup asks before installing its pinned JDK 25 LTS candidate through SDKMAN. Set `ORCHARD_JAVA_CANDIDATE` to an exact JDK 25 SDKMAN identifier to select a specific distribution or patch version. The launcher does not install Java.
 
 For the default local model stack, install Ollama. Orchard selects and installs a model set from physical or unified memory; Ollama is optional when you intend to configure LM Studio or another OpenAI-compatible provider.
 
@@ -26,7 +27,7 @@ From the repository root:
 The script:
 
 - installs or verifies Git, `curl`, `zip`, and `unzip`;
-- installs JDK 21+ through SDKMAN when no compatible Java is already available;
+- checks for JDK 25 LTS and asks for approval to install it through SDKMAN if missing;
 - installs Linux desktop runtime libraries where supported;
 - detects classic PC or Apple silicon memory capacity;
 - installs Ollama and downloads the recommended general and coding models;

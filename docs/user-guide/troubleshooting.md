@@ -20,13 +20,7 @@ If an API port is already occupied, `run_orchard.sh` attempts to reuse it only w
 
 ### JDK or Gradle Fails
 
-Verify Java 21 or newer:
-
-```bash
-java -version
-```
-
-Then rerun the diagnostic setup:
+Check whether the scripts can select an installed JDK 25 LTS, even if `java -version` reports a different default:
 
 ```bash
 ./setup_orchard.sh --check

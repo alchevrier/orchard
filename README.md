@@ -682,7 +682,7 @@ Milestone 9.3 boundaries:
 
 ## Quick Start
 
-Scripted onboarding supports Linux and macOS. The setup script installs JDK 21+ through SDKMAN when needed and uses native package managers for the remaining prerequisites. Ollama is optional when using another configured provider.
+Scripted onboarding supports Linux and macOS and requires the current supported Java LTS release (JDK 25). Setup asks before installing a missing JDK through SDKMAN and uses native package managers for the other prerequisites. Ollama is optional when using another configured provider.
 
 ```bash
 ./setup_orchard.sh

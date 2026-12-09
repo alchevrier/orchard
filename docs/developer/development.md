@@ -2,7 +2,7 @@
 
 ## Toolchain
 
-- JDK 21 or newer.
+- JDK 25 LTS.
 - Kotlin Multiplatform `2.1.21`.
 - Compose Multiplatform `1.8.2`.
 - Ktor `3.1.3`.
@@ -16,6 +16,8 @@ Use the setup script on Linux or macOS, or install prerequisites manually:
 ./setup_orchard.sh --check
 ./setup_orchard.sh --skip-ollama
 ```
+
+The setup and launcher scripts share the JDK LTS policy in [java_runtime.sh](../../java_runtime.sh). When adopting a new LTS, verify the Gradle wrapper and Kotlin compatibility before updating the required major and SDKMAN candidate together.
 
 ## Build and Test
 
