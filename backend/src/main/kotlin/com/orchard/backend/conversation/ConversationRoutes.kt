@@ -86,7 +86,9 @@ fun Route.conversationRoutes(conductor: ConversationConductorService) {
             call.respond(HttpStatusCode.BadRequest)
             return@post
         }
-        val result = conductor.continueProjectSetup(objectiveId, request.actor)
+        val result = conductor.continueProjectSetup(
+            objectiveId, request.actor, request.buildRepairBasisHash, request.buildFeedbackHash, request.allowVerifiedFeedbackRetry,
+        )
         call.respond(conversationStatus(result.status), result.toApiResponse())
     }
 }

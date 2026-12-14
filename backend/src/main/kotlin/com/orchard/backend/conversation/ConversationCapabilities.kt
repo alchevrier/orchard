@@ -113,7 +113,10 @@ fun defaultConversationCapabilities(
     repositoryOnboarding: RepositoryOnboardingService? = null,
     modelProviderRegistry: ModelProviderRegistry? = null,
     json: Json = Json { encodeDefaults = true; ignoreUnknownKeys = false },
+    greenfieldBuild: GreenfieldBuildCapability? = null,
 ): ConversationCapabilityRegistry = ConversationCapabilityRegistry(listOfNotNull(
+    greenfieldBuild,
+    greenfieldBuild?.promotion,
     object : ConversationCapability {
         override val descriptor = descriptor(
             CAPABILITY_ARCHIVE_PROJECT,

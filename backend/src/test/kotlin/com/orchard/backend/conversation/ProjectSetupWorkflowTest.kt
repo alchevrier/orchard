@@ -2,14 +2,28 @@ package com.orchard.backend.conversation
 
 import com.orchard.backend.agent.BoundedCodingToolBatch
 import com.orchard.backend.agent.BoundedCodingToolOperation
+import com.orchard.backend.agent.CODING_ATTEMPT_BLOCKED
+import com.orchard.backend.agent.CODING_EXECUTION_FAILED
+import com.orchard.backend.agent.CodingWorkerAttempt
+import com.orchard.backend.agent.CodingWorkerClaim
+import com.orchard.backend.agent.CodingWorkerEvent
+import com.orchard.backend.agent.CodingWorkerResult
 import com.orchard.backend.agent.CodingWorkerService
 import com.orchard.backend.agent.CodingWorkerTickStatus
+import com.orchard.backend.agent.CodingWorkspaceGateway
 import com.orchard.backend.agent.DefinitionIntelligenceService
 import com.orchard.backend.agent.GenesisIntelligenceService
 import com.orchard.backend.agent.GenesisProposalOutput
 import com.orchard.backend.agent.GreenfieldFileIntent
 import com.orchard.backend.agent.GreenfieldFilePlanOutput
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.agent.PostRunGradleFeedback
+import com.orchard.backend.agent.TransientCodingWorkerAttemptStore
+import com.orchard.backend.agent.TransientCodingWorkerStore
+import com.orchard.backend.agent.VerificationCommand
+import com.orchard.backend.agent.VerificationObservation
+import com.orchard.backend.agent.codingWorkerClaimHash
+import com.orchard.backend.agent.codingWorkerResultHash
 import com.orchard.backend.analysis.FileRepositoryIntelligenceGraphStore
 import com.orchard.backend.analysis.FileRepositoryIntelligenceLifecycleStore
 import com.orchard.backend.analysis.RepositoryAnalysisService
@@ -20,12 +34,23 @@ import com.orchard.backend.analysis.RepositoryIntelligenceRunEnsureStatus
 import com.orchard.backend.analysis.RepositoryIntelligenceService
 import com.orchard.backend.analysis.compileExecutableWorkPackage
 import com.orchard.backend.analysis.verifyExecutableWorkPackage
+import com.orchard.backend.attention.PERSISTENCE_BUDGET_EXHAUSTED
+import com.orchard.backend.attention.GreenfieldBuildCheck
+import com.orchard.backend.attention.PersistenceDecision
+import com.orchard.backend.attention.TransientPersistenceStopStore
+import com.orchard.backend.attention.activeReleaseJavaCompilerMajor
+import com.orchard.backend.attention.approvedJavaLtsMajor
+import com.orchard.backend.attention.greenfieldBuildAttentionHash
+import com.orchard.backend.attention.newPersistenceStopRecord
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.company.CompanyCircuitService
 import com.orchard.backend.company.CompanyControlService
 import com.orchard.backend.config.OrchardOperationMode
 import com.orchard.backend.pilot.PilotService
+import com.orchard.backend.vector.DefaultModelExecutionProfiles
+import com.orchard.backend.vector.FileModelProfileSettingsStore
 import com.orchard.backend.vector.ModelGeneration
+import com.orchard.backend.vector.ModelProfileOverride
 import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.ModelBindingProfile
 import com.orchard.backend.vector.MODEL_CAPABILITY_STRICT_JSON
@@ -40,6 +65,7 @@ import com.orchard.backend.workspace.ExperienceContract
 import com.orchard.backend.workspace.FileCircuitDispatchStore
 import com.orchard.backend.workspace.FileDefinitionCollaborationStore
 import com.orchard.backend.workspace.FileDesignGovernanceStore
+import com.orchard.backend.workspace.FileGreenfieldBuildReceiptStore
 import com.orchard.backend.workspace.FileModelExperienceStore
 import com.orchard.backend.workspace.FileProjectGenesisStore
 import com.orchard.backend.workspace.FileRepositoryBindingStore
@@ -50,9 +76,11 @@ import com.orchard.backend.workspace.FileWorkspaceRepository
 import com.orchard.backend.workspace.GreenfieldFileAction
 import com.orchard.backend.workspace.GreenfieldFileOperation
 import com.orchard.backend.workspace.MESSAGE_READY
+import com.orchard.backend.workspace.ModelExecutionObservationDraft
 import com.orchard.backend.workspace.ProjectGenesisSubmission
 import com.orchard.backend.workspace.RepositoryBlueprint
 import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.WorkflowStartStatus
 import com.orchard.backend.workspaceApi
 import io.ktor.client.request.get
 import io.ktor.client.request.post
@@ -68,22 +96,1236 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class ProjectSetupWorkflowTest {
     @Test
+    fun `authorized successor preserves exhaustion and feeds the actual failed command to exactly one repair`() = runTest {
+        assertNull(runGovernedFeedback(repairFailure = null))
+    }
+
+    @Test
+    fun `terminal repeat of a Gradle linkage failure proposes a scaffold correction`() = runTest {
+        val feedback = assertNotNull(runGovernedFeedback(repairFailure = GRADLE_PLUGIN_FAILURE))
+        assertEquals(":compileKotlin", feedback.failedTask)
+        assertEquals(":app", feedback.requiredGradleProjects.single())
+        assertEquals(GRADLE_MISSING_METHOD, feedback.missingGradleApi)
+        assertTrue("before model-backed coding" in feedback.recommendedChange)
+    }
+
+    @Test
+    fun `another nonzero Gradle build exit with a different missing API is not the same failure`() = runTest {
+        assertNull(runGovernedFeedback(repairFailure = GRADLE_PLUGIN_FAILURE.replace("getArtifacts", "getFiles")))
+    }
+
+    private suspend fun runGovernedFeedback(repairFailure: String?): PostRunGradleFeedback? =
+        Fixture(graphAdmission = true, gradleModule = "app").use { fixture ->
+            repeat(8) { fixture.advance() }
+            val run = fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+            val reservation = requireNotNull(run.context.workspaceReservation)
+            assertEquals(RepositoryIntelligenceRunEnsureStatus.READY,
+                RepositoryIntelligenceService(fixture.workspace, fixture.importer).ensure(run.runId).status)
+            val analysis = RepositoryAnalysisService(fixture.workspace, emptyList(), repositoryIntelligenceImporter = fixture.importer)
+            val plan = requireNotNull(analysis.tick(run.runId).plan)
+            val attempts = TransientCodingWorkerAttemptStore()
+            val executions = TransientCodingWorkerStore()
+            val stops = TransientPersistenceStopStore()
+            val model = requireNotNull(fixture.workspace.recordModelExecution(ModelExecutionObservationDraft(
+                DefaultModelExecutionProfiles.boundedCodingPatch, fixture.model.bindingProfile(), "DELIVER_CHANGE:CODING_PATCH",
+                run.context.workItemId, "a".repeat(64), "b".repeat(64), inputTokens = 100, outputTokens = 50,
+                latencyMillis = 100, schemaValid = false,
+            )))
+            val legacyClaim = CodingWorkerClaim(1, run.runId, 1, run.context.hash, reservation.path, "a".repeat(64),
+                executionPlanId = plan.planId, executionPlanHash = plan.hash, hash = "")
+            val legacyResult = CodingWorkerResult(1, CODING_EXECUTION_FAILED, model.executionId, diagnostic = "Legacy patch failed.", hash = "")
+            executions.append(CodingWorkerEvent(1, claim = legacyClaim.copy(hash = codingWorkerClaimHash(legacyClaim))))
+            executions.append(CodingWorkerEvent(2, result = legacyResult.copy(hash = codingWorkerResultHash(legacyResult))))
+            val stop = stops.appendNext { id ->
+                newPersistenceStopRecord(id, run.runId, "coding-run-${run.runId}", plan.hash, PersistenceDecision(
+                    PERSISTENCE_BUDGET_EXHAUSTED, "The purpose-linked workflow exhausted its cumulative inference budget.",
+                    1, 100, 50, 100, "b".repeat(64),
+                ))
+            }
+            attempts.appendNext { id ->
+                CodingWorkerAttempt(id, run.runId, plan.planId, plan.hash, CODING_ATTEMPT_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED.name,
+                    "Coding persistence stopped with ${stop.outcome}: ${stop.diagnostic}")
+            }
+            val local = LocalCodingWorkspaceGateway()
+            val outputHash = "c".repeat(64)
+            val repairOutputHash = "d".repeat(64)
+            var buildChecks = 0
+            val gateway = object : CodingWorkspaceGateway by local {
+                override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String): VerificationObservation =
+                    when (++buildChecks) {
+                        1 -> VerificationObservation(evidenceCommand, 1, outputHash, "$GRADLE_PLUGIN_FAILURE\nBUILD FAILED in 4s")
+                        2 -> VerificationObservation(evidenceCommand, 1, repairOutputHash, "${requireNotNull(repairFailure)}\nBUILD FAILED in 2s")
+                        else -> error("The feedback loop ran an unexpected verification command: $evidenceCommand")
+                    }
+            }
+            val prompts = mutableListOf<String>()
+            val coder = object : ModelProvider by fixture.model {
+                override fun bindingProfile() = fixture.model.bindingProfile().copy(model = "gpt-oss:120b", configuration = mapOf(
+                    "protocol" to "OLLAMA_NATIVE", "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
+                ))
+
+                override suspend fun executeGreenfieldCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>): ModelGeneration {
+                    prompts += prompt
+                    if (prompts.size > 1 && repairFailure == null) return ModelGeneration("{}", 100, 50)
+                    val files = fixture.model.initialFiles.map {
+                        val content = when (it.path) {
+                            "settings.gradle.kts" -> "rootProject.name = \"fixture\"\ninclude(\":app\")\n"
+                            "build.gradle.kts" -> "project(\":app\") { pluginManager.apply(\"java\") }\n"
+                            else -> "// implementation ${prompts.size} for ${it.path}\n"
+                        }
+                        BoundedCodingToolOperation(if (it.action == GreenfieldFileAction.MODIFY) "REWRITE_FILE" else "CREATE_FILE", it.path, content = content)
+                    }
+                    val expectedRevision = codingEnvelope(prompt).getValue("currentRevision").jsonPrimitive.content
+                    return ModelGeneration(Json.encodeToString(BoundedCodingToolBatch("Implement slice", expectedRevision, files)), 100, 50)
+                }
+            }
+            val worker = CodingWorkerService(fixture.workspace, listOf(coder), workerStore = executions, workspaceGateway = gateway,
+                retryBudget = 1, repositoryAnalysis = analysis, attemptStore = attempts, persistenceStopStore = stops)
+            val pilot = PilotService(fixture.workspace, analysis, operationMode = OrchardOperationMode.PILOTED, codingWorker = worker)
+            assertEquals("authorize-coding-feedback-continuation", pilot.status().authorizedActions.single().id)
+            assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, worker.authorizeRetry(run.runId).status)
+            assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, worker.authorizeFeedbackContinuation(run.runId, "d".repeat(64)).status)
+            assertEquals(CodingWorkerTickStatus.RETRY_AUTHORIZED, worker.authorizeFeedbackContinuation(run.runId, stop.hash).status)
+            assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, worker.authorizeFeedbackContinuation(run.runId, stop.hash).status)
+            val failed = worker.tick(run.runId)
+            assertEquals(CodingWorkerTickStatus.VERIFICATION_FAILED, failed.status, failed.diagnostic)
+            assertTrue(GRADLE_MISSING_METHOD in failed.diagnostic.orEmpty(), failed.diagnostic)
+            val revision = requireNotNull(failed.execution?.result?.revision)
+            val repairReady = pilot.status()
+            assertEquals("retry-coding-worker", repairReady.authorizedActions.single().id)
+            assertNull(repairReady.postRunFeedback)
+            val repair = worker.tick(run.runId)
+            val outcome = if (repairFailure == null) CodingWorkerTickStatus.INVALID_PROPOSAL else CodingWorkerTickStatus.VERIFICATION_FAILED
+            assertEquals(outcome, repair.status, repair.diagnostic)
+            assertTrue(promptContainsFailure(prompts.last(), revision, outputHash))
+            assertEquals(2, prompts.size)
+            val terminal = pilot.status()
+            assertEquals("BLOCKED", terminal.state)
+            assertTrue(terminal.authorizedActions.isEmpty())
+            assertEquals(if (repairFailure == null) 1 else 2, buildChecks)
+            assertEquals(listOf(stop), stops.load())
+            terminal.postRunFeedback?.also { feedback ->
+                val checks = fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.single().evidence.filter { it.kind == "BUILD" }
+                assertEquals(checks.map { it.evidenceId }, feedback.failedChecks.map { it.evidenceId })
+                assertEquals(checks.last().command, feedback.command)
+                assertEquals(listOf(revision, repair.execution?.result?.revision), feedback.failedChecks.map { it.revision })
+                assertEquals(2, feedback.failedChecks.map { it.revision }.distinct().size)
+                assertEquals(listOf(outputHash, repairOutputHash), feedback.failedChecks.map { it.outputHash })
+                assertEquals(plan.hash, feedback.executionPlanHash)
+                assertEquals(terminal.currentOperation?.attemptId, feedback.blockingAttemptId)
+            }
+        }
+
+    @Test
+    fun `ordinary greenfield retry replaces failed check attention and reads the rejected revision`() = runTest {
+        Fixture(graphAdmission = true).use { fixture ->
+            repeat(8) { fixture.advance() }
+            val run = fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+            val intelligence = RepositoryIntelligenceService(fixture.workspace, fixture.importer)
+            assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.ensure(run.runId).status)
+            val executions = TransientCodingWorkerStore()
+            val analysis = RepositoryAnalysisService(fixture.workspace, emptyList(), repositoryIntelligenceImporter = fixture.importer,
+                codingWorkerStore = executions)
+            val plan = requireNotNull(analysis.tick(run.runId).plan)
+            val prompts = mutableListOf<String>()
+            val source = "src/main/java/example/Service.java"
+            val gateway = object : CodingWorkspaceGateway by LocalCodingWorkspaceGateway() {
+                override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String) =
+                    VerificationObservation(evidenceCommand, 1, "a".repeat(64), "$source:1: error: missing dependency")
+            }
+            val coder = object : ModelProvider by fixture.model {
+                override fun bindingProfile() = fixture.model.bindingProfile().copy(model = "gpt-oss:120b", configuration = mapOf(
+                    "protocol" to "OLLAMA_NATIVE", "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
+                ))
+                override suspend fun executeGreenfieldCodingPatch(
+                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>,
+                ): ModelGeneration {
+                    prompts += prompt
+                    if (prompts.size > 1) return ModelGeneration("{}", 100, 50)
+                    val files = fixture.model.initialFiles.map {
+                        BoundedCodingToolOperation(if (it.action == GreenfieldFileAction.MODIFY) "REWRITE_FILE" else "CREATE_FILE",
+                            it.path, content = if (it.path == "build.gradle.kts") "plugins { java }\n" else "// rejected source at ${it.path}\n")
+                    }
+                    return ModelGeneration(Json.encodeToString(BoundedCodingToolBatch("Implement slice", plan.baseRevision, files)), 100, 50)
+                }
+            }
+            val worker = CodingWorkerService(fixture.workspace, listOf(coder), workerStore = executions,
+                workspaceGateway = gateway, repositoryAnalysis = analysis)
+            val failed = worker.tick(run.runId)
+            assertEquals(CodingWorkerTickStatus.VERIFICATION_FAILED, failed.status, failed.diagnostic)
+            val revision = requireNotNull(failed.execution?.result?.revision)
+            assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.ensure(run.runId).status)
+            val retry = worker.tick(run.runId)
+            assertEquals(CodingWorkerTickStatus.INVALID_PROPOSAL, retry.status, retry.diagnostic)
+            val refreshed = codingEnvelope(prompts.last())
+            val diagnostic = refreshed.getValue("priorRejectedCodingDiagnostic").jsonPrimitive.content
+            assertTrue(revision in diagnostic && "missing dependency" in diagnostic && "rejected source at $source" in diagnostic, diagnostic)
+            fun frame(prompt: String) = codingEnvelope(prompt).getValue("attention").jsonObject.getValue("frame").jsonObject
+            assertNull(frame(prompts.first())["failedCheck"])
+            assertNotNull(frame(prompts.last())["failedCheck"])
+            assertEquals(2, prompts.size)
+        }
+    }
+
+    private fun promptContainsFailure(prompt: String, revision: String, outputHash: String): Boolean {
+        val diagnostic = codingEnvelope(prompt).getValue("priorRejectedCodingDiagnostic").jsonPrimitive.content
+        return GRADLE_MISSING_METHOD in diagnostic && revision in diagnostic && outputHash in diagnostic
+    }
+
+    private fun codingEnvelope(prompt: String): JsonObject =
+        Json.parseToJsonElement(prompt.substringAfter("Authoritative coding execution envelope:\n")).jsonObject
+
+    @Test
+    fun `a root-only blueprint releases the first slice on the root scaffold`() = runTest {
+        Fixture(graphAdmission = true).use { fixture ->
+            val pilot = PilotService(fixture.workspace, conversationConductor = fixture.conductor, operationMode = OrchardOperationMode.PILOTED)
+            assertEquals(
+                "/api/conversation-objectives/${fixture.objectiveId}/continue",
+                pilot.status(projectId = 1).authorizedActions.single().path,
+            )
+            assertTrue(pilot.status(projectId = 2).authorizedActions.isEmpty())
+            repeat(8) { fixture.advance() }
+            fixture.reload()
+            val snapshot = fixture.workspace.snapshot(MESSAGE_READY)
+            val blueprint = requireNotNull(snapshot.projectGenesis.single().revision?.blueprint)
+            val repository = snapshot.repositories.getValue(1)
+            val slice = requireNotNull(snapshot.workflowRuns.single().workDefinition?.definition?.greenfieldDelivery)
+            assertTrue(blueprint.modules.isEmpty())
+            assertTrue(Files.notExists(Path.of(repository.path, "app")))
+            assertEquals(LocalCodingWorkspaceGateway().currentRevision(repository.path), slice.basis.repositoryRevision)
+            assertEquals(
+                listOf("build.gradle.kts", "src/main/java/example/Service.java", "src/test/java/example/ServiceTest.java"),
+                slice.files.map { it.path },
+            )
+            assertEquals(ProjectSetupStatus.HANDED_OFF, fixture.state().status)
+        }
+    }
+
+    @Test
+    fun `Gradle build preparation requires the approved LTS before inference and rechecks it before a build`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val approved = approvedJavaLtsMajor
+            val remaining = fixture.state().remainingBuildAttempts
+            for (compiler in listOf(approved - 1, approved + 1, null)) {
+                fixture.releaseCompilerMajor = compiler
+                val state = fixture.state()
+                assertEquals(ProjectSetupStep.PREPARE_BUILD, state.step)
+                assertEquals(ProjectSetupStatus.BLOCKED, state.status)
+                assertEquals(remaining, state.remainingBuildAttempts)
+                assertTrue("requires JDK $approved LTS" in state.diagnostic, state.diagnostic)
+                val result = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+                assertEquals(ConversationOperationStatus.REJECTED, result.status)
+                assertEquals(state.diagnostic, result.diagnostic)
+            }
+            assertTrue(PilotService(fixture.workspace, conversationConductor = fixture.conductor).status(1).authorizedActions.isEmpty())
+            assertEquals(0, fixture.model.buildCalls)
+            assertTrue(fixture.buildReceipts().isEmpty())
+
+            fixture.releaseCompilerMajor = approved
+            val pending = fixture.proposeBuild("plugins { java }\n")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, pending.status, pending.diagnostic)
+            val prerequisite = assertNotNull(fixture.model.lastBuildInstructions?.frame?.activeBuild?.javaPrerequisite)
+            assertEquals(approved, prerequisite.approvedLtsMajor)
+            assertEquals(approved, prerequisite.activeReleaseCompilerMajor)
+
+            fixture.releaseCompilerMajor = approved - 1
+            val rejected = fixture.admit(pending)
+            assertEquals(ConversationOperationStatus.REJECTED, rejected.status, rejected.diagnostic)
+            assertTrue("requires JDK $approved LTS" in rejected.diagnostic, rejected.diagnostic)
+            assertTrue(fixture.buildReceipts().isEmpty())
+        }
+    }
+
+    @Test
+    fun `non JVM build preparation does not require a Java compiler`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            fixture.model.toolchain = "node"
+            fixture.releaseCompilerMajor = null
+            repeat(7) { fixture.advance() }
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+            assertEquals(ProjectSetupStatus.READY, fixture.state().status)
+        }
+    }
+
+    @Test
+    fun `build preparation accepts only files and pins the command before admission`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+            val snapshot = fixture.workspace.snapshot(MESSAGE_READY)
+            val repository = snapshot.repositories.getValue(1)
+            val scaffold = LocalCodingWorkspaceGateway().currentRevision(repository.path)
+            val allowed = GreenfieldBuildFile("build.gradle.kts", "plugins { java }\n")
+            for ((output, diagnostic) in listOf(
+                """{"speechAct":"PROPOSE_DOMAIN_ACTION","payloadJson":"{}"}""" to "must contain only the files field",
+                """{"files":[{"path":"build.gradle.kts","content":42}]}""" to "files[0] must contain only path and content strings",
+                Json.encodeToString(GreenfieldBuildDraft(listOf(allowed.copy(path = "src/main/java/App.java")))) to
+                    "outside the allowed build configuration",
+            )) {
+                val rejected = fixture.proposeBuildOutput(output)
+                assertEquals(ConversationOperationStatus.REJECTED, rejected.status, rejected.diagnostic)
+                assertTrue(diagnostic in rejected.diagnostic, rejected.diagnostic)
+                assertEquals(rejected.diagnostic, rejected.projection?.messages?.last()?.content)
+                assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+                assertNull(fixture.state().commandId)
+            }
+
+            val pending = fixture.proposeBuild(allowed.content)
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, pending.status, pending.diagnostic)
+            val command = requireNotNull(pending.projection).commands.last()
+            val payload = Json.decodeFromString<GreenfieldBuildProposal>(command.proposal.payloadJson)
+            assertEquals(CAPABILITY_PREPARE_GREENFIELD_BUILD, command.proposal.capabilityId)
+            assertEquals(1, payload.projectId)
+            assertEquals(snapshot.circuitDispatches.single().dispatch.workItemId, payload.workItemId)
+            assertEquals(snapshot.projectGenesis.single().revision?.hash, payload.genesisHash)
+            assertEquals(scaffold, payload.baseRevision)
+            assertEquals(listOf(allowed), payload.files)
+            assertNull(command.admission)
+            assertTrue(fixture.buildReceipts().isEmpty())
+            assertEquals(scaffold, LocalCodingWorkspaceGateway().currentRevision(repository.path))
+            assertEquals(0, fixture.interpretations)
+            assertEquals(4, fixture.model.buildCalls)
+        }
+    }
+
+    @Test
+    fun `a repair tests the active compiler and receives the observation without spending a build attempt`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val failed = fixture.admit(fixture.proposeBuild(failedBuildScript("build readiness fixture failed")))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val failedReceipt = fixture.buildReceipts().single()
+            val remaining = fixture.state().remainingBuildAttempts
+            val currentMajor = Runtime.version().feature()
+            val requestedMajor = currentMajor + 1
+            fixture.model.buildOutputs.add(hypothesisDraft(requestedMajor))
+            fixture.model.buildOutputs.add(buildDraft("plugins { java }\n"))
+
+            val result = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, result.status, result.diagnostic)
+            val (initial, followUp) = fixture.model.buildRequests.takeLast(2)
+            assertNull(initial.hypothesisObservation)
+            val observation = assertIs<GreenfieldBuildHypothesisObservation.ActiveCompiler>(followUp.hypothesisObservation)
+            assertEquals(GreenfieldBuildHypothesisOutcome.REFUTED, observation.outcome)
+            assertEquals(requestedMajor, observation.requestedCompilerMajor)
+            assertEquals(currentMajor, observation.observedCompilerMajor)
+            assertEquals(initial.frame.hash, observation.frameHash)
+            assertEquals(initial.frame, followUp.frame)
+            assertEquals(initial.previousFiles, followUp.previousFiles)
+            assertEquals(failedReceipt.hash, followUp.frame.activeBuild.failedEvidence?.receiptHash)
+            val projection = assertNotNull(result.projection)
+            val command = projection.commands.last()
+            assertNull(command.admission)
+            val payload = Json.decodeFromString<GreenfieldBuildProposal>(command.proposal.payloadJson)
+            assertEquals(observation.frameHash, payload.attentionFrameHash)
+            assertEquals(listOf(failedReceipt), fixture.buildReceipts())
+            assertEquals(remaining, fixture.state().remainingBuildAttempts)
+            val activity = projection.activities.single { it.authorityType == "GREENFIELD_BUILD_HYPOTHESIS" }
+            assertEquals(observation.frameHash, activity.authorityId)
+            assertEquals(observation.hash, activity.authorityHash)
+            fixture.reload()
+            assertTrue(activity in assertNotNull(fixture.conductor.projection(projection.conversation.conversationId)).activities)
+        }
+    }
+
+    @Test
+    fun `a Gradle repair checks an exact plugin against the failed wrapper before proposing edits`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val pluginCheck = """{"checkGradlePluginCompatibility":{"pluginId":"io.spring.dependency-management","pluginVersion":"1.1.4"}}"""
+            val unavailable = fixture.proposeBuildOutput(pluginCheck)
+            assertEquals(ConversationOperationStatus.REJECTED, unavailable.status)
+            assertTrue("No hypothesis check is available" in unavailable.diagnostic)
+
+            val failed = fixture.admit(fixture.proposeBuild(failedBuildScript("'$GRADLE_MISSING_METHOD'")))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val receipt = fixture.buildReceipts().single()
+            val remaining = fixture.state().remainingBuildAttempts
+            val skipped = fixture.proposeBuild("plugins { java }\n")
+            assertEquals(ConversationOperationStatus.REJECTED, skipped.status)
+            assertTrue("requires checkGradlePluginCompatibility before file edits" in skipped.diagnostic)
+            val malformed = fixture.proposeBuildOutput(pluginCheck.replace("}}", ""","command":"./gradlew tasks"}}"""))
+            assertEquals(ConversationOperationStatus.REJECTED, malformed.status)
+            assertTrue("requires only an exact pluginId and pluginVersion" in malformed.diagnostic)
+
+            fixture.model.buildOutputs.add(pluginCheck)
+            fixture.model.buildOutputs.add(buildDraft("plugins { java }\n"))
+            val result = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, result.status, result.diagnostic)
+            val (initial, followUp) = fixture.model.buildRequests.takeLast(2)
+            val observation = assertIs<GreenfieldBuildHypothesisObservation.GradlePluginCompatibility>(followUp.hypothesisObservation)
+            assertEquals(GreenfieldBuildHypothesisOutcome.REFUTED, observation.outcome)
+            assertEquals("io.spring.dependency-management", observation.pluginId)
+            assertEquals("1.1.4", observation.pluginVersion)
+            assertEquals(assertNotNull(receipt.gradleCompileEvidence).gradleVersion, observation.gradleVersion)
+            assertEquals(approvedJavaLtsMajor, observation.approvedJdkMajor)
+            assertTrue("LenientConfiguration.getArtifacts(Spec)" in observation.diagnostic)
+            assertNotNull(observation.source)
+            assertEquals(receipt.hash, initial.frame.activeBuild.failedEvidence?.receiptHash)
+            assertEquals(initial.frame.hash, observation.frameHash)
+            val activity = assertNotNull(result.projection).activities.single { it.authorityType == "GREENFIELD_BUILD_HYPOTHESIS" }
+            assertEquals(observation.hash, activity.authorityHash)
+            assertEquals(listOf(receipt), fixture.buildReceipts())
+            assertEquals(remaining, fixture.state().remainingBuildAttempts)
+
+            val uncheckedVersion = testGreenfieldBuildHypothesis(initial.frame,
+                GreenfieldBuildResponse.CheckGradlePluginCompatibility(observation.pluginId, "1.1.5"))
+            assertEquals(GreenfieldBuildHypothesisOutcome.UNKNOWN, uncheckedVersion.outcome)
+        }
+    }
+
+    @Test
+    fun `a build hypothesis cannot include commands or request another probe on its follow-up turn`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val major = Runtime.version().feature()
+            val invalid = fixture.proposeBuildOutput("""{"testHypothesis":{"activeCompilerMajor":$major,"command":"./gradlew assemble"}}""")
+            assertEquals(ConversationOperationStatus.REJECTED, invalid.status)
+            assertTrue("only a positive integer activeCompilerMajor" in invalid.diagnostic)
+            assertTrue(assertNotNull(invalid.projection).activities.none { it.authorityType == "GREENFIELD_BUILD_HYPOTHESIS" })
+            fixture.model.buildOutputs.add(hypothesisDraft(major))
+            fixture.model.buildOutputs.add(hypothesisDraft(major + 1))
+
+            val repeated = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.REJECTED, repeated.status)
+            assertTrue("No hypothesis check is available" in repeated.diagnostic)
+            assertEquals(GreenfieldBuildHypothesisOutcome.SUPPORTED, fixture.model.lastBuildInstructions?.hypothesisObservation?.outcome)
+            assertEquals(1, assertNotNull(repeated.projection).activities.count { it.authorityType == "GREENFIELD_BUILD_HYPOTHESIS" })
+            assertNull(fixture.state().commandId)
+            assertTrue(fixture.buildReceipts().isEmpty())
+        }
+    }
+
+    private fun hypothesisDraft(major: Int): String = """{"testHypothesis":{"activeCompilerMajor":$major}}"""
+
+    @Test
+    fun `receipt backed public research repairs a new syntax error without rewriting the draft`() = runTest {
+        val researched = SpringBootBuildResearch("Documented Gradle and JDK support.", emptyList(), "7.23.4")
+        val local = LocalCodingWorkspaceGateway()
+        val gateway = object : CodingWorkspaceGateway by local {
+            override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String) =
+                VerificationObservation(evidenceCommand, 1, "c".repeat(64), GRADLE_PLUGIN_FAILURE)
+        }
+        var researchCalls = 0
+        Fixture(graphAdmission = true, buildReadiness = true, buildGateway = gateway, publicBuildResearch = { _, jdk ->
+            assertEquals(approvedJavaLtsMajor, jdk)
+            researchCalls++
+            researched
+        }).use { fixture ->
+            repeat(7) { fixture.advance() }
+            fun script(version: String) = """
+                plugins {
+                    id("org.springframework.boot") version "$version"
+                    java
+                }
+            """.trimIndent()
+            val initial = fixture.proposeBuild(script("3.2.5"))
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, initial.status, initial.diagnostic)
+            assertEquals(0, researchCalls)
+            assertEquals(ConversationOperationStatus.REJECTED, fixture.admit(initial).status)
+            val receipt = fixture.buildReceipts().single()
+
+            val check = """{"checkGradlePluginCompatibility":{"pluginId":"org.springframework.boot","pluginVersion":"3.2.5"}}"""
+            fixture.model.buildOutputs.add(check)
+            fixture.model.buildOutputs.add(buildDraft(script("3.3.0")))
+            val unrelatedVersion = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.REJECTED, unrelatedVersion.status)
+            assertTrue("must use the researched Spring Boot 7.23.4" in unrelatedVersion.diagnostic)
+            assertEquals(1, researchCalls)
+
+            val orphaned = script("7.23.4") + """
+
+                dependencyManagement {
+                    imports { mavenBom("unused") }
+                }
+                dependencies {
+                    implementation("org.liquibase:liquibase-core")
+                    runtimeOnly("com.h2database:h2"))
+                    testImplementation("org.testcontainers:h2")
+                    testImplementation("org.springframework.boot:spring-boot-starter-test")
+                }
+                bootJar { enabled = file("src/main/java").exists() }
+                // tasks.test { useJUnitPlatform() }
+            """.trimIndent().let { "\n$it" }
+            val rejectedRoot = GreenfieldBuildFile("build.gradle.kts", orphaned)
+            val settings = GreenfieldBuildFile("settings.gradle.kts", "rootProject.name = \"researched-content\"")
+            val corrected = script("7.23.4") + """
+
+                /*
+                dependencyManagement { ... }
+                */
+                dependencies {
+                    implementation(platform("org.springframework.boot:spring-boot-dependencies:7.23.4"))
+                    implementation("org.springframework.boot:spring-boot-starter-liquibase")
+                    runtimeOnly("com.h2database:h2")
+                    testImplementation("org.springframework.boot:spring-boot-starter-test")
+                    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+                    // testImplementation("org.testcontainers:h2")
+                }
+                tasks.bootJar { enabled = fileTree("src/main/java").matching { include("**/*.java") }.isNotEmpty() }
+                tasks.test { useJUnitPlatform() }
+            """.trimIndent().let { "\n$it" }
+            val bomLine = corrected.lineSequence().single { "implementation(platform" in it }
+            val bomTypo = "$bomLine)"
+            fixture.model.buildOutputs.add(check)
+            fixture.model.buildOutputs.add(Json.encodeToString(GreenfieldBuildDraft(listOf(rejectedRoot, settings))))
+            fixture.model.buildOutputs.add(buildDraft(corrected.replace(bomLine, bomTypo)))
+            fixture.model.buildOutputs.add(Json.encodeToString(GreenfieldBuildResponse.SyntaxLine(bomLine)))
+            val repaired = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, repaired.status, repaired.diagnostic)
+            val (checkTurn, fileTurn, correction, syntaxTurn) = fixture.model.buildRequests.takeLast(4)
+            assertEquals(checkTurn.frame, correction.frame)
+            assertEquals(checkTurn.frame, syntaxTurn.frame)
+            assertEquals(fileTurn.hypothesisObservation, correction.hypothesisObservation)
+            assertEquals(fileTurn.hypothesisObservation, syntaxTurn.hypothesisObservation)
+            assertEquals(listOf(rejectedRoot, settings), correction.rejectedResearchDraftFiles)
+            val feedback = requireNotNull(correction.rejectedDraftDiagnostic)
+            assertTrue(Regex("""build\.gradle\.kts:\d+:\d+: Kotlin DSL syntax error:""").containsMatchIn(feedback))
+            assertTrue("still uses dependencyManagement" in feedback)
+            assertTrue("Remove org.testcontainers:h2" in feedback)
+            assertTrue("Use org.springframework.boot:spring-boot-starter-liquibase" in feedback)
+            assertTrue("not an unqualified root block" in feedback)
+            assertTrue("Configure tasks.test { useJUnitPlatform() }" in feedback)
+            val issue = assertNotNull(syntaxTurn.syntaxCorrection)
+            assertEquals("build.gradle.kts", issue.path)
+            assertEquals(bomTypo, issue.error.sourceLine)
+            assertEquals(bomTypo.length, issue.error.column)
+            assertEquals(corrected.lines().indexOf(bomLine) + 1, issue.error.line)
+            val observation = assertIs<GreenfieldBuildHypothesisObservation.GradlePluginCompatibility>(
+                correction.hypothesisObservation,
+            )
+            assertEquals(researched, observation.publicResearch)
+            val command = assertNotNull(repaired.projection).commands.last()
+            assertNull(command.admission)
+            val payload = Json.decodeFromString<GreenfieldBuildProposal>(command.proposal.payloadJson)
+            assertEquals(observation.hash, payload.buildResearchObservationHash)
+            assertEquals(listOf(rejectedRoot.copy(content = corrected), settings), payload.files)
+            assertEquals(listOf(receipt), fixture.buildReceipts())
+            assertEquals(2, researchCalls)
+
+            assertEquals(ConversationOperationStatus.RECORDED, fixture.conductor.rejectCommand(
+                command.proposal.commandId, RejectConversationCommandRequest(command.proposal.hash),
+            ).status)
+            val approval = requireNotNull(fixture.state().buildRepairBasisHash)
+            val modelCalls = fixture.model.buildCalls
+            fixture.model.buildOutputs.add(check)
+            fixture.model.buildOutputs.add(buildDraft(orphaned))
+            val h2Line = corrected.lineSequence().single { """runtimeOnly("com.h2database:h2")""" in it }
+            fixture.model.buildOutputs.add(buildDraft(corrected.replace(h2Line, "$h2Line)")))
+            val exhausted = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", approval)
+            assertEquals(ConversationOperationStatus.REJECTED, exhausted.status)
+            assertTrue("stopped on the same research basis" in exhausted.diagnostic)
+            assertTrue("Kotlin DSL syntax error" in exhausted.diagnostic)
+            assertEquals(modelCalls + 3, fixture.model.buildCalls)
+            assertEquals(3, researchCalls)
+            assertEquals(listOf(receipt), fixture.buildReceipts())
+            fixture.reload()
+            assertEquals(ProjectSetupStatus.BLOCKED, fixture.state().status)
+        }
+    }
+
+    @Test
+    fun `real Gradle script failure limits the worker to its reported line before verification`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val checkout = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val gateway = LocalCodingWorkspaceGateway()
+            val originalRevision = gateway.currentRevision(checkout)
+            val failingLine = """val hasSources = layout.projectDirectory.dir("src/main/java").asFileTree.isNotEmpty()"""
+            val script = "plugins { java }\n\n$failingLine\n"
+            val settings = GreenfieldBuildFile("settings.gradle.kts", """rootProject.name = "line-repair"""")
+            val initialFiles = listOf(GreenfieldBuildFile("build.gradle.kts", script), settings)
+            fixture.model.buildOutputs.add(Json.encodeToString(GreenfieldBuildDraft(initialFiles)))
+            val failed = fixture.admit(fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN"))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val receipt = fixture.buildReceipts().single()
+            val issue = assertNotNull(receipt.gradleCompileEvidence?.scriptError, receipt.diagnostic)
+            assertEquals("build.gradle.kts", issue.path)
+            assertEquals(3, issue.error.line)
+            assertEquals(failingLine, issue.error.sourceLine)
+            assertTrue("Unresolved reference 'isNotEmpty'" in issue.error.message, issue.diagnostic)
+            val apiEvidence = assertNotNull(receipt.gradleCompileEvidence?.scriptApiEvidence, receipt.diagnostic)
+            assertEquals(receipt.gradleCompileEvidence?.gradleVersion, apiEvidence.gradleVersion)
+            assertEquals("org.gradle.api.file.FileTree.isEmpty():boolean", apiEvidence.signature)
+            assertEquals("!fileTree.isEmpty", apiEvidence.kotlinReplacement)
+
+            fixture.reload()
+            val replacement = """val hasSources = !layout.projectDirectory.dir("src/main/java").asFileTree.isEmpty"""
+            fixture.model.buildOutputs.add(Json.encodeToString(GreenfieldBuildResponse.SyntaxLine(replacement)))
+            val repaired = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, repaired.status, repaired.diagnostic)
+            val focused = assertNotNull(fixture.model.lastBuildInstructions)
+            assertEquals(issue, focused.lineCorrection)
+            assertEquals(apiEvidence, focused.frame.activeBuild.failedEvidence?.gradleCompileEvidence?.scriptApiEvidence)
+            assertEquals(receipt.candidateRevision, focused.frame.activeBuild.failedEvidence?.candidateRevision)
+            assertEquals(receipt.hash, focused.frame.activeBuild.failedEvidence?.receiptHash)
+            val command = assertNotNull(repaired.projection).commands.last().proposal
+            val payload = Json.decodeFromString<GreenfieldBuildProposal>(command.payloadJson)
+            assertEquals(listOf(initialFiles.first().copy(content = script.replace(failingLine, replacement)), settings), payload.files)
+            assertEquals(listOf(receipt), fixture.buildReceipts())
+            assertEquals(originalRevision, gateway.currentRevision(checkout))
+
+            val accepted = fixture.admit(repaired)
+            assertEquals(ConversationOperationStatus.RECORDED, accepted.status, accepted.diagnostic)
+            val verified = fixture.buildReceipts().last()
+            assertTrue(verified.passed, verified.diagnostic)
+            val evidence = assertNotNull(verified.gradleCompileEvidence)
+            assertEquals(":", evidence.observations.single().projectPath)
+            assertEquals(listOf(":test"), evidence.testDiscovery?.observedTaskPaths)
+            assertEquals(verified.candidateRevision, gateway.currentRevision(checkout))
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+        }
+    }
+
+    @Test
+    fun `worker reporting it cannot repair the Gradle line stops without spending a build attempt`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val failed = fixture.admit(fixture.proposeBuild("plugins { java }\nval hasSources = layout.projectDirectory.isNotEmpty()\n"))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val receipt = fixture.buildReceipts().single()
+            val issue = assertNotNull(receipt.gradleCompileEvidence?.scriptError, receipt.diagnostic)
+            assertTrue("Unresolved reference 'isNotEmpty'" in issue.error.message, issue.diagnostic)
+            assertNull(receipt.gradleCompileEvidence?.scriptApiEvidence)
+            fixture.model.buildOutputs.add(Json.encodeToString(
+                GreenfieldBuildResponse.LineRepairBlocked("The missing definition requires an edit outside the reported line."),
+            ))
+            val stopped = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.REJECTED, stopped.status, stopped.diagnostic)
+            assertTrue("missing definition requires an edit outside" in stopped.diagnostic)
+            assertEquals(listOf(receipt), fixture.buildReceipts())
+            fixture.reload()
+            assertEquals(ProjectSetupStatus.BLOCKED, fixture.state().status)
+        }
+    }
+
+    @Test
+    fun `Gradle diagnostics without a probe report do not imply API evidence`() = runTest {
+        val line = """val hasSources = layout.projectDirectory.dir("src/main/java").asFileTree.isNotEmpty()"""
+        val column = line.indexOf("isNotEmpty") + 1
+        val gateway = object : CodingWorkspaceGateway by LocalCodingWorkspaceGateway() {
+            override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String): VerificationObservation {
+                val script = Path.of(workspacePath).toRealPath().resolve("build.gradle.kts").toUri()
+                return VerificationObservation(evidenceCommand, 1, "c".repeat(64),
+                    "e: $script:2:$column: Unresolved reference 'isNotEmpty'.")
+            }
+        }
+        Fixture(graphAdmission = true, buildReadiness = true, buildGateway = gateway).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val failed = fixture.admit(fixture.proposeBuild("plugins { java }\n$line\n"))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val receipt = fixture.buildReceipts().single()
+            val evidence = assertNotNull(receipt.gradleCompileEvidence, receipt.diagnostic)
+            assertEquals(line, evidence.scriptError?.error?.sourceLine)
+            assertNull(evidence.scriptApiEvidence)
+        }
+    }
+
+    @Test
+    fun `a green assemble without compiler execution cannot release coding but a disposable compile can`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val path = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val gateway = LocalCodingWorkspaceGateway()
+            val scaffold = gateway.currentRevision(path)
+            val skipped = fixture.admit(fixture.proposeBuild("""
+                plugins { java }
+                tasks.compileJava { enabled = false }
+            """.trimIndent()))
+            assertEquals(ConversationOperationStatus.REJECTED, skipped.status, skipped.diagnostic)
+            assertTrue("Scaffold compiler proof is missing" in skipped.diagnostic, skipped.diagnostic)
+            assertEquals(0, fixture.buildReceipts().single().exitCode)
+            assertEquals(scaffold, gateway.currentRevision(path))
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+
+            val pending = fixture.proposeBuild("""
+                plugins { java }
+                tasks.compileJava { options.release.set(17) }
+            """.trimIndent())
+            val build = assertNotNull(fixture.model.lastBuildInstructions?.frame?.activeBuild)
+            val first = fixture.buildReceipts().single()
+            assertEquals(first.gradleCompileEvidence, build.failedEvidence?.gradleCompileEvidence)
+            assertTrue("Scaffold compiler proof is missing" in assertNotNull(build.failedEvidence).diagnostic)
+            val accepted = fixture.admit(pending)
+            assertEquals(ConversationOperationStatus.RECORDED, accepted.status, accepted.diagnostic)
+            val receipt = fixture.buildReceipts().last()
+            val proof = assertNotNull(receipt.gradleCompileEvidence)
+            assertEquals(build.gradleCompileProbe, proof.requirement)
+            val compiled = proof.observations.single()
+            assertEquals(":", compiled.projectPath)
+            assertEquals(approvedJavaLtsMajor, compiled.compilerMajor)
+            assertEquals(proof.gradleVersion, compiled.gradleVersion)
+            val testDiscovery = assertNotNull(proof.testDiscovery)
+            assertEquals(listOf(":test"), testDiscovery.observedTaskPaths)
+            assertTrue(testDiscovery.command.startsWith("./gradlew test --no-daemon "))
+            assertTrue("--dry-run" in testDiscovery.command)
+            assertTrue(receipt.checkoutVerified)
+            assertEquals(receipt.candidateRevision, gateway.currentRevision(path))
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+        }
+    }
+
+    @Test
+    fun `successful compilation cannot promote a scaffold with disabled tests or unresolved test dependencies`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val path = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val gateway = LocalCodingWorkspaceGateway()
+            val scaffold = gateway.currentRevision(path)
+            val expectations = listOf(
+                "tasks.test { enabled = false }" to "does not schedule enabled Gradle Test tasks: :test",
+                """repositories { flatDir { dirs("empty") } }
+                    |dependencies { testRuntimeOnly("example:missing-scaffold-test-fixture:1") }
+                """.trimMargin() to "missing-scaffold-test-fixture",
+            )
+            for ((script, diagnostic) in expectations) {
+                val result = fixture.admit(fixture.proposeBuild("plugins { java }\n$script"))
+                assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
+                assertTrue(diagnostic in result.diagnostic, result.diagnostic)
+                val receipt = fixture.buildReceipts().last()
+                assertEquals(0, receipt.exitCode)
+                val evidence = assertNotNull(receipt.gradleCompileEvidence)
+                assertEquals(":", evidence.observations.single().projectPath)
+                assertTrue(assertNotNull(evidence.testDiscovery).exitCode != 0)
+                assertEquals(scaffold, gateway.currentRevision(path))
+                assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+            }
+
+            val result = fixture.admit(fixture.proposeBuild("""
+                plugins { java }
+                val testWork = tasks.register("testSetup") { doLast { error("The scaffold must not execute test work") } }
+                tasks.test { dependsOn(testWork) }
+            """.trimIndent()))
+            assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+            val receipt = fixture.buildReceipts().last()
+            assertEquals(listOf(":test"), receipt.gradleCompileEvidence?.testDiscovery?.observedTaskPaths)
+            assertEquals(receipt.candidateRevision, gateway.currentRevision(path))
+        }
+    }
+
+    @Test
+    fun `an active LTS cannot substitute for the compiler requested by the candidate`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val otherMajor = if (approvedJavaLtsMajor == 21) 17 else 21
+            val pending = fixture.proposeBuild("""
+                plugins { java }
+                java { toolchain { languageVersion.set(JavaLanguageVersion.of($otherMajor)) } }
+            """.trimIndent())
+            val result = fixture.admit(pending)
+            assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
+            val receipt = fixture.buildReceipts().single()
+            assertTrue(receipt.exitCode != 0, result.diagnostic)
+            assertTrue(
+                "it selected Java $otherMajor" in receipt.diagnostic ||
+                    "languageVersion=$otherMajor" in receipt.diagnostic,
+                receipt.diagnostic,
+            )
+            assertTrue(assertNotNull(receipt.gradleCompileEvidence).observations.isEmpty())
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+        }
+    }
+
+    @Test
+    fun `a root compiler does not prove the admitted Gradle subproject can compile`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true, gradleModule = "app").use { fixture ->
+            repeat(7) { fixture.advance() }
+            val rootJava = "plugins { java }\n"
+            val settings = GreenfieldBuildFile("settings.gradle.kts", "rootProject.name = \"fixture\"\ninclude(\":app\")\n")
+            val rejected = fixture.admit(fixture.proposeBuild(rootJava, settings))
+            assertEquals(ConversationOperationStatus.REJECTED, rejected.status, rejected.diagnostic)
+            assertTrue("requires a main compileJava task in Gradle project :app" in rejected.diagnostic, rejected.diagnostic)
+            val appBuild = GreenfieldBuildFile("app/build.gradle.kts", rootJava)
+            val appRepair = Json.encodeToString(GreenfieldBuildDraft(listOf(appBuild)))
+            val accepted = fixture.admit(fixture.proposeBuildOutput(appRepair))
+            assertEquals(ConversationOperationStatus.RECORDED, accepted.status, accepted.diagnostic)
+            val evidence = assertNotNull(fixture.buildReceipts().last().gradleCompileEvidence)
+            assertEquals(listOf(":app"), evidence.observations.map { it.projectPath })
+        }
+    }
+
+    @Test
+    fun `failed greenfield build survives restart and only a passing new candidate releases application coding`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val snapshot = fixture.workspace.snapshot(MESSAGE_READY)
+            val first = snapshot.circuitDispatches.single().dispatch.workItemId
+            val path = snapshot.repositories.getValue(1).path
+            val git = LocalCodingWorkspaceGateway()
+            val scaffold = git.currentRevision(path)
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+            assertEquals(WorkflowStartStatus.WORK_DEFINITION_NOT_READY, fixture.workspace.startWorkflow(first).status)
+            val failedPatch = failedBuildScript("build readiness fixture failed")
+            val settings = GreenfieldBuildFile("settings.gradle.kts", "rootProject.name = \"feedback-fixture\"\n")
+            val failed = fixture.admit(fixture.proposeBuild(failedPatch, settings))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val rejected = fixture.buildReceipts().single()
+            assertTrue(rejected.command.startsWith("./gradlew assemble --no-daemon "))
+            assertTrue("--init-script" in rejected.command)
+            assertTrue(rejected.exitCode != 0 && "build readiness fixture failed" in rejected.diagnostic, rejected.diagnostic)
+            assertEquals(scaffold, git.currentRevision(path))
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+
+            fixture.reload()
+            assertEquals(rejected, fixture.buildReceipts().single())
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+            assertTrue(rejected.outputHash in fixture.state().diagnostic)
+            assertEquals(WorkflowStartStatus.WORK_DEFINITION_NOT_READY, fixture.workspace.startWorkflow(first).status)
+            val unchanged = fixture.proposeBuild(failedPatch)
+            assertEquals(ConversationOperationStatus.REJECTED, unchanged.status)
+            assertTrue("must change" in unchanged.diagnostic)
+            val pending = fixture.proposeBuild("plugins { java }\n")
+            val evidence = assertNotNull(fixture.model.lastBuildInstructions?.frame?.activeBuild?.failedEvidence)
+            assertEquals(rejected.command, evidence.command)
+            assertEquals(rejected.candidateRevision, evidence.candidateRevision)
+            assertEquals(rejected.exitCode, evidence.exitCode)
+            assertEquals(rejected.outputHash, evidence.outputHash)
+            assertEquals(rejected.diagnostic, evidence.diagnostic)
+            val command = requireNotNull(pending.projection).commands.last().proposal
+            val reconstructed = Json.decodeFromString<GreenfieldBuildProposal>(command.payloadJson)
+            assertEquals(rejected.hash, reconstructed.previousReceiptHash)
+            assertEquals(settings, reconstructed.files.single { it.path == settings.path })
+            assertEquals(scaffold, reconstructed.baseRevision)
+            val repaired = fixture.admit(pending)
+            assertEquals(ConversationOperationStatus.RECORDED, repaired.status, repaired.diagnostic)
+            val accepted = fixture.buildReceipts().last()
+            assertTrue(accepted.passed)
+            assertTrue(rejected.candidateRevision != accepted.candidateRevision)
+            assertEquals(accepted.candidateRevision, git.currentRevision(path))
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+
+            fixture.reload()
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+            val unexpected = Path.of(path, "unexpected-file.txt")
+            Files.writeString(unexpected, "uncommitted")
+            assertEquals(ProjectSetupStatus.BLOCKED, fixture.state().status)
+            Files.delete(unexpected)
+            fixture.model.initialFiles = fixture.model.initialFiles.filterNot { it.path == "build.gradle.kts" }
+            fixture.advance()
+            val run = fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+            val delivery = requireNotNull(run.workDefinition?.definition?.greenfieldDelivery)
+            assertEquals(accepted.hash, delivery.basis.buildReceiptHash)
+            assertEquals(accepted.candidateRevision, run.context.repository.commitHash)
+            assertTrue(delivery.files.none { it.path == "build.gradle.kts" })
+            assertEquals(ProjectSetupStatus.HANDED_OFF, fixture.state().status)
+            val intelligence = RepositoryIntelligenceService(fixture.workspace, fixture.importer).ensure(run.runId)
+            assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.status, intelligence.message)
+            val analysis = RepositoryAnalysisService(fixture.workspace, emptyList(), repositoryIntelligenceImporter = fixture.importer)
+            val compiled = analysis.tick(run.runId)
+            assertEquals(RepositoryAnalysisTickStatus.PLAN_CREATED, compiled.status, compiled.diagnostic)
+            assertEquals(accepted.candidateRevision, compiled.plan?.baseRevision)
+            assertEquals(delivery.files.map { it.path }, compiled.plan?.content?.operations?.map { it.path })
+        }
+    }
+
+    @Test
+    fun `one scoped build approval feeds back successive failures and waits for exact promotion`() = runTest {
+        val integration = "The HTTP integration test must start with fresh H2 and run the real Liquibase migration."
+        Fixture(graphAdmission = true, buildReadiness = true, refinedConstraint = integration).use { fixture ->
+            fixture.model.architectureComponents = listOf(
+                ArchitectureComponent("migration", "Migration", "Create and seed the content table.",
+                    repositoryPaths = listOf("build.gradle.kts")),
+                ArchitectureComponent("app", "Application", "Deliver the content service.",
+                    dependsOn = listOf("migration"), repositoryPaths = listOf("build.gradle.kts")),
+            )
+            repeat(7) { fixture.advance() }
+            val snapshot = fixture.workspace.snapshot(MESSAGE_READY)
+            val path = snapshot.repositories.getValue(1).path
+            val first = snapshot.circuitDispatches.single().dispatch.workItemId
+            val git = LocalCodingWorkspaceGateway()
+            val scaffold = git.currentRevision(path)
+            val action = PilotService(fixture.workspace, conversationConductor = fixture.conductor)
+                .status(1).authorizedActions.single { it.id == "run-greenfield-build-repair" }
+            val approval = requireNotNull(action.requestBody["buildRepairBasisHash"]).jsonPrimitive.content
+            assertEquals(approval, fixture.state().buildRepairBasisHash)
+            assertEquals("MODEL_GREENFIELD_BUILD", action.costClass)
+            val stale = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", "stale")
+            assertEquals(ConversationOperationStatus.REJECTED, stale.status)
+            assertEquals(0, fixture.model.buildCalls)
+
+            val firstFailure = failedBuildScript("build readiness fixture failed in setup")
+            val secondFailure = failedBuildScript("build readiness fixture failed after setup progressed")
+            fixture.model.buildOutputs.addAll(listOf(firstFailure, firstFailure, secondFailure, "plugins { java }\n").map(::buildDraft))
+            val checked = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", approval)
+            assertEquals(ConversationOperationStatus.RECORDED, checked.status, checked.diagnostic)
+            val receipts = fixture.buildReceipts()
+            assertEquals(listOf(false, false, true), receipts.map { it.passed })
+            assertEquals(3, receipts.map { it.patchHash }.distinct().size)
+            val requests = fixture.model.buildRequests
+            val frames = requests.map { it.frame }
+            val initial = frames.first()
+            val definition = snapshot.workDefinitions.single { it.workItemId == first }
+            val genesis = requireNotNull(snapshot.projectGenesis.single().revision)
+            val projection = requireNotNull(checked.projection)
+            assertEquals(projection.objectives.single().hash, initial.objective.sourceHash)
+            assertEquals(definition.hash, initial.definitionHash)
+            assertEquals(genesis.hash, initial.genesisHash)
+            assertEquals(listOf(integration), initial.constraints)
+            assertEquals(initial.activeBuild.claimId, initial.deferredDelivery.requiresClaimId)
+            assertEquals(genesis.components, initial.deferredDelivery.components)
+            assertEquals(listOf("migration"), initial.deferredDelivery.components.single { it.componentId == "app" }.dependsOn)
+            assertEquals(genesis.decisions, initial.deferredDelivery.decisions)
+            assertEquals(definition.definition.acceptanceCriteria, initial.deferredDelivery.acceptanceCriteria)
+            assertTrue(frames.all { it.deferredDelivery == initial.deferredDelivery && it.constraints == initial.constraints })
+            assertEquals(listOf(null, receipts[0].outputHash, receipts[0].outputHash, receipts[1].outputHash),
+                frames.map { it.activeBuild.failedEvidence?.outputHash })
+            assertTrue("must change" in requireNotNull(requests[2].rejectedDraftDiagnostic))
+            val commands = projection.commands.takeLast(3)
+            assertEquals(listOf(null, receipts[0].hash, receipts[1].hash), commands.map {
+                Json.decodeFromString<GreenfieldBuildProposal>(it.proposal.payloadJson).previousReceiptHash
+            })
+            assertEquals(listOf(frames[0].hash, frames[2].hash, frames[3].hash), commands.map {
+                Json.decodeFromString<GreenfieldBuildProposal>(it.proposal.payloadJson).attentionFrameHash
+            })
+            assertEquals(frames[1].hash, frames[2].hash)
+            assertEquals(3, frames.map { it.hash }.distinct().size)
+            assertEquals(1, commands.map { it.proposal.sourceMessageHash }.distinct().size)
+            assertTrue(commands.all { it.admission?.commandHash == it.proposal.hash })
+            assertEquals(scaffold, git.currentRevision(path))
+            assertEquals(WorkflowStartStatus.WORK_DEFINITION_NOT_READY, fixture.workspace.startWorkflow(first).status)
+
+            fixture.reload()
+            assertEquals(ProjectSetupStep.PROMOTE_BUILD, fixture.state().step)
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", approval).status)
+            val promotion = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, promotion.status)
+            val command = requireNotNull(promotion.projection).commands.last().proposal
+            assertEquals(CAPABILITY_PROMOTE_GREENFIELD_BUILD, command.capabilityId)
+            assertEquals(receipts.last().hash, Json.decodeFromString<GreenfieldBuildPromotion>(command.payloadJson).receiptHash)
+            assertEquals(scaffold, git.currentRevision(path))
+            assertEquals(ConversationOperationStatus.RECORDED, fixture.admit(promotion).status)
+            assertEquals(receipts.last().candidateRevision, git.currentRevision(path))
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+            assertEquals(4, fixture.model.buildCalls)
+        }
+    }
+
+    @Test
+    fun `a pending build cannot execute against a superseded objective Attention frame`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val build = fixture.proposeBuild("plugins { java }\n")
+            val objective = requireNotNull(build.projection).objectives.single()
+            val revised = fixture.conductor.controlObjective(fixture.objectiveId, ControlConversationObjectiveRequest(
+                OBJECTIVE_CONTROL_SET_PRIORITY, objective.sourceMessageId, objective.sourceMessageHash,
+                priority = 95, expectedObjectiveHash = objective.hash,
+            ))
+            assertEquals(ConversationOperationStatus.RECORDED, revised.status, revised.diagnostic)
+            val rejected = fixture.admit(build)
+            assertEquals(ConversationOperationStatus.REJECTED, rejected.status)
+            assertTrue("Attention frame no longer matches" in rejected.diagnostic)
+            assertTrue(fixture.buildReceipts().isEmpty())
+            fixture.reload()
+            assertEquals(ProjectSetupStatus.READY, fixture.state().status)
+            val successor = fixture.proposeBuild("plugins { java }\n")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, successor.status, successor.diagnostic)
+        }
+    }
+
+    @Test
+    fun `repair exhaustion counts prior approved builds and preserves all failed checks`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val settings = GreenfieldBuildFile("settings.gradle.kts", "rootProject.name = \"feedback-fixture\"\n")
+            val first = fixture.admit(fixture.proposeBuild(failedBuildScript("build readiness fixture failed"), settings))
+            assertEquals(ConversationOperationStatus.REJECTED, first.status)
+            val newBuild = GreenfieldBuildFile("build.gradle.kts", failedBuildScript("build readiness fixture failed again"))
+            fixture.model.buildOutputs.add(Json.encodeToString(mapOf("files" to listOf(
+                mapOf("path" to newBuild.path, "content" to newBuild.content),
+                mapOf("path" to settings.path, "content" to null),
+            ))))
+            fixture.model.buildOutputs.add(buildDraft(failedBuildScript("build readiness fixture failed on final attempt")))
+            assertEquals(2, fixture.state().remainingBuildAttempts)
+            val repair = fixture.conductor.continueProjectSetup(
+                fixture.objectiveId, "HUMAN", fixture.state().buildRepairBasisHash, allowVerifiedFeedbackRetry = true,
+            )
+            val command = requireNotNull(repair.projection).commands.takeLast(2).first().proposal
+            assertEquals(listOf(newBuild), Json.decodeFromString<GreenfieldBuildProposal>(command.payloadJson).files)
+            assertEquals(ConversationOperationStatus.REJECTED, repair.status)
+            assertTrue("repair budget exhausted" in repair.diagnostic)
+            fixture.reload()
+            val receipts = fixture.buildReceipts()
+            assertEquals(3, receipts.size)
+            assertTrue(receipts.none { it.passed })
+            assertEquals(3, receipts.map { it.outputHash }.distinct().size)
+            val blocked = fixture.state()
+            assertEquals(ProjectSetupStatus.BLOCKED, blocked.status)
+            assertTrue("repair budget exhausted" in blocked.diagnostic && receipts.last().outputHash in blocked.diagnostic)
+            assertEquals(ConversationOperationStatus.REJECTED, fixture.proposeBuild("plugins { java }").status)
+            assertEquals(3, fixture.model.buildCalls)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+    }
+
+    @Test
+    fun `build repair uses its preapproved retry on new verified Gradle guidance`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val checkout = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val gateway = LocalCodingWorkspaceGateway()
+            val originalRevision = gateway.currentRevision(checkout)
+            for (reason in listOf("first failed build", "second failed build")) {
+                assertEquals(ConversationOperationStatus.REJECTED, fixture.admit(fixture.proposeBuild(failedBuildScript(reason))).status)
+            }
+            val failing = """val hasSources = layout.projectDirectory.dir("src/main/java").asFileTree.isNotEmpty()"""
+            val fixed = """val hasSources = !layout.projectDirectory.dir("src/main/java").asFileTree.isEmpty"""
+            val action = PilotService(fixture.workspace, conversationConductor = fixture.conductor, operationMode = OrchardOperationMode.PILOTED)
+                .status(1).authorizedActions.single { it.id == "run-greenfield-build-repair" }
+            val approval = Json.decodeFromJsonElement<ContinueProjectSetupRequest>(action.requestBody)
+            assertTrue(approval.allowVerifiedFeedbackRetry)
+            fixture.model.buildOutputs.addAll(listOf(buildDraft("plugins { java }\n$failing\n"), buildDraft(fixed)))
+            val repair = fixture.conductor.continueProjectSetup(fixture.objectiveId, approval.actor, approval.buildRepairBasisHash,
+                allowVerifiedFeedbackRetry = approval.allowVerifiedFeedbackRetry)
+            assertEquals(ConversationOperationStatus.RECORDED, repair.status, repair.diagnostic)
+
+            val receipts = fixture.buildReceipts()
+            assertEquals(listOf(false, false, false, true), receipts.map { it.passed })
+            val request = assertNotNull(fixture.model.lastBuildInstructions)
+            assertEquals(listOf(failing), request.feedbackWindow?.lines)
+            assertEquals(receipts[2].hash, request.frame.activeBuild.failedEvidence?.receiptHash)
+            assertNotNull(request.frame.activeBuild.failedEvidence?.gradleCompileEvidence?.scriptApiEvidence)
+            assertEquals(listOf(":test"), receipts.last().gradleCompileEvidence?.testDiscovery?.observedTaskPaths)
+            assertEquals(originalRevision, gateway.currentRevision(checkout))
+            fixture.reload()
+            assertEquals(ProjectSetupStep.PROMOTE_BUILD, fixture.state().step)
+            assertEquals(receipts, fixture.buildReceipts())
+        }
+    }
+
+    @Test
+    fun `build repair does not spend the preapproved retry on API guidance already supplied`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.admit(fixture.proposeBuild(failedBuildScript("first failed build"))).status)
+            val failing = """val hasSources = layout.projectDirectory.dir("src/main/java").asFileTree.isNotEmpty()"""
+            assertEquals(ConversationOperationStatus.REJECTED, fixture.admit(fixture.proposeBuild("plugins { java }\n$failing\n")).status)
+            fixture.model.buildOutputs.add(Json.encodeToString(GreenfieldBuildResponse.SyntaxLine(
+                failing.replace("hasSources", "containsSources"),
+            )))
+            val checked = fixture.conductor.continueProjectSetup(
+                fixture.objectiveId, "HUMAN", fixture.state().buildRepairBasisHash, allowVerifiedFeedbackRetry = true,
+            )
+            assertEquals(ConversationOperationStatus.REJECTED, checked.status, checked.diagnostic)
+            val receipts = fixture.buildReceipts()
+            assertEquals(listOf(false, false, false), receipts.map { it.passed })
+            val evidence = assertNotNull(receipts[1].gradleCompileEvidence?.scriptApiEvidence)
+            assertEquals(evidence, receipts.last().gradleCompileEvidence?.scriptApiEvidence)
+            assertEquals(3, fixture.model.buildCalls)
+            assertEquals(ProjectSetupStatus.BLOCKED, fixture.state().status)
+        }
+    }
+
+    @Test
+    fun `exhausted Gradle build accepts one exact scoped continuation and requires separate promotion`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val checkout = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val gateway = LocalCodingWorkspaceGateway()
+            val originalRevision = gateway.currentRevision(checkout)
+            for (reason in listOf("first failed build", "second failed build")) {
+                assertEquals(ConversationOperationStatus.REJECTED, fixture.admit(fixture.proposeBuild(failedBuildScript(reason))).status)
+            }
+            val failing = """
+                plugins { java }
+                jar {
+                    enabled = layout.projectDirectory.dir("src/main/java").asFileTree.isNotEmpty()
+                }
+            """.trimIndent()
+            val settings = GreenfieldBuildFile("settings.gradle.kts", """rootProject.name = "feedback-continuation"""")
+            val initialFiles = listOf(GreenfieldBuildFile("build.gradle.kts", failing), settings)
+            val failed = fixture.admit(fixture.proposeBuild(failing, settings))
+            assertEquals(ConversationOperationStatus.REJECTED, failed.status, failed.diagnostic)
+            val receipts = fixture.buildReceipts()
+            assertEquals(3, receipts.size)
+            assertEquals(0, fixture.state().remainingBuildAttempts)
+            assertEquals(ConversationOperationStatus.REJECTED, fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN").status)
+            val pilot = PilotService(fixture.workspace, conversationConductor = fixture.conductor, operationMode = OrchardOperationMode.PILOTED)
+            val action = pilot.status(1).authorizedActions.single()
+            assertEquals("propose-greenfield-build-feedback", action.id)
+            val hash = requireNotNull(action.requestBody["buildFeedbackHash"]).jsonPrimitive.content
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = "stale").status)
+            val replacement = """
+                tasks.jar {
+                    enabled = !layout.projectDirectory.dir("src/main/java").asFileTree.isEmpty
+            """.trimIndent()
+            fixture.model.buildOutputs.add(buildDraft(replacement))
+            val proposed = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = hash)
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, proposed.status, proposed.diagnostic)
+            val window = assertNotNull(fixture.model.lastBuildInstructions?.feedbackWindow)
+            assertEquals(failing.lines().subList(1, 3), window.lines)
+            assertEquals("!fileTree.isEmpty", fixture.model.lastBuildInstructions?.frame?.activeBuild?.failedEvidence
+                ?.gradleCompileEvidence?.scriptApiEvidence?.kotlinReplacement)
+            assertEquals(listOf(2, 3), window.diagnostics.map { it.split(':')[1].toInt() }.distinct())
+            val payload = Json.decodeFromString<GreenfieldBuildProposal>(requireNotNull(proposed.projection).commands.last().proposal.payloadJson)
+            assertEquals(listOf(initialFiles.first().copy(content = "plugins { java }\n$replacement\n}"), settings), payload.files)
+            assertEquals(receipts, fixture.buildReceipts())
+            assertEquals(originalRevision, gateway.currentRevision(checkout))
+
+            fixture.reload()
+            assertEquals(ProjectSetupStatus.AWAITING_ADMISSION, fixture.state().status)
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = hash).status)
+            val verified = fixture.admit(proposed)
+            assertEquals(ConversationOperationStatus.RECORDED, verified.status, verified.diagnostic)
+            val all = fixture.buildReceipts()
+            assertEquals(receipts, all.dropLast(1))
+            assertTrue(all.last().passed, all.last().diagnostic)
+            assertEquals(listOf(":test"), all.last().gradleCompileEvidence?.testDiscovery?.observedTaskPaths)
+            assertEquals(originalRevision, gateway.currentRevision(checkout))
+            assertEquals(ProjectSetupStep.PROMOTE_BUILD, fixture.state().step)
+            val promotion = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.RECORDED, fixture.admit(promotion).status)
+            assertEquals(all.last().candidateRevision, gateway.currentRevision(checkout))
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+        }
+    }
+
+    @Test
+    fun `legacy Gradle failure can verify new API evidence and recover without rewriting exhausted receipts`() = runTest {
+        val local = LocalCodingWorkspaceGateway()
+        val legacy = object : CodingWorkspaceGateway by local {
+            override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String): VerificationObservation {
+                val observed = local.executeVerification(workspacePath, command, evidenceCommand)
+                command.arguments.singleOrNull { it.startsWith("-Dorchard.scaffold.probe.dir=") }?.let {
+                    Files.deleteIfExists(Path.of(it.substringAfter('=')).resolve("file-tree-api.txt"))
+                }
+                return observed
+            }
+        }
+        Fixture(graphAdmission = true, buildReadiness = true, buildGateway = legacy).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val checkout = fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path
+            val originalRevision = local.currentRevision(checkout)
+            for (reason in listOf("first failure", "second failure")) {
+                assertEquals(ConversationOperationStatus.REJECTED, fixture.admit(fixture.proposeBuild(failedBuildScript(reason))).status)
+            }
+            val failing = """val hasSources = layout.projectDirectory.dir("src/main/java").asFileTree.isNotEmpty()"""
+            val fixed = """val containsSources = !layout.projectDirectory.dir("src/main/java").asFileTree.isEmpty"""
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.admit(fixture.proposeBuild("plugins { java }\n$failing\n")).status)
+            val firstHash = requireNotNull(fixture.state().buildFeedbackHash)
+            fixture.model.buildOutputs.add(buildDraft(failing.replace("hasSources", "containsSources")))
+            val first = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = firstHash)
+            assertEquals(ConversationOperationStatus.REJECTED, fixture.admit(first).status)
+            val history = fixture.buildReceipts()
+            assertEquals(4, history.size)
+            assertTrue(history.none { it.passed || it.gradleCompileEvidence?.scriptApiEvidence != null })
+
+            fixture.reload()
+            val pilot = PilotService(fixture.workspace, conversationConductor = fixture.conductor, operationMode = OrchardOperationMode.PILOTED)
+            val action = pilot.status(1).authorizedActions.single()
+            assertEquals("propose-greenfield-build-api-recovery", action.id)
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = firstHash).status)
+            val hash = requireNotNull(action.requestBody["buildFeedbackHash"]).jsonPrimitive.content
+            fixture.model.buildOutputs.add(buildDraft(fixed))
+            val proposed = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = hash)
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, proposed.status, proposed.diagnostic)
+            val instructions = assertNotNull(fixture.model.lastBuildInstructions)
+            assertEquals(history.last().hash, instructions.frame.activeBuild.failedEvidence?.receiptHash)
+            assertEquals("!fileTree.isEmpty", instructions.recoveryApiObservation?.api?.kotlinReplacement)
+            assertEquals(history, fixture.buildReceipts())
+            fixture.reload()
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", buildFeedbackHash = hash).status)
+            val result = fixture.admit(proposed)
+            assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+            val receipts = fixture.buildReceipts()
+            assertEquals(history, receipts.dropLast(1))
+            assertTrue(receipts.last().passed, receipts.last().diagnostic)
+            assertEquals(listOf(":test"), receipts.last().gradleCompileEvidence?.testDiscovery?.observedTaskPaths)
+            assertEquals(originalRevision, local.currentRevision(checkout))
+            assertEquals(ProjectSetupStep.PROMOTE_BUILD, fixture.state().step)
+        }
+    }
+
+    @Test
+    fun `a build that creates an untracked source cannot advance the scaffold even after a successful compile`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val result = fixture.admit(fixture.proposeBuild("""
+                plugins { java }
+                val unexpected = file("src/main/java/Unexpected.java")
+                unexpected.parentFile.mkdirs()
+                unexpected.writeText("final class Unexpected {}")
+            """.trimIndent()))
+            assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
+            val receipt = fixture.buildReceipts().single()
+            assertEquals(0, receipt.exitCode, result.diagnostic)
+            assertTrue(assertNotNull(receipt.gradleCompileEvidence).observations.isNotEmpty())
+            assertTrue(!receipt.checkoutVerified)
+            assertTrue("untracked files" in result.diagnostic)
+            assertEquals(ProjectSetupStep.PREPARE_BUILD, fixture.state().step)
+        }
+    }
+
+    @Test
+    fun `an approved repair loop cannot run a human dismissed patch and blocks repeated rejections across restart`() = runTest {
+        Fixture(graphAdmission = true, buildReadiness = true).use { fixture ->
+            repeat(7) { fixture.advance() }
+            val failedPatch = failedBuildScript("build readiness fixture failed")
+            fixture.admit(fixture.proposeBuild(failedPatch))
+            val pending = fixture.proposeBuild("plugins { java }\n")
+            val dismissed = requireNotNull(pending.projection).commands.last().proposal
+            assertEquals(ConversationOperationStatus.RECORDED,
+                fixture.conductor.rejectCommand(dismissed.commandId, RejectConversationCommandRequest(dismissed.hash)).status)
+            fixture.reload()
+            val repeated = fixture.proposeBuild("plugins { java }\n")
+            assertEquals(ConversationOperationStatus.REJECTED, repeated.status)
+            assertTrue("A human already rejected these exact build edits" in repeated.diagnostic)
+            assertEquals(dismissed.commandId, requireNotNull(repeated.projection).commands.last().proposal.commandId)
+            val approval = requireNotNull(fixture.state().buildRepairBasisHash)
+            val stopped = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", approval)
+            assertEquals(ConversationOperationStatus.REJECTED, stopped.status)
+            assertTrue("two rejected drafts" in stopped.diagnostic)
+            assertTrue("A human already rejected these exact build edits" in stopped.diagnostic)
+            assertTrue("already rejected" in requireNotNull(fixture.model.lastBuildInstructions?.rejectedDraftDiagnostic))
+            assertEquals(1, fixture.buildReceipts().size)
+            assertEquals(5, fixture.model.buildCalls)
+            fixture.reload()
+            assertEquals(ProjectSetupStatus.BLOCKED, fixture.state().status)
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN", approval).status)
+            assertEquals(5, fixture.model.buildCalls)
+        }
+    }
+
+    private fun buildDraft(script: String): String =
+        Json.encodeToString(GreenfieldBuildDraft(listOf(GreenfieldBuildFile("build.gradle.kts", script))))
+
+    private fun failedBuildScript(reason: String) = """
+        plugins { java }
+        tasks.named("assemble") {
+            doLast { throw GradleException("$reason") }
+        }
+    """.trimIndent()
+
+    @Test
     fun `production coordinates resume the same pending dispatch and compile the entire initial work package`() = runTest {
         Fixture(graphAdmission = true, gradleModule = "app").use { fixture ->
             repeat(7) { fixture.advance() }
             val before = fixture.workspace.snapshot(MESSAGE_READY)
             val dispatch = before.circuitDispatches.single().dispatch
+            assertEquals(listOf("app"), before.projectGenesis.single().revision?.blueprint?.modules)
             assertTrue(before.workflowRuns.isEmpty())
             assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
             assertTrue(fixture.state().diagnostic.contains("exact repository coordinates"))
@@ -320,6 +1562,40 @@ class ProjectSetupWorkflowTest {
     }
 
     @Test
+    fun `a new project's scaffold does not reuse the blueprint name's existing checkout`() = runTest {
+        Fixture().use { fixture ->
+            repeat(6) { fixture.advance() }
+            val legacy = Files.createDirectories(fixture.directory.resolve("projects/local-content"))
+            Files.createDirectory(legacy.resolve(".git"))
+            Files.writeString(legacy.resolve("README.md"), "Historical checkout")
+            fixture.advance()
+
+            val bound = Path.of(fixture.workspace.snapshot(MESSAGE_READY).repositories.getValue(1).path)
+            assertTrue(bound != legacy && bound.parent == legacy.toRealPath().parent)
+            assertEquals("Historical checkout", Files.readString(legacy.resolve("README.md")))
+            assertTrue(Files.notExists(legacy.resolve("build.gradle.kts")))
+            assertTrue(Files.isRegularFile(bound.resolve("build.gradle.kts")))
+        }
+    }
+
+    @Test
+    fun `startup refuses a preexisting unbound project-specific scaffold path`() = runTest {
+        Fixture().use { fixture ->
+            repeat(6) { fixture.advance() }
+            val occupied = Files.createDirectories(fixture.directory.resolve("projects/1-local-content"))
+            Files.writeString(occupied.resolve("README.md"), "Do not adopt")
+
+            val proposed = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            val result = fixture.admit(proposed)
+            assertEquals(ConversationOperationStatus.REJECTED, result.status)
+            assertTrue("already exists and is not bound" in result.diagnostic, result.diagnostic)
+            assertEquals("Do not adopt", Files.readString(occupied.resolve("README.md")))
+            assertTrue(Files.notExists(occupied.resolve(".git")))
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).repositories.isEmpty())
+        }
+    }
+
+    @Test
     fun `failed startup blocks equivalent continuation instead of creating retry authority`() = runTest {
         Fixture().use { fixture ->
             repeat(6) { fixture.advance() }
@@ -399,6 +1675,38 @@ class ProjectSetupWorkflowTest {
     }
 
     @Test
+    fun `refined blueprint retains the approved constraint once and overflow requires a changed budget`() = runTest {
+        val constraint = "The seeded ID 1 must return exactly Hello World and a missing ID must return 404."
+        Fixture(refinedConstraint = constraint).use { fixture ->
+            repeat(4) { fixture.advance() }
+            assertEquals(ProjectSetupStep.DEFINE_BLUEPRINT, fixture.state().step)
+            val profile = DefaultModelExecutionProfiles.boundedDefinitionReasoning
+            fixture.profileSettings.save(listOf(ModelProfileOverride(profile.id, 1_024, profile.outputBudgetTokens)))
+
+            val overflow = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.REJECTED, overflow.status)
+            assertTrue("CONTEXT_BUDGET_EXCEEDED" in overflow.diagnostic && "1024" in overflow.diagnostic)
+            assertEquals(listOf("EXPERIENCE", "ARCHITECTURE"), fixture.model.phases)
+            fixture.reload()
+            assertEquals(ProjectSetupStatus.BLOCKED, fixture.state().status)
+            assertEquals(ConversationOperationStatus.REJECTED,
+                fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN").status)
+            assertEquals(listOf("EXPERIENCE", "ARCHITECTURE"), fixture.model.phases)
+
+            fixture.profileSettings.save(listOf(ModelProfileOverride(profile.id, 16_000, profile.outputBudgetTokens)))
+            assertEquals(ProjectSetupStatus.READY, fixture.state().status)
+            val pending = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, pending.status, pending.diagnostic)
+            val envelope = assertNotNull(fixture.model.lastGenesisEnvelope)
+            assertEquals(REQUIREMENT, envelope.getValue("userMessage").jsonPrimitive.content)
+            assertTrue(constraint in envelope.getValue("current").jsonObject.getValue("revision").jsonObject
+                .getValue("productIntent").jsonPrimitive.content)
+            assertTrue(envelope.getValue("availableFirstEpics").jsonArray.isEmpty())
+            assertEquals("BLUEPRINT", fixture.state().phase)
+        }
+    }
+
+    @Test
     fun `public continuation and pilot expose the exact deterministic transition and admission`() = testApplication {
         Fixture().use { fixture ->
             val pilot = PilotService(fixture.workspace, conversationConductor = fixture.conductor,
@@ -426,9 +1734,18 @@ class ProjectSetupWorkflowTest {
         }
     }
 
-    private class Fixture(private val graphAdmission: Boolean = false, gradleModule: String? = null) : AutoCloseable {
+    private class Fixture(
+        private val graphAdmission: Boolean = false,
+        gradleModule: String? = null,
+        private val buildReadiness: Boolean = false,
+        refinedConstraint: String? = null,
+        private val buildGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
+        private val publicBuildResearch: (suspend (String, Int) -> SpringBootBuildResearch)? = null,
+    ) : AutoCloseable {
         val directory = createTempDirectory("orchard-setup-fsm-")
+        val profileSettings = FileModelProfileSettingsStore(directory)
         val model = Architect(gradleModule)
+        var releaseCompilerMajor = activeReleaseJavaCompilerMajor()
         var interpretations = 0
         lateinit var workspace: WorkspaceStore
         lateinit var conductor: ConversationConductorService
@@ -451,21 +1768,34 @@ class ProjectSetupWorkflowTest {
                 createdAt = "2026-06-21T00:00:00Z", hash = "",
             ))
             store.appendMessage(source)
-            val objective = newConversationObjective(ConversationObjectiveRevision(
+            val first = newConversationObjective(ConversationObjectiveRevision(
                 objectiveId = 1, revision = 1, conversationId = conversationId, projectId = 1,
                 title = "Deliver local content", outcome = REQUIREMENT, constraints = emptyList(),
                 priority = 100, dependencyObjectiveIds = emptyList(), state = OBJECTIVE_AWAITING_ADMISSION,
                 sourceMessageId = source.messageId, sourceMessageHash = source.hash, actor = "MODEL_PROPOSAL",
                 createdAt = "2026-06-21T00:00:00Z", hash = "",
             ))
-            store.appendObjective(objective)
+            store.appendObjective(first)
+            val objective = refinedConstraint?.let { constraint ->
+                val feedback = newConversationMessage(source.copy(
+                    messageId = 2, sequence = 2, clientMessageId = "refine-goal", content = constraint,
+                    objectiveId = first.objectiveId, intent = MESSAGE_INTENT_OBJECTIVE_REFINEMENT, hash = "",
+                ))
+                store.appendMessage(feedback)
+                newConversationObjective(first.copy(
+                    revision = 2, constraints = listOf(constraint), sourceMessageId = feedback.messageId,
+                    sourceMessageHash = feedback.hash, previousHash = first.hash, hash = "",
+                )).also(store::appendObjective)
+            } ?: first
             objectiveId = objective.objectiveId
             assertEquals(ConversationOperationStatus.RECORDED, conductor.controlObjective(objectiveId,
-                ControlConversationObjectiveRequest(OBJECTIVE_CONTROL_ADMIT, source.messageId, source.hash)).status)
+                ControlConversationObjectiveRequest(OBJECTIVE_CONTROL_ADMIT, objective.sourceMessageId, objective.sourceMessageHash,
+                    expectedObjectiveHash = objective.hash)).status)
         }
 
         fun reload() {
             val bindings = FileRepositoryBindingStore(directory)
+            val receipts = if (buildReadiness) FileGreenfieldBuildReceiptStore(directory) else null
             workspace = WorkspaceStore(
                 repository = FileWorkspaceRepository(directory), repositoryBindings = bindings,
                 projectGenesisStore = FileProjectGenesisStore(directory), enforceProjectGenesis = true,
@@ -477,6 +1807,7 @@ class ProjectSetupWorkflowTest {
                 circuitDispatchStore = FileCircuitDispatchStore(directory),
                 designGovernanceStore = FileDesignGovernanceStore(directory),
                 requireRepositoryCoordinateAdmission = graphAdmission,
+                greenfieldBuildReceipts = receipts,
             )
             importer = RepositoryIntelligenceImporter(
                 workspace, FileRepositoryIntelligenceGraphStore(directory),
@@ -492,13 +1823,37 @@ class ProjectSetupWorkflowTest {
                     interpretations++
                     error("The FSM must not ask a model to select a workflow action.")
                 },
-                defaultConversationCapabilities(workspace, companyControl = company, companyCircuit = circuit),
-                projectSetup = ProjectSetupWorkflow(workspace, GenesisIntelligenceService(workspace, model),
-                    definitionIntelligence = DefinitionIntelligenceService(workspace, model)),
+                defaultConversationCapabilities(workspace, companyControl = company, companyCircuit = circuit,
+                    greenfieldBuild = receipts?.let {
+                        GreenfieldBuildCapability(workspace, bindings, buildGateway, it,
+                            observeReleaseCompiler = { releaseCompilerMajor }, allowPublicBuildResearch = publicBuildResearch != null)
+                    }),
+                projectSetup = ProjectSetupWorkflow(workspace, GenesisIntelligenceService(workspace, model,
+                    profileSettingsStore = profileSettings),
+                    definitionIntelligence = DefinitionIntelligenceService(workspace, model),
+                    observeReleaseCompiler = { releaseCompilerMajor }, allowPublicBuildResearch = publicBuildResearch != null),
+                greenfieldBuildProposer = ModelGreenfieldBuildProposer(listOf(model)),
+                springBootBuildResearch = publicBuildResearch ?: { _, _ -> error("Public research was not enabled.") },
             )
         }
 
         fun state() = requireNotNull(conductor.projectSetupState(objectiveId))
+
+        fun buildReceipts() = FileGreenfieldBuildReceiptStore(directory).load()
+
+        suspend fun proposeBuild(script: String, vararg files: GreenfieldBuildFile): ConversationOperationResult =
+            proposeBuildOutput(Json.encodeToString(GreenfieldBuildDraft(listOf(GreenfieldBuildFile("build.gradle.kts", script), *files))))
+
+        suspend fun proposeBuildOutput(output: String): ConversationOperationResult {
+            model.buildOutput = output
+            return conductor.continueProjectSetup(objectiveId, "HUMAN")
+        }
+
+        suspend fun admit(result: ConversationOperationResult): ConversationOperationResult {
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, result.status, result.diagnostic)
+            val command = requireNotNull(result.projection).commands.last().proposal
+            return conductor.admitCommand(command.commandId, AdmitConversationCommandRequest(command.hash))
+        }
 
         suspend fun advance() {
             val proposed = conductor.continueProjectSetup(objectiveId, "HUMAN")
@@ -513,6 +1868,15 @@ class ProjectSetupWorkflowTest {
 
     private class Architect(private val gradleModule: String?) : ModelProvider {
         val phases = mutableListOf<String>()
+        var lastGenesisEnvelope: JsonObject? = null
+            private set
+        var buildOutput = ""
+        val buildOutputs = ArrayDeque<String>()
+        val buildRequests = mutableListOf<GreenfieldBuildInstructions>()
+        var buildCalls = 0
+            private set
+        var lastBuildInstructions: GreenfieldBuildInstructions? = null
+            private set
         var filePlanCalls = 0
         var initialFiles = listOfNotNull(
             gradleModule?.let { GreenfieldFileOperation("settings.gradle.kts", GreenfieldFileAction.MODIFY, "Configure Gradle.") },
@@ -523,18 +1887,70 @@ class ProjectSetupWorkflowTest {
         var invalid = false
         var bindingRevision = 0
         var toolchain = "gradle"
+        var architectureComponents = listOf(ArchitectureComponent(
+            "app", "Application", "Deliver the content service.", repositoryPaths = listOf("build.gradle.kts"),
+        ))
         override fun bindingProfile() = ModelBindingProfile(
             "test:setup", "test-local", "setup-architect", 131_072, setOf(MODEL_CAPABILITY_STRICT_JSON),
             configuration = mapOf("revision" to bindingRevision.toString(), "protocol" to "OLLAMA_NATIVE"),
         )
         override suspend fun triage(prompt: String): String = error("unused")
         override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("unused")
+        override suspend fun executeGreenfieldBuild(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
+            availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
+        ): ModelGeneration {
+            val instructions = Json.decodeFromString<GreenfieldBuildInstructions>(prompt.substringAfter("Build instructions:\n"))
+            lastBuildInstructions = instructions
+            buildRequests += instructions
+            val frame = instructions.frame
+            val failure = frame.activeBuild.failedEvidence
+            if (failure?.gradleCompileEvidence?.scriptApiEvidence != null) {
+                assertTrue("Use the observed scriptApiEvidence for the unresolved call" in prompt)
+            }
+            assertEquals(REQUIREMENT, frame.objective.text)
+            assertEquals(greenfieldBuildAttentionHash(frame), frame.hash)
+            val feedback = instructions.feedbackWindow
+            assertEquals(feedback?.let { setOf(it.path) } ?: frame.activeBuild.allowedPaths.toSet(), allowedPaths)
+            assertEquals(1, Regex(Regex.escape(REQUIREMENT)).findAll(prompt).count())
+            assertEquals(failure != null, repair)
+            assertEquals(instructions.lineCorrection != null, lineCorrection)
+            if (feedback != null) {
+                assertTrue("ONLY the ${feedback.lines.size} replacement lines" in prompt)
+                assertTrue(instructions.previousFiles.isEmpty())
+            } else if (lineCorrection) {
+                assertTrue("""Return only {"replacementLine":""" in prompt)
+                assertTrue(instructions.previousFiles.isEmpty())
+                assertTrue(instructions.rejectedResearchDraftFiles.isEmpty())
+            } else frame.activeBuild.javaPrerequisite?.let {
+                assertTrue("Use the checked JDK ${it.approvedLtsMajor} LTS compiler for this scaffold verification" in prompt)
+            }
+            assertEquals(instructions.availableChecks, availableChecks)
+            assertEquals(instructions.requiredCheck, requiredCheck)
+            availableChecks.forEach { assertTrue("""{"${it.actionId}":""" in prompt) }
+            when (instructions.hypothesisObservation) {
+                is GreenfieldBuildHypothesisObservation.ActiveCompiler ->
+                    assertTrue("not that the requested JDK is absent from the host" in prompt)
+                is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility ->
+                    if (!lineCorrection) assertTrue("UNKNOWN is not evidence of compatibility" in prompt)
+                null -> Unit
+            }
+            if (failure != null && !lineCorrection && feedback == null) {
+                assertTrue(instructions.previousFiles.any { it.path == "build.gradle.kts" })
+                if (requiredCheck == null) assertTrue("Do not echo unchanged files" in prompt)
+            } else assertTrue(instructions.previousFiles.isEmpty())
+            buildCalls++
+            return ModelGeneration(buildOutputs.removeFirstOrNull() ?: buildOutput, 64, 64)
+        }
+
         override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
             assertTrue(REQUIREMENT in prompt)
             assertTrue("build.gradle.kts" in prompt)
             if (gradleModule != null) {
                 assertTrue("Include settings.gradle.kts and make its purpose register Gradle project paths :$gradleModule" in prompt)
                 assertTrue("build.gradle.kts with the purpose of configuring that subproject, not the root project" in prompt)
+            } else if ("already verified for this scaffold" !in prompt) {
+                assertTrue("The admitted blueprint has a single root build target." in prompt)
             }
             filePlanCalls++
             return ModelGeneration(Json.encodeToString(GreenfieldFilePlanOutput(initialFiles.map {
@@ -543,6 +1959,7 @@ class ProjectSetupWorkflowTest {
         }
         override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
             val envelope = Json.parseToJsonElement(prompt.substringAfter("Authoritative genesis envelope:\n")).jsonObject
+            lastGenesisEnvelope = envelope
             val phase = envelope.getValue("current").jsonObject.getValue("phase").jsonPrimitive.content
             assertEquals(REQUIREMENT, envelope.getValue("userMessage").jsonPrimitive.content)
             assertTrue(envelope.getValue("greenfieldToolchainConstraint").jsonPrimitive.content.contains("Maven"))
@@ -557,15 +1974,17 @@ class ProjectSetupWorkflowTest {
                 ))
                 "ARCHITECTURE" -> ProjectGenesisSubmission(
                     baseRevision = 0,
-                    components = listOf(ArchitectureComponent("app", "Application", "Deliver the content service.",
-                        repositoryPaths = listOf("build.gradle.kts"))),
+                    components = architectureComponents,
                     decisions = listOf(ArchitectureDecision("local", "Local delivery", context = "Local project.",
                         decision = "Remain local.", componentIds = listOf("app"))),
                     firstEpicId = envelope.getValue("availableFirstEpics").jsonArray.single().jsonObject
                         .getValue("epicId").jsonPrimitive.content.toInt(),
                 )
                 "BLUEPRINT" -> ProjectGenesisSubmission(baseRevision = 0, blueprint = RepositoryBlueprint(
-                    rootName = "local-content", toolchain = toolchain, modules = listOf(gradleModule ?: "src"),
+                    rootName = "local-content", toolchain = toolchain,
+                    modules = gradleModule?.let { listOf(it) } ?: envelope.getValue("requiredOutputExample").jsonObject
+                        .getValue("submission").jsonObject.getValue("blueprint").jsonObject
+                        .getValue("modules").jsonArray.map { it.jsonPrimitive.content },
                     verificationCommands = listOf("./gradlew test --no-daemon"), policyPackIds = listOf("orchard.default-toolchains"),
                 ))
                 else -> error("Unexpected model-backed phase $phase")
@@ -576,5 +1995,8 @@ class ProjectSetupWorkflowTest {
 
     private companion object {
         const val REQUIREMENT = "Deliver a local persisted content lookup service with unit and integration tests."
+        const val GRADLE_MISSING_METHOD = "java.util.Set org.gradle.api.artifacts.LenientConfiguration.getArtifacts(org.gradle.api.specs.Spec)"
+        const val GRADLE_PLUGIN_FAILURE = "FAILURE: Build failed with an exception.\n\n* What went wrong:\n" +
+            "Execution failed for task ':compileKotlin'.\n   > '$GRADLE_MISSING_METHOD'\n\n* Try:\n"
     }
 }

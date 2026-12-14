@@ -1,9 +1,16 @@
 package com.orchard.backend.conversation
 
 import com.orchard.backend.agent.DefinitionIntelligenceService
-import com.orchard.backend.vector.ModelOutputContract
 import com.orchard.backend.agent.GenesisIntelligenceService
 import com.orchard.backend.agent.GenesisProposalRequest
+import com.orchard.backend.agent.GenesisProposalStatus
+import com.orchard.backend.agent.GradleRecoveryApiObservation
+import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.agent.observeGradleRecoveryApi
+import com.orchard.backend.attention.activeReleaseJavaCompilerMajor
+import com.orchard.backend.attention.compileGreenfieldBuildAttention
+import com.orchard.backend.attention.javaPrerequisite
+import com.orchard.backend.vector.ModelOutputContract
 import com.orchard.backend.workspace.ENTITY_EPIC
 import com.orchard.backend.workspace.GENESIS_ADMISSION
 import com.orchard.backend.workspace.GENESIS_ARCHITECTURE
@@ -35,6 +42,8 @@ enum class ProjectSetupStep(val capabilityId: String, val modelBacked: Boolean =
     DEFINE_BLUEPRINT(CAPABILITY_ADVANCE_PROJECT_GENESIS, true),
     ADMIT_GENESIS(CAPABILITY_ADMIT_PROJECT_GENESIS),
     START_DELIVERY(CAPABILITY_START_COMPANY),
+    PREPARE_BUILD(CAPABILITY_PREPARE_GREENFIELD_BUILD, true),
+    PROMOTE_BUILD(CAPABILITY_PROMOTE_GREENFIELD_BUILD),
     PLAN_FIRST_SLICE(CAPABILITY_ACCEPT_WORK_DEFINITION, true),
     ADMIT_FIRST_SLICE(CAPABILITY_ACCEPT_WORK_DEFINITION),
 }
@@ -54,14 +63,33 @@ data class ProjectSetupState(
     val workItemId: Int? = null,
     val proposalId: Long? = null,
     val proposalHash: String? = null,
+    val buildRepairBasisHash: String? = null,
+    val remainingBuildAttempts: Int? = null,
+    val buildFeedbackHash: String? = null,
+    val buildFeedbackScope: String? = null,
+    val buildFeedbackApiRecovery: Boolean = false,
 )
 
 @Serializable
-data class ContinueProjectSetupRequest(val actor: String = "HUMAN")
+data class ContinueProjectSetupRequest(
+    val actor: String = "HUMAN", val buildRepairBasisHash: String? = null, val buildFeedbackHash: String? = null,
+    val allowVerifiedFeedbackRetry: Boolean = false,
+)
 
 sealed interface ProjectSetupProposal {
     data class Proposed(val interpretation: ConversationInterpretation) : ProjectSetupProposal
     data class Blocked(val diagnostic: String, val exhaustedBasisHash: String? = null) : ProjectSetupProposal
+    class PrepareBuild internal constructor(
+        internal val authority: GreenfieldBuildProposal,
+        internal val repairScope: GreenfieldBuildRepairScope,
+        internal val remainingAttempts: Int,
+        val instructions: GreenfieldBuildInstructions,
+        internal val feedbackKind: GreenfieldBuildFeedbackKind? = null,
+    ) : ProjectSetupProposal {
+        internal val repairBasisHash: String get() = stagedPlanHash(
+            "bounded-build-repair-v2:$remainingAttempts:${instructions.frame.hash}",
+        )
+    }
 }
 
 class ProjectSetupWorkflow(
@@ -69,9 +97,14 @@ class ProjectSetupWorkflow(
     private val architect: GenesisIntelligenceService,
     private val json: Json = Json { encodeDefaults = true },
     private val definitionIntelligence: DefinitionIntelligenceService? = null,
+    private val observeReleaseCompiler: () -> Int? = ::activeReleaseJavaCompilerMajor,
+    private val allowPublicBuildResearch: Boolean = false,
 ) {
     fun generationBasisHash(objective: ConversationObjectiveRevision): String {
         val state = state(objective.projectId)
+        if (state.step == ProjectSetupStep.PREPARE_BUILD) {
+            state.workItemId?.let { prepareBuild(objective, it) }?.let { return it.repairBasisHash }
+        }
         val revision = workspace.snapshot(MESSAGE_READY).projectGenesis.singleOrNull { it.projectId == objective.projectId }?.revision
         val genesisBasis = listOf(
             objective.hash, state.phase.orEmpty(), state.step?.name.orEmpty(), revision?.hash.orEmpty(),
@@ -83,7 +116,9 @@ class ProjectSetupWorkflow(
         return stagedPlanHash(json.encodeToString(genesisBasis + planningBasis))
     }
 
-    internal fun isCurrentCommandBasis(state: ProjectSetupState, command: ConversationCommandProposal): Boolean {
+    internal fun isCurrentCommandBasis(
+        state: ProjectSetupState, command: ConversationCommandProposal, objective: ConversationObjectiveRevision,
+    ): Boolean {
         if (command.capabilityId != state.step?.capabilityId) return false
         val payload = try {
             json.parseToJsonElement(command.payloadJson) as? JsonObject ?: return false
@@ -94,6 +129,21 @@ class ProjectSetupWorkflow(
         }
         if (state.step == ProjectSetupStep.ADMIT_FIRST_SLICE) {
             return (payload["proposalHash"] as? JsonPrimitive)?.contentOrNull == state.proposalHash
+        }
+        if (state.step == ProjectSetupStep.PREPARE_BUILD) {
+            val workItemId = state.workItemId ?: return false
+            val build = workspace.greenfieldBuildBasis(workItemId) ?: return false
+            val frameHash = (payload["attentionFrameHash"] as? JsonPrimitive)?.contentOrNull
+            val javaPrerequisite = build.javaPrerequisite(observeReleaseCompiler)
+            return (payload["baseRevision"] as? JsonPrimitive)?.contentOrNull == build.context.head.commitHash &&
+                (payload["previousReceiptHash"] as? JsonPrimitive)?.contentOrNull == build.latest?.hash &&
+                (frameHash == null && javaPrerequisite == null || frameHash == compileGreenfieldBuildAttention(
+                    objective, workItemId, build, javaPrerequisite, allowPublicBuildResearch,
+                ).hash)
+        }
+        if (state.step == ProjectSetupStep.PROMOTE_BUILD) {
+            val receipt = state.workItemId?.let(workspace::greenfieldBuildBasis)?.latest ?: return false
+            return (payload["receiptHash"] as? JsonPrimitive)?.contentOrNull == receipt.hash
         }
         if ((payload["projectId"] as? JsonPrimitive)?.intOrNull != state.projectId) return false
         val genesis = workspace.snapshot(MESSAGE_READY).projectGenesis.singleOrNull { it.projectId == state.projectId }
@@ -109,7 +159,8 @@ class ProjectSetupWorkflow(
                 (payload["firstOutcomeGenesisHash"] as? JsonPrimitive)?.contentOrNull == genesis.revision?.hash
             ProjectSetupStep.ADMIT_GENESIS, ProjectSetupStep.START_DELIVERY ->
                 (payload["genesisHash"] as? JsonPrimitive)?.contentOrNull == genesis.revision?.hash
-            ProjectSetupStep.PLAN_FIRST_SLICE, ProjectSetupStep.ADMIT_FIRST_SLICE -> false
+            ProjectSetupStep.PLAN_FIRST_SLICE, ProjectSetupStep.ADMIT_FIRST_SLICE,
+            ProjectSetupStep.PREPARE_BUILD, ProjectSetupStep.PROMOTE_BUILD -> false
         }
     }
 
@@ -137,6 +188,34 @@ class ProjectSetupWorkflow(
                         diagnostic = "Setup has handed off to the existing delivery workflow.")
                 }
                 workspace.greenfieldDispatch(requireNotNull(projectId))?.let { dispatch ->
+                    if (workspace.requiresGreenfieldBuild) {
+                        val build = workspace.greenfieldBuildBasis(dispatch.workItemId)
+                            ?: return ProjectSetupState(ProjectSetupStatus.BLOCKED, projectId, genesis.phase,
+                                diagnostic = "Build preparation requires a clean, bound greenfield scaffold.")
+                        if (!build.ready) {
+                            val latest = build.latest
+                            if (latest?.passed == true && latest.baseRevision == build.context.head.commitHash) {
+                                return ProjectSetupState(ProjectSetupStatus.READY, projectId, genesis.phase, ProjectSetupStep.PROMOTE_BUILD,
+                                    diagnostic = "BUILD passed at ${latest.candidateRevision}. Exact promotion is required before application planning.",
+                                    workItemId = dispatch.workItemId)
+                            }
+                            val diagnostic = when {
+                                latest == null -> "Prepare a build-only candidate before application planning."
+                                latest.passed -> "BUILD passed but the verified scaffold is not current. Resolve the scaffold authority before coding."
+                                else -> latest.summary()
+                            }
+                            val canPrepare = latest?.passed != true && build.receipts.size < MAX_GREENFIELD_BUILD_ATTEMPTS
+                            val prerequisiteBlock = if (canPrepare) build.javaPrerequisite(observeReleaseCompiler)?.blocker() else null
+                            return ProjectSetupState(
+                                if (canPrepare && prerequisiteBlock == null) ProjectSetupStatus.READY else ProjectSetupStatus.BLOCKED,
+                                projectId, genesis.phase, ProjectSetupStep.PREPARE_BUILD,
+                                diagnostic = prerequisiteBlock ?: if (canPrepare || latest?.passed == true) diagnostic
+                                    else "Build repair budget exhausted. $diagnostic",
+                                workItemId = dispatch.workItemId,
+                                remainingBuildAttempts = (MAX_GREENFIELD_BUILD_ATTEMPTS - build.receipts.size).coerceAtLeast(0),
+                            )
+                        }
+                    }
                     val context = workspace.greenfieldPlanningContext(dispatch.workItemId)
                         ?: return ProjectSetupState(ProjectSetupStatus.BLOCKED, projectId, genesis.phase,
                             diagnostic = "Pending dispatch ${dispatch.dispatchId} cannot start: its clean scaffold or current initial definition is unavailable.")
@@ -168,12 +247,16 @@ class ProjectSetupWorkflow(
     suspend fun propose(
         objective: ConversationObjectiveRevision,
         originalRequirement: String,
+        refined: Boolean = false,
     ): ProjectSetupProposal {
         val state = state(objective.projectId)
         if (state.status != ProjectSetupStatus.READY) return ProjectSetupProposal.Blocked(state.diagnostic)
         val projectId = requireNotNull(state.projectId)
         val genesis = workspace.snapshot(MESSAGE_READY).projectGenesis.single { it.projectId == projectId }
         val content = (listOf(objective.outcome) + objective.constraints).joinToString("\n")
+        val requirement = if (refined) {
+            "Admitted objective (including clarifications):\n$content\n\nOriginal request (background):\n$originalRequirement"
+        } else originalRequirement
         val step = requireNotNull(state.step)
         val payload = when (step) {
             ProjectSetupStep.CLASSIFY -> json.encodeToString(AdvanceProjectGenesisCapabilityPayload(
@@ -192,10 +275,11 @@ class ProjectSetupWorkflow(
             ProjectSetupStep.DEFINE_ARCHITECTURE,
             ProjectSetupStep.DEFINE_BLUEPRINT -> {
                 val basis = generationBasisHash(objective)
-                val result = architect.propose(projectId, GenesisProposalRequest(originalRequirement, recoverInvalidOutput = true))
+                val background = if (genesis.revision?.productIntent == content) originalRequirement else requirement
+                val result = architect.propose(projectId, GenesisProposalRequest(background, recoverInvalidOutput = true))
                 val proposal = result.proposal
                     ?: return ProjectSetupProposal.Blocked("${result.status}: ${result.diagnostic}",
-                        basis.takeIf { result.recoveryExhausted })
+                        basis.takeIf { result.recoveryExhausted || result.status == GenesisProposalStatus.CONTEXT_BUDGET_EXCEEDED })
                 if (proposal.phase != genesis.phase ||
                     proposal.baseRevision != (genesis.revision?.revision ?: 0) ||
                     proposal.baseHash != genesis.revision?.hash) {
@@ -205,9 +289,17 @@ class ProjectSetupWorkflow(
             }
             ProjectSetupStep.ADMIT_GENESIS,
             ProjectSetupStep.START_DELIVERY -> json.encodeToString(ProjectCapabilityPayload(projectId, requireNotNull(genesis.revision).hash))
+            ProjectSetupStep.PREPARE_BUILD -> return prepareBuild(objective, requireNotNull(state.workItemId))
+                ?: ProjectSetupProposal.Blocked("The build scaffold, Java prerequisite, or repair budget changed before preparation.")
+            ProjectSetupStep.PROMOTE_BUILD -> {
+                val workItemId = requireNotNull(state.workItemId)
+                val receipt = workspace.greenfieldBuildBasis(workItemId)?.latest?.takeIf { it.passed }
+                    ?: return ProjectSetupProposal.Blocked("The passing build receipt changed before promotion was proposed.")
+                json.encodeToString(GreenfieldBuildPromotion(projectId, workItemId, receipt.hash))
+            }
             ProjectSetupStep.PLAN_FIRST_SLICE -> {
                 val basis = generationBasisHash(objective)
-                val result = definitionIntelligence?.propose(requireNotNull(state.workItemId), originalRequirement = originalRequirement)
+                val result = definitionIntelligence?.propose(requireNotNull(state.workItemId), originalRequirement = requirement)
                     ?: return ProjectSetupProposal.Blocked("Initial file planning is unavailable.", basis)
                 val next = state(projectId)
                 if (next.step != ProjectSetupStep.ADMIT_FIRST_SLICE) {
@@ -224,5 +316,54 @@ class ProjectSetupWorkflow(
             capabilityId = step.capabilityId,
             payloadJson = payload,
         ))
+    }
+
+    internal fun prepareBuild(
+        objective: ConversationObjectiveRevision, workItemId: Int, feedback: GreenfieldBuildFeedbackKind? = null,
+    ): ProjectSetupProposal.PrepareBuild? {
+        val build = workspace.greenfieldBuildBasis(workItemId) ?: return null
+        val context = build.context
+        val projectId = context.genesis.projectId
+        if (projectId != objective.projectId || build.latest?.passed == true) return null
+        val javaPrerequisite = build.javaPrerequisite(observeReleaseCompiler)
+        if (javaPrerequisite?.blocker() != null) return null
+        val latest = build.latest
+        val frame = compileGreenfieldBuildAttention(objective, workItemId, build, javaPrerequisite, allowPublicBuildResearch)
+        if (feedback != null) {
+            if (!feedback.acceptsBasis(build) || latest == null || !latest.checkoutVerified ||
+                latest.baseRevision != context.head.commitHash || latest.exitCode == 0 ||
+                frame.activeBuild.gradleCompileProbe?.admittedTestCommand == null ||
+                frame.activeBuild.requiredHypothesisCheck != null) return null
+        } else if (build.receipts.size >= MAX_GREENFIELD_BUILD_ATTEMPTS) return null
+        return ProjectSetupProposal.PrepareBuild(
+            GreenfieldBuildProposal(projectId, workItemId, context.genesis.hash, context.head.commitHash,
+                latest?.hash, emptyList()),
+            GreenfieldBuildRepairScope(objective.hash, context.basis.dispatchId, context.basis.definitionHash),
+            MAX_GREENFIELD_BUILD_ATTEMPTS - build.receipts.size,
+            GreenfieldBuildInstructions(frame),
+            feedback,
+        )
+    }
+
+    internal fun feedbackWindow(proposal: ProjectSetupProposal.PrepareBuild, files: List<GreenfieldBuildFile>): GradleFeedbackWindow? {
+        val latest = workspace.greenfieldBuildBasis(proposal.authority.workItemId)?.latest ?: return null
+        if (latest.hash != proposal.authority.previousReceiptHash || latest.patchHash != greenfieldBuildPatchHash(files)) return null
+        val checkout = workspace.verifiedGreenfieldBuildWorkspace(latest) ?: return null
+        return gradleFeedbackWindow(latest, checkout, files, proposal.feedbackKind == GreenfieldBuildFeedbackKind.API_RECOVERY)
+    }
+
+    internal fun observeRecoveryApi(proposal: ProjectSetupProposal.PrepareBuild): GradleRecoveryApiObservation {
+        val latest = requireNotNull(workspace.greenfieldBuildBasis(proposal.authority.workItemId)?.latest?.takeIf {
+            it.hash == proposal.authority.previousReceiptHash
+        }) { "The failed build receipt changed before the recovery probe." }
+        val checkout = requireNotNull(workspace.verifiedGreenfieldBuildWorkspace(latest)) {
+            "The failed candidate checkout no longer matches the recovery receipt."
+        }
+        val version = requireNotNull(latest.gradleCompileEvidence?.gradleVersion) { "The failed receipt has no Gradle version." }
+        val observed = LocalCodingWorkspaceGateway().observeGradleRecoveryApi(checkout, latest.candidateRevision, version)
+        require(workspace.verifiedGreenfieldBuildWorkspace(latest) == checkout) {
+            "The failed candidate checkout changed during the recovery probe."
+        }
+        return observed
     }
 }

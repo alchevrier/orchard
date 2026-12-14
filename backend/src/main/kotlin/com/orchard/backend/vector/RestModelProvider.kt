@@ -1,5 +1,6 @@
 package com.orchard.backend.vector
 
+import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.resource.ModelResourceDemand
 import com.orchard.backend.workspace.WorkspaceStore
 import io.ktor.client.HttpClient
@@ -164,6 +165,12 @@ class CatalogModelProvider(
     override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_FILE_PLAN)
 
+    override suspend fun executeGreenfieldBuild(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
+        availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
+    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_BUILD,
+        nativeSchema = ModelOutputContract.GREENFIELD_BUILD.greenfieldBuildSchema(allowedPaths, repair, availableChecks, requiredCheck, lineCorrection))
+
     override suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GENESIS_PROPOSAL, genesisOutputDomain = outputDomain)
 
@@ -203,9 +210,9 @@ class CatalogModelProvider(
 
     private fun generationBindingProfile(contract: ModelOutputContract, domain: GenesisProposalOutputDomain?): ModelBindingProfile {
         val profile = bindingProfile()
-        return if (contract in setOf(ModelOutputContract.GREENFIELD_FILE_PLAN, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH) ||
+        return if (contract in GREENFIELD_FINAL_CONTRACTS ||
             contract == ModelOutputContract.GENESIS_PROPOSAL &&
-            domain?.outputMode in setOf(GenesisOutputMode.NATIVE_SCHEMA_FINAL, GenesisOutputMode.JSON_OBJECT_FINAL)) {
+            domain?.outputMode?.usesFinalChannel == true) {
             profile.withGptOssFinalChannel()
         } else profile
     }
@@ -256,11 +263,11 @@ class CatalogModelProvider(
         ModelEndpointInspection(endpoint.endpointId, false, diagnostic = error.message.orEmpty().take(512))
     }
 
-    private suspend fun generate(prompt: String, maxOutputTokens: Int?, contextWindowTokens: Int, contract: ModelOutputContract = ModelOutputContract.JSON_OBJECT, outputDomain: RepositoryAnalysisOutputDomain? = null, genesisOutputDomain: GenesisProposalOutputDomain? = null, requiredCodingPaths: Set<String>? = null): ModelGeneration {
+    private suspend fun generate(prompt: String, maxOutputTokens: Int?, contextWindowTokens: Int, contract: ModelOutputContract = ModelOutputContract.JSON_OBJECT, outputDomain: RepositoryAnalysisOutputDomain? = null, genesisOutputDomain: GenesisProposalOutputDomain? = null, requiredCodingPaths: Set<String>? = null, nativeSchema: JsonObject? = null): ModelGeneration {
         require(contextWindowTokens <= binding.contextWindowTokens) { "Requested context exceeds binding capacity" }
         if (endpoint.protocol == PROVIDER_PROTOCOL_OLLAMA_NATIVE) {
-            val structured = generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = true, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain, requiredCodingPaths = requiredCodingPaths)
-            val completed = if (contract !in setOf(ModelOutputContract.GENESIS_PROPOSAL, ModelOutputContract.GREENFIELD_FILE_PLAN, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH) &&
+            val structured = generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = true, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain, requiredCodingPaths = requiredCodingPaths, nativeSchema = nativeSchema)
+            val completed = if (contract != ModelOutputContract.GENESIS_PROPOSAL && contract !in GREENFIELD_FINAL_CONTRACTS &&
                 (structured.done != true || !isJsonObject(structured.response))) {
                 generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = false, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain)
             } else {
@@ -322,6 +329,7 @@ class CatalogModelProvider(
         outputDomain: RepositoryAnalysisOutputDomain?,
         genesisOutputDomain: GenesisProposalOutputDomain?,
         requiredCodingPaths: Set<String>? = null,
+        nativeSchema: JsonObject? = null,
     ): OllamaCatalogResponse {
         val startedAt = nanoTime()
         val generationProfile = generationBindingProfile(contract, genesisOutputDomain)
@@ -345,7 +353,7 @@ class CatalogModelProvider(
             "logicalPromptHash" to providerPromptHash(prompt), "wirePromptHash" to promptHash,
         )
         val requestBody = if (structured) json.encodeToString(OllamaCatalogRequest(
-            binding.model, wirePrompt, format = ollamaResponseFormat(contract, outputDomain, genesisOutputDomain, requiredCodingPaths),
+            binding.model, wirePrompt, format = nativeSchema ?: ollamaResponseFormat(contract, outputDomain, genesisOutputDomain, requiredCodingPaths),
             think = think, options = options, raw = formattedInput != null,
         )) else json.encodeToString(OllamaCatalogPlainRequest(
             binding.model, wirePrompt, think = think, options = options, raw = formattedInput != null,
@@ -536,7 +544,7 @@ class CatalogModelProvider(
 
     private fun ollamaThinkControl(structured: Boolean, contract: ModelOutputContract): JsonPrimitive = if (
         binding.model.substringBefore(':').equals("gpt-oss", ignoreCase = true) &&
-        (!structured || contract in setOf(ModelOutputContract.GENESIS_PROPOSAL, ModelOutputContract.GREENFIELD_FILE_PLAN, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH))
+        (!structured || contract == ModelOutputContract.GENESIS_PROPOSAL || contract in GREENFIELD_FINAL_CONTRACTS)
     ) {
         JsonPrimitive("low")
     } else {
@@ -565,6 +573,9 @@ class CatalogModelProvider(
         const val ARCHITECT_CONTEXT = 8_192
         const val MAX_DISCOVERY_BYTES = 512 * 1024
         const val KV_CACHE_BYTES_PER_TOKEN = 393_216L
+        val GREENFIELD_FINAL_CONTRACTS = setOf(
+            ModelOutputContract.GREENFIELD_BUILD, ModelOutputContract.GREENFIELD_FILE_PLAN, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH,
+        )
         val OPENAI_TERMINAL_FINISH_REASONS = setOf("stop")
         val OLLAMA_RESIDENCY_WINDOW_NANOS = Duration.ofMinutes(4).toNanos()
         val OLLAMA_RESIDENCY_PROBE_WINDOW_NANOS = Duration.ofSeconds(5).toNanos()
@@ -645,6 +656,13 @@ class ModelProviderRegistry(
 
     override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         primary().executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens)
+
+    override suspend fun executeGreenfieldBuild(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
+        availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
+    ): ModelGeneration = primary().executeGreenfieldBuild(
+        prompt, maxOutputTokens, contextWindowTokens, allowedPaths, repair, availableChecks, requiredCheck, lineCorrection,
+    )
 
     override suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
         primary().executeGenesisProposal(prompt, maxOutputTokens, contextWindowTokens, outputDomain)

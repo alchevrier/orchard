@@ -17,7 +17,7 @@ Use the setup script on Linux or macOS, or install prerequisites manually:
 ./setup_orchard.sh --skip-ollama
 ```
 
-The setup and launcher scripts share the JDK LTS policy in [java_runtime.sh](../../java_runtime.sh). When adopting a new LTS, verify the Gradle wrapper and Kotlin compatibility before updating the required major and SDKMAN candidate together.
+The setup and launcher scripts and the greenfield Gradle prerequisite check share the policy in [java-lts.properties](../../backend/src/main/resources/java-lts.properties). When adopting a new LTS, verify the Gradle wrapper and Kotlin compatibility before updating the required major and SDKMAN candidate together.
 
 ## Build and Test
 

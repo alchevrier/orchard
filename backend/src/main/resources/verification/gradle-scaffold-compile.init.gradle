@@ -1,0 +1,94 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import org.gradle.api.file.FileTree
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.api.tasks.testing.Test
+
+def probeDir = new File(System.getProperty("orchard.scaffold.probe.dir"))
+def request = new JsonSlurper().parse(new File(probeDir, "request.json"))
+def probeSource = new File(probeDir, "${request.className}.java")
+def observations = new File(probeDir, "observations.jsonl")
+
+gradle.beforeSettings { settings ->
+    def build = settings.gradle
+    if (build.parent != null || build.gradleVersion != request.gradleVersion) return
+    if (System.getProperty("orchard.scaffold.probe.phase") == "test-discovery") return
+    if (FileTree.class.methods.any { method ->
+        method.name == "isEmpty" && method.parameterCount == 0 && method.returnType == Boolean.TYPE
+    }) {
+        new File(probeDir, "file-tree-api.txt").setText(
+            "${build.gradleVersion}:org.gradle.api.file.FileTree.isEmpty():boolean", "UTF-8"
+        )
+    }
+}
+
+gradle.projectsEvaluated { build ->
+    if (build.parent != null) return
+    if (build.gradleVersion != request.gradleVersion) {
+        throw new GradleException("Scaffold probe requires wrapper Gradle ${request.gradleVersion}, but Gradle ${build.gradleVersion} ran.")
+    }
+    if (System.getProperty("orchard.scaffold.probe.phase") == "test-discovery") {
+        build.taskGraph.whenReady { graph ->
+            def tasks = graph.allTasks.findAll {
+                it.project.rootProject == build.rootProject && it instanceof Test && it.enabled &&
+                    it.path in request.testTaskPaths
+            }
+            def paths = tasks*.path.sort()
+            def missing = request.testTaskPaths - paths
+            if (missing) {
+                throw new GradleException("Scaffold test entry point does not schedule enabled Gradle Test tasks: ${missing.join(', ')}.")
+            }
+            tasks.each { task ->
+                task.project.configurations.getByName("testRuntimeClasspath").resolve()
+            }
+            new File(probeDir, "test-tasks.json").setText(JsonOutput.toJson(paths), "UTF-8")
+        }
+        return
+    }
+    def requiredTasks = request.projectPaths.collect { path ->
+        def project = build.rootProject.findProject(path)
+        def task = project?.tasks?.findByName("compileJava")
+        if (!(task instanceof JavaCompile)) {
+            throw new GradleException("Scaffold probe requires a main compileJava task in Gradle project ${path}.")
+        }
+        task.source(probeSource)
+        task.outputs.upToDateWhen { false }
+        task.doFirst {
+            if (task.options.forkOptions.executable || task.options.forkOptions.javaHome) {
+                throw new GradleException("Scaffold probe cannot verify a custom compiler executable or Java home on ${task.path}.")
+            }
+            def metadata = task.javaCompiler.get().metadata
+            def version = Runtime.Version.parse(metadata.javaRuntimeVersion)
+            if (metadata.languageVersion.asInt() != request.compilerMajor || version.pre().isPresent()) {
+                throw new GradleException("Scaffold probe requires JDK ${request.compilerMajor} LTS on ${task.path}, but it selected Java ${version}.")
+            }
+        }
+        task.doLast {
+            def compiled = task.destinationDirectory.file("${request.className}.class").get().asFile
+            if (!compiled.isFile() || compiled.length() > 4096) {
+                throw new GradleException("Scaffold probe did not produce the expected class file on ${task.path}.")
+            }
+            def bytes = compiled.bytes
+            if (bytes.length < 8 || Arrays.copyOf(bytes, 4).encodeHex().toString() != "cafebabe") {
+                throw new GradleException("Scaffold probe did not produce a Java class file on ${task.path}.")
+            }
+            def evidence = JsonOutput.toJson([
+                projectPath: project.path,
+                gradleVersion: build.gradleVersion,
+                compilerMajor: task.javaCompiler.get().metadata.languageVersion.asInt(),
+                classHash: MessageDigest.getInstance("SHA-256").digest(bytes).encodeHex().toString(),
+            ])
+            synchronized (observations) {
+                observations.append(evidence + "\n", "UTF-8")
+            }
+        }
+        task
+    }
+    build.taskGraph.whenReady { graph ->
+        def missing = requiredTasks.findAll { !graph.hasTask(it) }
+        if (missing) {
+            throw new GradleException("Scaffold BUILD does not schedule the required compiler tasks: ${missing*.path.join(', ')}.")
+        }
+    }
+}

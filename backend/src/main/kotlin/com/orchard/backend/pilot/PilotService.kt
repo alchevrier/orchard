@@ -15,6 +15,7 @@ import com.orchard.backend.agent.CodingWorkerAttempt
 import com.orchard.backend.agent.CodingWorkerExecutionView
 import com.orchard.backend.agent.CodingWorkerService
 import com.orchard.backend.agent.LEGACY_CODING_SOURCE_EVIDENCE_DIAGNOSTIC
+import com.orchard.backend.agent.PostRunGradleFeedback
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_BLOCKED
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_RETRY_AUTHORIZED
 import com.orchard.backend.analysis.ANALYSIS_ATTEMPT_RUNNING
@@ -178,6 +179,7 @@ data class PilotAction(
     val costClass: String,
     val reason: String,
     val requestBody: JsonObject = JsonObject(emptyMap()),
+    val requiredInputs: List<String> = emptyList(),
 )
 
 @Serializable
@@ -194,6 +196,9 @@ data class PilotStatus(
     val disallowedActions: List<PilotAction> = emptyList(),
     val atlasDomains: List<String> = emptyList(),
     val observedAt: String,
+    val postRunFeedback: PostRunGradleFeedback? = null,
+    val projectScopeId: Int? = null,
+    val conversationScopeId: Long? = null,
 )
 
 @Serializable
@@ -229,7 +234,7 @@ class PilotService(
     private val codingWorker: CodingWorkerService? = null,
     private val codingProfile: () -> ModelProfileConfiguration? = { null },
 ) {
-    fun status(): PilotStatus {
+    fun status(projectId: Int? = null): PilotStatus {
         val status = compilePilotStatus(
             snapshot = workspace.snapshot(MESSAGE_READY),
             analysisAttempts = repositoryAnalysis?.attempts().orEmpty(),
@@ -261,14 +266,32 @@ class PilotService(
             codingProfile = codingProfile,
             legacyCodingFraming = ::hasLegacyCodingFraming,
             latestCodingExecution = ::latestCodingExecution,
+            codingFeedbackContinuation = { plan -> codingWorker?.availableFeedbackContinuation(plan) },
+            codingPostRunFeedback = { run, plan, blocked -> codingWorker?.postRunGradleFeedback(run, plan, blocked) },
+            projectScopeId = projectId,
         )
         if (status.currentRun != null || status.state == "RUNNING") return status
         val objectiveId = status.activeObjective?.objectiveId ?: return status
         val setup = conversationConductor?.projectSetupState(objectiveId) ?: return status
         if (setup.status == ProjectSetupStatus.HANDED_OFF) return status
         val running = setup.status == ProjectSetupStatus.DISPATCHING || (status.resources?.activeLeases ?: 0) > 0
+        val feedback = setup.buildFeedbackHash.takeIf { operationMode == OrchardOperationMode.PILOTED }
         val action = when {
-            running || setup.status == ProjectSetupStatus.BLOCKED -> null
+            running -> null
+            feedback != null -> PilotAction(
+                if (setup.buildFeedbackApiRecovery) "propose-greenfield-build-api-recovery" else "propose-greenfield-build-feedback",
+                "POST", "/api/conversation-objectives/$objectiveId/continue",
+                "MODEL_GREENFIELD_BUILD",
+                if (setup.buildFeedbackApiRecovery) "One-time approval verifies the pinned Gradle API in a disposable build and requests " +
+                    "only the repair at ${setup.buildFeedbackScope}. It does not rerun or promote the failed project build."
+                else "One-time approval requests only the Gradle repair at ${setup.buildFeedbackScope}. " +
+                    "This does not reset attempts, run Gradle, or promote the result.",
+                buildJsonObject {
+                    put("actor", "HUMAN")
+                    put("buildFeedbackHash", feedback)
+                },
+            )
+            setup.status == ProjectSetupStatus.BLOCKED -> null
             setup.status == ProjectSetupStatus.AWAITING_ADMISSION -> PilotAction(
                 "admit-project-setup", "POST", "/api/conversation-commands/${setup.commandId}/admission",
                 "HUMAN_AUTHORITY", setup.diagnostic,
@@ -281,6 +304,7 @@ class PilotService(
                 "continue-project-setup", "POST", "/api/conversation-objectives/$objectiveId/continue",
                 when {
                     setup.step == ProjectSetupStep.PLAN_FIRST_SLICE -> "MODEL_GREENFIELD_FILE_PLAN"
+                    setup.step == ProjectSetupStep.PREPARE_BUILD -> "MODEL_GREENFIELD_BUILD"
                     setup.step?.modelBacked == true -> "MODEL_GENESIS_PROPOSAL"
                     else -> "DETERMINISTIC"
                 },
@@ -291,27 +315,47 @@ class PilotService(
         return status.copy(
             state = when {
                 running -> "RUNNING"
-                setup.status == ProjectSetupStatus.BLOCKED -> "BLOCKED"
+                setup.status == ProjectSetupStatus.BLOCKED && feedback == null -> "BLOCKED"
                 else -> "ACTION_REQUIRED"
             },
             currentOperation = PilotOperationStatus(
                 "PROJECT_SETUP", setup.status.name,
                 diagnostic = setup.diagnostic.ifBlank { "Next setup transition: ${setup.step}." },
             ),
-            authorizedActions = listOfNotNull(action) + if (!running && setup.status == ProjectSetupStatus.AWAITING_ADMISSION) {
-                listOf(PilotAction(
+            authorizedActions = listOfNotNull(action) + listOfNotNull(when {
+                running -> null
+                setup.status == ProjectSetupStatus.AWAITING_ADMISSION -> PilotAction(
                     "reject-project-setup", "POST", "/api/conversation-commands/${setup.commandId}/rejection",
                     "HUMAN_AUTHORITY", "Reject this exact pending proposal without changing Genesis or creating a repository.",
                     buildJsonObject {
                         put("actor", "HUMAN")
                         put("commandHash", requireNotNull(setup.commandHash))
                     },
-                ))
-            } else emptyList(),
+                )
+                setup.status == ProjectSetupStatus.READY && setup.buildRepairBasisHash != null -> PilotAction(
+                    "run-greenfield-build-repair", "POST", "/api/conversation-objectives/$objectiveId/continue",
+                    "MODEL_GREENFIELD_BUILD",
+                    "Explicit human approval runs up to ${setup.remainingBuildAttempts} isolated BUILD attempts on this basis. " +
+                        "It also allows one scoped retry if the final failure reveals verified Gradle API evidence not yet used in this loop. " +
+                        "A worktree is not a process sandbox. This action does not promote the result.",
+                    buildJsonObject {
+                        put("actor", "HUMAN")
+                        put("buildRepairBasisHash", setup.buildRepairBasisHash)
+                        put("allowVerifiedFeedbackRetry", true)
+                    },
+                )
+                else -> null
+            }),
         )
     }
 
     fun atlas(): List<PilotStateDomain> = PilotStateAtlas.domains
+
+    fun intakeStatus(conversationId: Long?): PilotStatus? {
+        val conductor = conversationConductor ?: return null
+        val conversation = conversationId?.let { conductor.projection(it) ?: return null }
+        return compilePilotIntake(conversation, operationMode, resourceController?.configuration()?.toPilotStatus(), now())
+    }
 
     private fun hasLegacyCodingFraming(plan: RepositoryExecutionPlan): Boolean {
         val settings = codingProfile() ?: return false
@@ -348,8 +392,13 @@ internal fun compilePilotStatus(
     codingProfile: () -> ModelProfileConfiguration? = { null },
     legacyCodingFraming: (RepositoryExecutionPlan) -> Boolean = { false },
     latestCodingExecution: (RepositoryExecutionPlan) -> CodingWorkerExecutionView? = { null },
+    codingFeedbackContinuation: (RepositoryExecutionPlan) -> com.orchard.backend.agent.CodingFeedbackContinuation? = { null },
+    codingPostRunFeedback: (WorkflowRunView, RepositoryExecutionPlan, CodingWorkerAttempt) -> PostRunGradleFeedback? = { _, _, _ -> null },
+    projectScopeId: Int? = null,
 ): PilotStatus {
-    val activeRuns = snapshot.workflowRuns.filter { it.state !in TERMINAL_RUN_STATES }
+    val activeRuns = snapshot.workflowRuns.filter {
+        it.state !in TERMINAL_RUN_STATES && (projectScopeId == null || it.context.projectId == projectScopeId)
+    }
     val latestActiveAttempt = analysisAttempts.asReversed().firstOrNull { attempt ->
         activeRuns.any { it.runId == attempt.runId }
     }
@@ -368,8 +417,10 @@ internal fun compilePilotStatus(
     }
     val codingInProgress = run?.let { codingRunning(it.runId) } == true
     val codingBlocked = codingAttempt?.state in setOf(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_CONSUMED)
-    val objective = selectObjective(objectives, run)
-    val providerCycle = currentProviderCycle(providerEvents, attempt?.promptHash)
+    val objective = selectObjective(objectives, run, projectScopeId)
+    val providerCycle = if (projectScopeId == null || attempt?.promptHash != null) {
+        currentProviderCycle(providerEvents, attempt?.promptHash)
+    } else emptyList()
     val operation = when {
         codingInProgress -> PilotOperationStatus("CODING_ATTEMPT", CODING_EXECUTION_CLAIMED, diagnostic = "The coding worker owns this run.")
         codingAttempt != null -> PilotOperationStatus(
@@ -392,6 +443,9 @@ internal fun compilePilotStatus(
         codingBlocked,
         codingProfile,
         legacyCodingFraming,
+        feedbackContinuation = {
+            if (operationMode == OrchardOperationMode.PILOTED) plan?.let(codingFeedbackContinuation) else null
+        },
         legacyGradleSettingsRejection = {
             if (run == null || plan?.provenance?.initialFilePlanSource == null) false else {
                 val basis = run.workDefinition?.definition?.greenfieldDelivery?.basis
@@ -437,28 +491,34 @@ internal fun compilePilotStatus(
         currentOperation = operation,
         model = compileModel(attempt, providerCycle),
         evidence = evidence,
-        resources = resources?.let {
-            PilotResourceStatus(
-                activeLeases = it.activeLeases,
-                reservedMemoryBytes = it.reservedMemoryBytes,
-                reservedCpuUnits = it.reservedCpuUnits,
-                queuedRequests = it.queuedInteractiveRequests + it.queuedDeliveryRequests + it.queuedMaintenanceRequests,
-                lastDecision = it.lastAdmission?.decision?.name,
-                lastReason = it.lastAdmission?.reason,
-            )
-        },
+        resources = resources?.toPilotStatus(),
         authorizedActions = actions.first,
         disallowedActions = actions.second,
         atlasDomains = PilotStateAtlas.domains.map { it.id },
         observedAt = now.toString(),
+        postRunFeedback = if (state == "BLOCKED" && run != null && plan != null && codingAttempt?.state == CODING_ATTEMPT_BLOCKED) {
+            codingPostRunFeedback(run, plan, codingAttempt)
+        } else null,
+        projectScopeId = projectScopeId,
     )
 }
+
+private fun MachineResourceConfiguration.toPilotStatus() = PilotResourceStatus(
+    activeLeases = activeLeases,
+    reservedMemoryBytes = reservedMemoryBytes,
+    reservedCpuUnits = reservedCpuUnits,
+    queuedRequests = queuedInteractiveRequests + queuedDeliveryRequests + queuedMaintenanceRequests,
+    lastDecision = lastAdmission?.decision?.name,
+    lastReason = lastAdmission?.reason,
+)
 
 private fun selectObjective(
     objectives: List<ConversationObjectiveRevision>,
     run: WorkflowRunView?,
+    projectScopeId: Int?,
 ): ConversationObjectiveRevision? = objectives
     .filter { it.state in ACTIVE_OBJECTIVE_STATES }
+    .filter { projectScopeId == null || it.projectId == projectScopeId }
     .filter { run == null || it.projectId == null || it.projectId == run.context.projectId }
     .sortedWith(compareByDescending<ConversationObjectiveRevision> { it.priority }.thenByDescending { it.objectiveId })
     .firstOrNull()
@@ -543,6 +603,7 @@ private fun compileActions(
     codingBlocked: Boolean,
     codingProfile: () -> ModelProfileConfiguration?,
     legacyCodingFraming: (RepositoryExecutionPlan) -> Boolean,
+    feedbackContinuation: () -> com.orchard.backend.agent.CodingFeedbackContinuation?,
     legacyGradleSettingsRejection: () -> Boolean,
 ): Pair<List<PilotAction>, List<PilotAction>> {
     if (run == null) return emptyList<PilotAction>() to emptyList()
@@ -596,7 +657,13 @@ private fun compileActions(
                 legacyGradleSettingsRejection() -> listOf(
                 authorizeCodingRetry(run.runId, "The greenfield prompt now specifies exact Gradle module registration, and the build gate requires a matching Gradle projects report. Authorize one successor on that changed basis."),
             )
-            else -> emptyList()
+            else -> feedbackContinuation()?.let {
+                listOf(PilotAction(
+                    "authorize-coding-feedback-continuation", "POST", "/api/coding-worker/runs/${run.runId}/feedback-continuation",
+                    "HUMAN_AUTHORITY", "Authorize one bounded successor on the new Gradle proof basis. Prior usage and the stop remain recorded.",
+                    buildJsonObject { put("stopHash", it.stopHash) },
+                ))
+            }.orEmpty()
         }
         codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED -> listOf(
             PilotAction("retry-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", codingAttempt.diagnostic),
@@ -665,6 +732,9 @@ object PilotStateAtlas {
             "CONVERSATION_OBJECTIVE",
             listOf(OBJECTIVE_CANDIDATE, OBJECTIVE_AWAITING_ADMISSION, OBJECTIVE_READY, OBJECTIVE_ACTIVE, OBJECTIVE_PAUSED, OBJECTIVE_BLOCKED, OBJECTIVE_COMPLETED, OBJECTIVE_CANCELLED, OBJECTIVE_SUPERSEDED),
             transition(OBJECTIVE_CANDIDATE, OBJECTIVE_AWAITING_ADMISSION, "objective.propose", "MODEL_PROPOSAL", projection = "objective revision awaits admission", meaning = "Review the bounded objective before granting authority."),
+            transition(OBJECTIVE_AWAITING_ADMISSION, OBJECTIVE_AWAITING_ADMISSION, "objective.refine", "HUMAN_FEEDBACK_AND_EXACT_OBJECTIVE_HASH",
+                projection = "new unapproved revision of the same unbound objective",
+                meaning = "Review the new revision. Approval for a superseded revision is stale."),
             transition(OBJECTIVE_AWAITING_ADMISSION, OBJECTIVE_READY, "objective.admit", "HUMAN", projection = "objective revision admitted", meaning = "The objective may now own admitted commands."),
             transition(OBJECTIVE_READY, OBJECTIVE_ACTIVE, "workflow.activity", "ORCHARD_PROJECTION", projection = "active workflow correlated", meaning = "Monitor the workflow and its evidence."),
             transition(OBJECTIVE_ACTIVE, OBJECTIVE_BLOCKED, "workflow.blocked", "ORCHARD_PROJECTION", projection = "objective blocked", meaning = "Inspect the blocker and admitted interventions."),
@@ -703,6 +773,22 @@ object PilotStateAtlas {
                 projection = "existing command dispatch", meaning = "Execute through the owning service without bypassing admission."),
             transition("DISPATCHING", "READY", "command.correlate", "OWNING_SERVICE",
                 projection = "persisted Genesis, first-outcome, or pending dispatch authority", meaning = "Recompute the next step from persisted state."),
+            transition("READY", "AWAITING_ADMISSION", "setup.prepare-build", "PINNED_SCAFFOLD_AND_MODEL_LEASE",
+                projection = "one build-only proposal; no application paths",
+                meaning = "Admission runs the named BUILD check and records its result before application work can begin."),
+            transition("READY", "DISPATCHING", "setup.run-greenfield-build-repair", "EXPLICIT_PINNED_REPAIR_APPROVAL",
+                evidence = listOf("current build basis", "remaining build attempts"),
+                retry = "Feed back each new failure; stop on a pass, stale authority, or exhausted attempts.",
+                projection = "isolated candidate BUILD receipts",
+                meaning = "Orchard verifies each changed candidate without applying it to the bound scaffold."),
+            transition("DISPATCHING", "READY", "setup.build-repair-verified", "PASSING_BUILD_RECEIPT",
+                projection = "PROMOTE_BUILD",
+                meaning = "Propose exact promotion of the passing candidate before planning application files."),
+            transition("BLOCKED", "AWAITING_ADMISSION", "setup.propose-greenfield-build-feedback", "EXPLICIT_PINNED_FEEDBACK_APPROVAL",
+                evidence = listOf("exhausted build receipt", "verified failed candidate", "bounded Gradle script lines"),
+                retry = "One scoped continuation per work item. Exact admission runs one isolated BUILD; promotion is separate.",
+                projection = "one exact scoped build proposal",
+                meaning = "The worker can replace only the receipted Gradle lines without resetting the original attempts."),
             transition("READY", "AWAITING_ADMISSION", "setup.plan-first-slice", "PINNED_SCAFFOLD_AND_MODEL_LEASE",
                 projection = "one source-pinned file-plan proposal and exact acceptance command",
                 meaning = "Plan absent destinations separately from tracked scaffold evidence; do not replay company startup."),

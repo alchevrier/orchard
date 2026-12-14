@@ -1,5 +1,6 @@
 package com.orchard.backend.vector
 
+import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.resource.ModelResourceDemand
 import io.ktor.client.HttpClient
@@ -42,6 +43,10 @@ interface ModelProvider : AutoCloseable {
         executeWorkDefinition(prompt, maxOutputTokens)
     suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
+    suspend fun executeGreenfieldBuild(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean = false,
+        availableChecks: Set<GreenfieldBuildCheck> = emptySet(), requiredCheck: GreenfieldBuildCheck? = null, lineCorrection: Boolean = false,
+    ): ModelGeneration = executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
     suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
     suspend fun executeCircuitSynthesis(

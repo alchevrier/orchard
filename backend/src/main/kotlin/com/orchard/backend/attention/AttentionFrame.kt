@@ -10,6 +10,7 @@ import com.orchard.backend.analysis.PLAN_OPERATION_MODIFY
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.analysis.WorkPackageCheck
 import com.orchard.backend.analysis.WorkPackageEvidenceCitation
+import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.ProjectGenesisRevision
 import com.orchard.backend.workspace.WorkDefinitionManifest
 import com.orchard.backend.workspace.compileScopePathEvidenceSelectors
@@ -89,6 +90,8 @@ data class AttentionFrame(
     val allowedActions: List<String>,
     val checks: List<WorkPackageCheck>,
     val escalationConditions: List<String>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val failedCheck: AttentionAuthorityReference? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val hash: String = "",
 )
@@ -224,6 +227,7 @@ fun compileCodingAttentionFrame(
     workPackage: ExecutableWorkPackage,
     scopeKinds: Map<Int, AttentionScopeKind>,
     projectPurpose: ProjectGenesisRevision? = null,
+    failedCheck: EvidenceRecord? = null,
 ): AttentionFrame {
     require(projectPurpose == null || projectPurpose.admitted) { "Attention project purpose must be admitted." }
     val activeOrders = workPackage.operations.operations.map { it.order }.distinct().sorted()
@@ -326,8 +330,14 @@ fun compileCodingAttentionFrame(
         allowedActions = workPackage.ownership.allowedActions.distinct().sorted(),
         checks = workPackage.checks.distinctBy { it.checkId },
         escalationConditions = workPackage.escalationConditions.distinct().sorted(),
+        failedCheck = failedCheck?.toAttentionReference(),
     )
     return draft.copy(hash = attentionFrameHash(draft))
+}
+
+private fun EvidenceRecord.toAttentionReference(): AttentionAuthorityReference {
+    require(!passed) { "Corrective Attention requires a failed check." }
+    return AttentionAuthorityReference(kind, evidenceId.toString(), outputHash, "$command exited $exitCode at $revision")
 }
 
 fun verifyCodingAttentionFrame(
@@ -335,8 +345,10 @@ fun verifyCodingAttentionFrame(
     plan: RepositoryExecutionPlan,
     workPackage: ExecutableWorkPackage,
     projectPurpose: ProjectGenesisRevision? = null,
+    failedCheck: EvidenceRecord? = null,
 ): AttentionAdequacyReport {
     val diagnostics = buildList {
+        if (frame.failedCheck != failedCheck?.toAttentionReference()) add("Attention does not match the current failed check.")
         if (frame.formatVersion != ATTENTION_FRAME_VERSION) add("Unsupported attention-frame version ${frame.formatVersion}.")
         if (frame.executionPlanId != plan.planId || frame.executionPlanHash != plan.hash) {
             add("Attention frame does not match the accepted execution plan.")

@@ -693,11 +693,15 @@ private fun BlueprintConversation(
     var modules by remember { mutableStateOf("") }
     var commands by remember { mutableStateOf("") }
     var policies by remember { mutableStateOf("") }
-    val valid = listOf(rootName, toolchain, modules, commands).all(String::isNotBlank)
+    val greenfield = genesis?.revision?.classification == "GREENFIELD_LOCAL"
+    val valid = listOf(rootName, toolchain, commands).all(String::isNotBlank) && (greenfield || modules.isNotBlank())
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         GuidedField("Repository name", rootName, { rootName = it })
         GuidedField("Toolchain", toolchain, { toolchain = it })
-        GuidedField("Modules, one per line", modules, { modules = it }, minLines = 3)
+        GuidedField(
+            if (greenfield) "Modules (leave blank for a root-only project)" else "Modules, one per line",
+            modules, { modules = it }, minLines = 3,
+        )
         GuidedField("Verification commands, one per line", commands, { commands = it }, minLines = 3)
         GuidedField("Policy pack IDs, one per line", policies, { policies = it }, minLines = 2)
         Spacer(Modifier.height(18.dp))

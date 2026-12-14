@@ -47,6 +47,10 @@ The pilot reads compact authority state; Orchard owns truth, admission, evidence
 
    Set `ORCHARD_BASE_URL` or pass `--base-url` when Orchard is not on `http://127.0.0.1:8085`.
 
+   For an explicitly requested new project, use `status --intake`. Use only the advertised action and fill in its `requiredInputs` from the user's request. After the conversation is created, use `status --conversation-id <id>` and the same scope for model preflight. Review the exact proposals at `GET /api/conversations/<id>` before any human admission. When intake reports a correlated project ID, continue with `status --project-id <id>`. Opening a conversation does not authorize either admission or start a run.
+
+   If the user gives feedback on an unapproved intake objective, use the advertised `refine-intake-objective` action with that feedback after scoped preflight. Review the new revision before any admission. Refinement is not admission; don't repeat unchanged feedback automatically.
+
 4. Read only these status fields first:
 
    - `state`

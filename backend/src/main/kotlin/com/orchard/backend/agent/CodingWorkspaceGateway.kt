@@ -26,12 +26,15 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiComment
 import org.jetbrains.kotlin.com.intellij.psi.PsiErrorElement
 import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDeclaration
+import org.jetbrains.kotlin.psi.KtLiteralStringTemplateEntry
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtPsiFactory
 import org.jetbrains.kotlin.psi.KtScriptInitializer
+import org.jetbrains.kotlin.psi.KtStringTemplateExpression
 import org.jetbrains.kotlin.psi.KtTypeAlias
 
 const val CODING_FILE_WRITE = "WRITE"
@@ -1200,6 +1203,45 @@ private fun kotlinEvidenceSection(content: String, range: IntRange, existingExce
 private fun hasCompleteKotlinEvidence(content: String, script: Boolean): Boolean = synchronized(kotlinContextLock) {
     val file = kotlinContextFactory.createFile(if (script) "Context.kts" else "Context.kt", content)
     PsiTreeUtil.collectElementsOfType(file, KtDeclaration::class.java).any(::completeKotlinEvidence)
+}
+
+internal fun hasKotlinScriptCall(
+    content: String,
+    vararg names: String,
+    requireBlock: Boolean = false,
+    topLevelOnly: Boolean = false,
+): Boolean = synchronized(kotlinContextLock) {
+    val file = kotlinContextFactory.createFile("Build.gradle.kts", content)
+    PsiTreeUtil.collectElementsOfType(file, KtCallExpression::class.java).any { call ->
+        call.calleeExpression?.text in names &&
+            (!requireBlock || call.lambdaArguments.isNotEmpty()) &&
+            (!topLevelOnly || call.parent is KtScriptInitializer)
+    }
+}
+
+@Serializable
+data class KotlinScriptLineError(val line: Int, val column: Int, val sourceLine: String, val message: String)
+
+internal fun kotlinScriptSyntaxError(content: String): KotlinScriptLineError? = synchronized(kotlinContextLock) {
+    val normalized = content.replace("\r\n", "\n").replace('\r', '\n')
+    val file = kotlinContextFactory.createFile("Build.gradle.kts", normalized)
+    val error = PsiTreeUtil.findChildOfType(file, PsiErrorElement::class.java) ?: return@synchronized null
+    val offset = error.textOffset
+    val start = normalized.lastIndexOf('\n', offset - 1) + 1
+    val end = normalized.indexOf('\n', offset).takeIf { it >= 0 } ?: normalized.length
+    KotlinScriptLineError(
+        line = normalized.take(start).count { it == '\n' } + 1,
+        column = offset - start + 1,
+        sourceLine = normalized.substring(start, end),
+        message = error.errorDescription,
+    )
+}
+
+internal fun kotlinScriptLiteralStrings(content: String): Set<String> = synchronized(kotlinContextLock) {
+    val file = kotlinContextFactory.createFile("Build.gradle.kts", content)
+    PsiTreeUtil.collectElementsOfType(file, KtStringTemplateExpression::class.java)
+        .filter { it.entries.all { entry -> entry is KtLiteralStringTemplateEntry } }
+        .mapTo(hashSetOf()) { it.entries.joinToString("") { entry -> entry.text } }
 }
 
 internal fun repositoryEvidenceAnchors(context: CodingRepositoryContext, requiredPaths: Set<String>): Map<String, Set<String>> =

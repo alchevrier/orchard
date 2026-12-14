@@ -15,11 +15,13 @@ import com.orchard.backend.analysis.compactRepositoryContextToBudget
 import com.orchard.backend.attention.AttentionFrame
 import com.orchard.backend.attention.AttentionProposedOperation
 import com.orchard.backend.attention.AttemptBasis
+import com.orchard.backend.attention.PERSISTENCE_BUDGET_EXHAUSTED
 import com.orchard.backend.attention.PERSISTENCE_CONTINUE
 import com.orchard.backend.attention.PersistenceAttemptObservation
 import com.orchard.backend.attention.PersistenceBudget
 import com.orchard.backend.attention.PersistenceDecision
 import com.orchard.backend.attention.PersistenceStopStore
+import com.orchard.backend.attention.PersistenceStopRecord
 import com.orchard.backend.attention.TransientPersistenceStopStore
 import com.orchard.backend.attention.attentionOperationDiagnostic
 import com.orchard.backend.attention.attentionScopeKinds
@@ -56,10 +58,10 @@ import com.orchard.backend.vector.MODEL_TOKEN_COUNT_BYTE_FALLBACK
 import com.orchard.backend.vector.modelBindingFingerprint
 import com.orchard.backend.vector.withGptOssFinalChannel
 import com.orchard.backend.workspace.CRITERION_HUMAN
+import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.EvidenceSubmission
 import com.orchard.backend.workspace.GRADLE_SETTINGS_PATH
-import com.orchard.backend.workspace.GRADLE_WRAPPER_PROPERTIES_PATH
 import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.ModelExecutionObservationDraft
 import com.orchard.backend.workspace.RUN_STATE_CONTEXT_READY
@@ -74,11 +76,9 @@ import com.orchard.backend.workspace.buildWiringDiagnostic
 import com.orchard.backend.workspace.gradleModuleProjects
 import com.orchard.backend.workspace.gradleSourceOwnershipDiagnostic
 import com.orchard.backend.workspace.greenfieldGradleModules
-import java.io.StringReader
 import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
-import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -87,6 +87,16 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 private const val CODING_WORKFLOW_STEP_ID = "DELIVER_CHANGE:CODING_PATCH"
+private val GRADLE_FAILED_TASK = Regex("""Execution failed for task '(:[^'\s]+)'\.""")
+private val GRADLE_MISSING_API = Regex(""">\s*'(\S+ org\.gradle\.api\.[\w.]+\([^']*\))'""")
+
+internal fun gradleApiLinkageFailure(summary: String): Pair<String, String>? {
+    val cause = summary.substringAfter("* What went wrong:", "").substringBefore("\n* ")
+        .lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+    val task = cause.firstOrNull()?.let { GRADLE_FAILED_TASK.matchEntire(it)?.groupValues?.get(1) } ?: return null
+    val method = cause.firstNotNullOfOrNull { GRADLE_MISSING_API.matchEntire(it)?.groupValues?.get(1) } ?: return null
+    return task to method
+}
 
 enum class CodingWorkerTickStatus {
     IDLE,
@@ -110,6 +120,29 @@ data class CodingWorkerTickResult(
     val status: CodingWorkerTickStatus,
     val execution: CodingWorkerExecutionView? = null,
     val diagnostic: String? = null,
+)
+
+@Serializable
+data class AuthorizeCodingFeedbackRequest(val stopHash: String)
+
+@Serializable
+data class PostRunGradleFeedback(
+    val executionPlanHash: String,
+    val blockingAttemptId: Long,
+    val command: String,
+    val failedTask: String,
+    val missingGradleApi: String,
+    val requiredGradleProjects: List<String>,
+    val failedChecks: List<PostRunFailedCheck>,
+    val recommendedChange: String,
+)
+
+@Serializable
+data class PostRunFailedCheck(
+    val evidenceId: Long,
+    val revision: String,
+    val exitCode: Int,
+    val outputHash: String,
 )
 
 @Serializable
@@ -212,6 +245,10 @@ class CodingWorkerService(
                 CodingWorkerTickStatus.IDLE,
                 diagnostic = "The coding run has no current accepted execution plan.",
             )
+        if (latestPersistenceStop(plan) != null) return CodingWorkerTickResult(
+            CodingWorkerTickStatus.PLAN_BLOCKED,
+            diagnostic = "The plan has a recorded persistence stop; ordinary retry authority cannot continue it.",
+        )
         val retryBasis = runCatching {
             attemptStore.retryBasisForTerminalFailure(executions, runId, plan)
         }.getOrElse {
@@ -246,6 +283,104 @@ class CodingWorkerService(
             onFailure = {
                 CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE, diagnostic = it.message.orEmpty())
             },
+        )
+    }
+
+    private fun latestPersistenceStop(plan: RepositoryExecutionPlan): PersistenceStopRecord? =
+        persistenceStopStore.load().lastOrNull { it.runId == plan.runId && it.authorityHash == plan.hash }
+
+    internal fun postRunGradleFeedback(
+        run: WorkflowRunView,
+        plan: RepositoryExecutionPlan,
+        blocked: CodingWorkerAttempt,
+    ): PostRunGradleFeedback? {
+        if (run.state != RUN_STATE_EVIDENCE_BLOCKED || plan.provenance.initialFilePlanSource == null || isExecuting(run.runId)) return null
+        val candidates = executions().filter {
+            it.claim.runId == run.runId && it.claim.contextHash == run.context.hash &&
+                it.claim.executionPlanId == plan.planId && it.claim.executionPlanHash == plan.hash
+        }.takeLast(2)
+        if (candidates.size != 2) return null
+        val latest = candidates.last().result ?: return null
+        if (latest.proposalHash == null || latest.proposalHash != blocked.proposalHash ||
+            latest.diagnostic != blocked.diagnostic.take(MAX_DIAGNOSTIC_LENGTH)
+        ) return null
+        val projects = candidates.map { it.claim.requiredGradleProjects }.distinct().singleOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val checks = candidates.map { candidate ->
+            val result = candidate.result?.takeIf { it.status == CODING_EXECUTION_FAILED } ?: return null
+            run.evidence.lastOrNull { it.kind == "BUILD" && it.revision == result.revision }
+                ?.takeIf {
+                    it.producer == CODING_EVIDENCE_PRODUCER && !it.passed && it.exitCode != 0 &&
+                        result.diagnostic == failedVerificationDiagnostic(it).take(MAX_DIAGNOSTIC_LENGTH)
+                } ?: return null
+        }
+        val (first, last) = checks
+        if (first.revision == last.revision || first.command != last.command) return null
+        val failure = gradleApiLinkageFailure(last.summary) ?: return null
+        if (gradleApiLinkageFailure(first.summary) != failure) return null
+        return PostRunGradleFeedback(
+            executionPlanHash = plan.hash,
+            blockingAttemptId = blocked.attemptId,
+            command = last.command,
+            failedTask = failure.first,
+            missingGradleApi = failure.second,
+            requiredGradleProjects = projects,
+            failedChecks = checks.map { PostRunFailedCheck(it.evidenceId, it.revision, it.exitCode, it.outputHash) },
+            recommendedChange = "In a separately admitted successor, move Gradle plugin compatibility and " +
+                "build wiring for ${projects.joinToString()} into the scaffold. " +
+                "On the pinned wrapper and admitted JDK, prove that each owning project's assemble task passes " +
+                "and its required test tasks are discoverable before model-backed coding. " +
+                "Still require passing admitted suites on the implementation revision.",
+        )
+    }
+
+    fun availableFeedbackContinuation(plan: RepositoryExecutionPlan): CodingFeedbackContinuation? {
+        if (plan.provenance.initialFilePlanSource == null || isExecuting(plan.runId)) return null
+        if (attemptStore.load().any { it.runId == plan.runId && it.feedbackContinuation != null }) return null
+        val stop = latestPersistenceStop(plan) ?: return null
+        if (stop.outcome != PERSISTENCE_BUDGET_EXHAUSTED || stop.decision.attemptsUsed != persistenceBudget.maxAttempts ||
+            stop.decision.inputTokensUsed >= persistenceBudget.maxInputTokens ||
+            stop.decision.outputTokensUsed >= persistenceBudget.maxOutputTokens ||
+            stop.decision.inferenceMillisUsed >= persistenceBudget.maxInferenceMillis
+        ) return null
+        val blocked = attemptStore.latestAttempt(plan.runId, plan.planId, plan.hash)
+        if (blocked?.state != CODING_ATTEMPT_BLOCKED || blocked.diagnostic != persistenceStopDiagnostic(stop.decision)) return null
+        val snapshot = workspace.snapshot(MESSAGE_READY)
+        val run = snapshot.workflowRuns.singleOrNull { it.runId == plan.runId && it.state == RUN_STATE_CONTEXT_READY } ?: return null
+        val basis = run.workDefinition?.definition?.greenfieldDelivery?.basis ?: return null
+        if (run.context.workspaceReservation?.baseRevision != plan.baseRevision || basis.repositoryRevision != plan.baseRevision) return null
+        val blueprint = snapshot.projectGenesis.singleOrNull { it.projectId == run.context.projectId }
+            ?.revision?.takeIf { it.admitted && it.hash == basis.genesisHash }?.blueprint ?: return null
+        if (greenfieldGradleModules(blueprint.gradleModuleProjects(), plan.content.operations.mapTo(hashSetOf()) { it.path }).isEmpty()) return null
+        val history = executions().filter {
+            it.claim.runId == plan.runId && it.claim.executionPlanId == plan.planId && it.claim.executionPlanHash == plan.hash
+        }
+        if (history.none { it.result?.modelExecutionId != null } ||
+            history.any { it.result == null || it.result.modelExecutionId != null && it.claim.requiredGradleProjects.isNotEmpty() }
+        ) return null
+        return CodingFeedbackContinuation(stop.hash, stop.decision.attemptsUsed + 2)
+    }
+
+    @Synchronized
+    fun authorizeFeedbackContinuation(runId: Long, expectedStopHash: String): CodingWorkerTickResult {
+        val plan = repositoryAnalysis?.currentPlan(runId)
+        val continuation = plan?.let(::availableFeedbackContinuation)
+        if (plan == null || continuation == null || expectedStopHash != continuation.stopHash) return CodingWorkerTickResult(
+            CodingWorkerTickStatus.PLAN_BLOCKED,
+            diagnostic = "No unextended persistence stop matches the changed Gradle verification basis and supplied stop hash.",
+        )
+        return runCatching {
+            attemptStore.appendNext { id ->
+                CodingWorkerAttempt(
+                    id, runId, plan.planId, plan.hash, CODING_ATTEMPT_RETRY_AUTHORIZED,
+                    CodingWorkerTickStatus.RETRY_AUTHORIZED.name,
+                    "Human-authorized Gradle proof successor: one candidate and at most one repair after an observed build or test failure.",
+                    feedbackContinuation = continuation,
+                )
+            }
+        }.fold(
+            onSuccess = { CodingWorkerTickResult(CodingWorkerTickStatus.RETRY_AUTHORIZED, diagnostic = it.diagnostic) },
+            onFailure = { CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE, diagnostic = it.message.orEmpty()) },
         )
     }
 
@@ -303,10 +438,46 @@ class CodingWorkerService(
         }
         val retainedExecution = listOfNotNull(latestFailedExecution, latestAuditRepairExecution)
             .maxByOrNull { it.claim.executionId }
-        val executionPlan = repositoryAnalysis?.currentPlan(run.runId)
+        val failedCheck = newestPlan?.takeIf { it.provenance.initialFilePlanSource != null }?.let { plan ->
+            val failed = executions.lastOrNull { it.claim.runId == runId } ?: return@let null
+            val result = failed.result ?: return@let null
+            val retry = attemptStore.latestAttempt(runId, plan.planId, plan.hash)
+            if (result.status != CODING_EXECUTION_FAILED || result.revision == null || result.proposalHash == null ||
+                retry?.state != CODING_ATTEMPT_RETRY_AUTHORIZED || retry.proposalHash != result.proposalHash ||
+                failed.claim.contextHash != run.context.hash || failed.claim.workspacePath != workspacePath ||
+                failed.claim.executionPlanId != plan.planId || failed.claim.executionPlanHash != plan.hash ||
+                failed.claim.workPackageId == null || plan.baseRevision != run.context.workspaceReservation?.baseRevision
+            ) return@let null
+            run.evidence.lastOrNull()?.takeIf {
+                it.revision == result.revision && it.producer == CODING_EVIDENCE_PRODUCER && !it.passed &&
+                    it.kind in setOf("BUILD", "TEST", "ACCEPTANCE") &&
+                    result.diagnostic == failedVerificationDiagnostic(it).take(MAX_DIAGNOSTIC_LENGTH)
+            }
+        }
+        val executionPlan = repositoryAnalysis?.currentPlan(run.runId) ?: newestPlan?.takeIf { plan ->
+            latestFailedExecution?.let { failed ->
+                // A failed candidate is not the plan's base tree. Recover only the plan explicitly authorized to repair it.
+                (failed.claim.feedbackContinuationAttemptId != null || failedCheck != null) &&
+                    failed.claim.contextHash == run.context.hash && failed.claim.workspacePath == workspacePath &&
+                    failed.claim.executionPlanId == plan.planId && failed.claim.executionPlanHash == plan.hash &&
+                    failed.result?.revision == workspaceGateway.currentRevision(workspacePath) &&
+                    attemptStore.latestAttempt(runId, plan.planId, plan.hash)?.state == CODING_ATTEMPT_RETRY_AUTHORIZED
+            } == true
+        }
         if (repositoryAnalysis != null && executionPlan == null) {
             return CodingWorkerTickResult(CodingWorkerTickStatus.ANALYSIS_REQUIRED)
         }
+        val latestStop = executionPlan?.let(::latestPersistenceStop)
+        val feedbackAuthority = executionPlan?.let { plan ->
+            attemptStore.load().lastOrNull {
+                it.runId == runId && it.executionPlanId == plan.planId && it.executionPlanHash == plan.hash &&
+                    it.feedbackContinuation?.stopHash == latestStop?.hash && it.feedbackContinuation != null
+            }
+        }
+        if (latestStop != null && feedbackAuthority == null) return CodingWorkerTickResult(
+            CodingWorkerTickStatus.PLAN_BLOCKED,
+            diagnostic = persistenceStopDiagnostic(latestStop.decision),
+        )
         val restorationDiagnostic = restoreLatestFailedCandidate(
             run.runId,
             workspacePath,
@@ -321,23 +492,29 @@ class CodingWorkerService(
             it.claim.executionPlanId == executionPlan?.planId && it.claim.executionPlanHash == executionPlan?.hash &&
                 it.result?.revision == currentRevision && it.claim.workPackageId != null
         } == true
-        val planTreeMatches = executionPlan != null && currentRevision != null &&
-            (workspaceGateway.treeMatches(workspacePath, currentRevision, executionPlan.baseRevision) ||
-                workspaceGateway.revisionCompatible(
-                    workspacePath,
-                    executionPlan.baseRevision,
-                    currentRevision,
-                    codingPlanContextPaths(executionPlan),
-                ))
+        val pinnedTreeMatches = executionPlan != null && currentRevision != null &&
+            workspaceGateway.treeMatches(workspacePath, currentRevision, executionPlan.baseRevision)
+        val planTreeMatches = pinnedTreeMatches || executionPlan != null && currentRevision != null &&
+            workspaceGateway.revisionCompatible(workspacePath, executionPlan.baseRevision, currentRevision, codingPlanContextPaths(executionPlan))
         if (executionPlan != null && currentRevision != executionPlan.baseRevision && !planTreeMatches && !retainedCandidateIsCurrent) {
             return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_STALE)
         }
         if (executionPlan?.content?.disposition == DISPOSITION_COMPLETE) {
             return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED)
         }
-        val priorRejectedCodingDiagnostic = executionPlan?.let { plan ->
-            attemptStore.retryDiagnostic(run.runId, plan.planId, plan.hash)
-        }
+        val correction = failedCheck?.takeIf { executionPlan == newestPlan }
+        val priorRejectedCodingDiagnostic = if (correction != null) {
+            val diagnostic = failedVerificationDiagnostic(correction)
+            val paths = requireNotNull(executionPlan).content.operations.map { it.path }.distinct()
+                .filter { it in correction.summary }
+            if (paths.isEmpty()) diagnostic else {
+                val context = workspaceGateway.collectIntelligenceContext(workspacePath, correction.revision, paths)
+                if (context.omittedFileCount != 0) return CodingWorkerTickResult(
+                    CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "The failed candidate's reported source files are unavailable.",
+                )
+                sourceGroundedRetryDiagnostic(diagnostic, context)
+            }
+        } else executionPlan?.let { plan -> attemptStore.retryDiagnostic(run.runId, plan.planId, plan.hash) }
         val defaultProfile = DefaultModelExecutionProfiles.boundedCodingPatch
         val profileOverride = runCatching { profileSettingsStore.load() }.getOrElse {
             return CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE)
@@ -442,7 +619,9 @@ class CodingWorkerService(
         }
         val admittedPaths = workPackage?.ownership?.paths.orEmpty().toSet()
         val gradleModules = greenfieldGradleModules(requiredGradleProjects, admittedPaths)
-        (admittedBlueprint?.gradleSourceOwnershipDiagnostic(admittedPaths) ?: gradleModules.buildWiringDiagnostic())?.let {
+        val hasPreparedBuild = run.workDefinition?.definition?.greenfieldDelivery?.basis?.buildReceiptHash != null
+        (admittedBlueprint?.gradleSourceOwnershipDiagnostic(admittedPaths)
+            ?: if (hasPreparedBuild) null else gradleModules.buildWiringDiagnostic())?.let {
             return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = it)
         }
         val gradleSuites = buildSet {
@@ -458,7 +637,7 @@ class CodingWorkerService(
         }
         val gradleSetupPrompt = if (gradleModules.isEmpty()) "" else {
             val wrapperVersion = runCatching {
-                pinnedGradleWrapperVersion(workspacePath, requireNotNull(executionPlan).baseRevision)
+                workspaceGateway.pinnedGradleWrapperVersion(workspacePath, requireNotNull(executionPlan).baseRevision)
             }.getOrElse { error ->
                 return CodingWorkerTickResult(
                     CodingWorkerTickStatus.PLAN_BLOCKED,
@@ -489,6 +668,7 @@ class CodingWorkerService(
                     packageAuthority,
                     attentionScopeKinds(plan),
                     projectPurpose,
+                    correction,
                 )
             }.getOrElse { error ->
                 return CodingWorkerTickResult(
@@ -496,7 +676,7 @@ class CodingWorkerService(
                     diagnostic = "Attention compilation failed: ${error.message.orEmpty()}",
                 )
             }
-            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose)
+            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose, correction)
             if (!adequacy.adequate) {
                 return CodingWorkerTickResult(
                     CodingWorkerTickStatus.PLAN_BLOCKED,
@@ -513,11 +693,12 @@ class CodingWorkerService(
                 attention = attention,
                 executions = executions,
                 modelExecutions = workspace.modelExecutions(run.context.workItemId),
-                budget = persistenceBudget,
+                budget = feedbackAuthority?.feedbackContinuation?.let { persistenceBudget.copy(maxAttempts = it.maxAttempts) } ?: persistenceBudget,
+                feedbackContinuationAttemptId = feedbackAuthority?.attemptId,
             )
         } else null
         if (persistence != null && persistence.outcome != PERSISTENCE_CONTINUE) {
-            val diagnostic = "Coding persistence stopped with ${persistence.outcome}: ${persistence.diagnostic}"
+            val diagnostic = persistenceStopDiagnostic(persistence)
             val stop = runCatching {
                 persistenceStopStore.appendNext { stopId ->
                     newPersistenceStopRecord(
@@ -566,7 +747,7 @@ class CodingWorkerService(
         val claim = try {
             requireNotNull(workerStore.appendNext { eventId, preceding ->
                 val currentExecutions = codingWorkerExecutions(preceding)
-                val claim = newClaim(eventId, currentExecutions, run, binding, toolchainPolicy, assignment, executionPlan, workPackage, requiredGradleProjects)
+                val claim = newClaim(eventId, currentExecutions, run, binding, toolchainPolicy, assignment, executionPlan, workPackage, requiredGradleProjects, feedbackAuthority?.attemptId)
                 CodingWorkerEvent(eventId = eventId, claim = claim)
             }.claim)
         } catch (_: Exception) {
@@ -612,11 +793,12 @@ class CodingWorkerService(
         )
 
         val contextQuery = attention?.let(::codingAttentionContextQuery) ?: codingContextQuery(run, executionPlan)
+        val sourceRevision = if (greenfieldCoding && pinnedTreeMatches) requireNotNull(executionPlan).baseRevision else currentRevision
         val contextPaths = attention?.let {
-            codingAttentionContextPaths(it, requireNotNull(executionPlan), requireNotNull(currentRevision))
+            codingAttentionContextPaths(it, requireNotNull(executionPlan), requireNotNull(sourceRevision))
         } ?: codingPlanContextPaths(executionPlan)
         val sourceFreeScaffold = contextPaths.isEmpty() && executionPlan?.provenance?.initialFilePlanSource != null &&
-            currentRevision == executionPlan.baseRevision
+            sourceRevision == executionPlan.baseRevision
         fun outputContract(retryDiagnostic: String?): ModelOutputContract = when {
             workPackage == null -> ModelOutputContract.JSON_OBJECT
             greenfieldCoding -> ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH
@@ -682,7 +864,7 @@ class CodingWorkerService(
             executionPlan?.let { plan ->
                 workspaceGateway.collectPlanContext(
                     workspacePath = workspacePath,
-                    repositoryRevision = requireNotNull(currentRevision),
+                    repositoryRevision = requireNotNull(sourceRevision),
                     paths = contextPaths,
                     query = contextQuery,
                     maxSerializedBytes = 256 * 1024,
@@ -719,7 +901,7 @@ class CodingWorkerService(
             "Accepted execution-plan paths are missing from the pinned coding context.",
         )
         attention?.let { frame ->
-            codingAttentionContextDiagnostic(frame, requireNotNull(executionPlan), repositoryContext.files.mapTo(hashSetOf()) { it.path }, requireNotNull(currentRevision))
+            codingAttentionContextDiagnostic(frame, requireNotNull(executionPlan), repositoryContext.files.mapTo(hashSetOf()) { it.path }, requireNotNull(sourceRevision))
         }?.let { diagnostic ->
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED, diagnostic)
         }
@@ -1094,6 +1276,11 @@ class CodingWorkerService(
         } else {
             if (workPackage != null) {
                 val plan = requireNotNull(executionPlan)
+                val repairFromEvidence = feedbackAuthority != null &&
+                    executions.none { it.claim.feedbackContinuationAttemptId == feedbackAuthority.attemptId } &&
+                    (evidenceResult.startsWith("Verification BUILD failed:") ||
+                        evidenceResult.startsWith("Verification TEST failed:") ||
+                        evidenceResult.startsWith("Verification TEST did not establish test execution:"))
                 val storageDiagnostic = recordCorrectiveRejection(
                     run.runId,
                     plan.planId,
@@ -1101,6 +1288,7 @@ class CodingWorkerService(
                     proposalHash,
                     evidenceResult,
                     authorizeCorrection = !evidenceResult.startsWith("External verification failed in "),
+                    repairFromEvidence = repairFromEvidence,
                 )
                 if (storageDiagnostic != null) return finish(
                     claim,
@@ -1211,6 +1399,7 @@ class CodingWorkerService(
         executionPlan: RepositoryExecutionPlan?,
         workPackage: ExecutableWorkPackage?,
         requiredGradleProjects: List<String>,
+        feedbackContinuationAttemptId: Long?,
     ): CodingWorkerClaim {
         val draft = CodingWorkerClaim(
             executionId = executionId,
@@ -1232,6 +1421,7 @@ class CodingWorkerService(
             toolchainPolicyHash = toolchainPolicy?.policyHash,
             hash = "",
             requiredGradleProjects = requiredGradleProjects,
+            feedbackContinuationAttemptId = feedbackContinuationAttemptId,
         )
         return draft.copy(hash = codingWorkerClaimHash(draft))
     }
@@ -1250,6 +1440,7 @@ class CodingWorkerService(
         proposalHash: String,
         diagnostic: String,
         authorizeCorrection: Boolean = true,
+        repairFromEvidence: Boolean = false,
     ): String? {
         val attempts = attemptStore.load()
         val repeatedRejection = codingRejectionIsRepeated(
@@ -1276,7 +1467,8 @@ class CodingWorkerService(
             if (
                 authorizeCorrection &&
                 !repeatedRejection &&
-                automaticCodingCorrectionAvailable(attempts, runId, planId, planHash)
+                (repairFromEvidence || attempts.none { it.runId == runId && it.feedbackContinuation != null } &&
+                    automaticCodingCorrectionAvailable(attempts, runId, planId, planHash))
             ) {
                 attemptStore.appendNext { attemptId ->
                     CodingWorkerAttempt(
@@ -1292,17 +1484,6 @@ class CodingWorkerService(
                 }
             }
         }.exceptionOrNull()?.message.orEmpty().ifBlank { null }
-    }
-
-    private fun pinnedGradleWrapperVersion(workspacePath: String, revision: String): String {
-        val context = workspaceGateway.collectIntelligenceContext(workspacePath, revision, listOf(GRADLE_WRAPPER_PROPERTIES_PATH))
-        val file = requireNotNull(context.files.singleOrNull { it.path == GRADLE_WRAPPER_PROPERTIES_PATH }) {
-            "$GRADLE_WRAPPER_PROPERTIES_PATH is missing from scaffold revision $revision."
-        }
-        val distribution = Properties().apply { load(StringReader(file.content)) }.getProperty("distributionUrl").orEmpty()
-        return requireNotNull(GRADLE_DISTRIBUTION.find(distribution)?.groupValues?.get(1)) {
-            "$GRADLE_WRAPPER_PROPERTIES_PATH has no recognized Gradle distribution."
-        }
     }
 
     private fun submitEvidence(
@@ -1414,10 +1595,14 @@ class CodingWorkerService(
             }
             val recorded = result.snapshot.workflowRuns.single { it.runId == run.runId }.evidence
                 .last { it.kind == requirement.kind && it.revision == candidate.revision }
-            if (!recorded.passed) return "Verification ${requirement.kind} failed: ${recorded.summary}"
+            if (!recorded.passed) return failedVerificationDiagnostic(recorded)
         }
         return null
     }
+
+    private fun failedVerificationDiagnostic(evidence: EvidenceRecord): String =
+        "Verification ${evidence.kind} failed: ${evidence.summary}\nObserved ${evidence.command} exited " +
+            "${evidence.exitCode} at ${evidence.revision} (output ${evidence.outputHash})."
 
     private fun externalVerificationModule(
         observation: VerificationObservation,
@@ -1893,6 +2078,7 @@ internal fun codingPersistenceDecision(
     modelExecutions: List<com.orchard.backend.workspace.ModelExecutionObservation>,
     budget: PersistenceBudget,
     now: Instant = Instant.now(),
+    feedbackContinuationAttemptId: Long? = null,
 ): PersistenceDecision {
     val latestFailure = executions.asReversed().firstNotNullOfOrNull { execution ->
         execution.takeIf { it.claim.runId == run.runId && it.claim.executionPlanId == plan.planId &&
@@ -1905,6 +2091,7 @@ internal fun codingPersistenceDecision(
         packageAuthority.repositoryRevision,
         attention.hash,
         latestFailure,
+        feedbackContinuationAttemptId,
     )
     val modelById = modelExecutions.associateBy { it.executionId }
     val previous = executions.mapNotNull { execution ->
@@ -1919,6 +2106,7 @@ internal fun codingPersistenceDecision(
             packageAuthority.repositoryRevision,
             model.attentionFrameHash ?: attention.hash,
             result.diagnostic,
+            execution.claim.feedbackContinuationAttemptId,
         )
         PersistenceAttemptObservation(
             basisFingerprint = attemptBasisFingerprint(priorBasis),
@@ -1938,6 +2126,7 @@ private fun codingAttemptBasis(
     repositoryRevision: String,
     attentionFrameHash: String,
     diagnostic: String?,
+    feedbackContinuationAttemptId: Long?,
 ): AttemptBasis {
     val failureClass = diagnostic?.let(::codingFailureClass)
     return AttemptBasis(
@@ -1945,12 +2134,15 @@ private fun codingAttemptBasis(
         authorityHash = planHash,
         repositoryRevision = repositoryRevision,
         attentionFrameHash = attentionFrameHash,
-        methodId = CODING_WORKFLOW_STEP_ID,
+        methodId = if (feedbackContinuationAttemptId == null) CODING_WORKFLOW_STEP_ID else "$CODING_WORKFLOW_STEP_ID:GRADLE_PROOF",
         failureClass = failureClass,
         hypothesis = failureClass?.let { "Repair the admitted coding slice for $it." }
             ?: "Implement the admitted coding slice.",
     )
 }
+
+private fun persistenceStopDiagnostic(decision: PersistenceDecision): String =
+    "Coding persistence stopped with ${decision.outcome}: ${decision.diagnostic}"
 
 private fun codingFailureClass(diagnostic: String): String = when {
     diagnostic.contains("compil", ignoreCase = true) -> "COMPILE_FAILURE"
@@ -2534,7 +2726,6 @@ private const val MAX_RETRY_COMPILER_WINDOWS = 2
 private const val RETRY_COMPILER_WINDOW_RADIUS = 6
 private const val MAX_RETRY_PROPOSAL_BYTES = 16 * 1024
 private val GRADLE_TASK_MODULE = Regex("(?m):([A-Za-z][A-Za-z0-9_-]*):[A-Za-z][A-Za-z0-9_-]*")
-private val GRADLE_DISTRIBUTION = Regex("""(?:^|/)gradle-([0-9][A-Za-z0-9.+-]*)-(?:bin|all)\.zip(?:[?#].*)?$""")
 private val GRADLE_TEST_SOURCE = Regex("""(test|integrationTest)/(?:java|kotlin)/(.+)\.(?:java|kt)""")
 private val CLIENT_ENDPOINT_CALL = Regex("\\bclient\\.([A-Za-z_][A-Za-z0-9_]*)\\s*\\(")
 private val KOTLIN_FUNCTION_START = Regex("\\bfun\\b[^\\n{]*\\{")

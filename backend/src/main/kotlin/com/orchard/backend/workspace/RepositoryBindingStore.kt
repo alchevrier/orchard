@@ -180,10 +180,34 @@ class FileRepositoryBindingStore(private val directory: Path) : RepositoryBindin
         base: RepositoryHead,
         integrationOwner: Boolean,
     ): Pair<RepositoryHead, DispatchWorkspaceReservation> {
+        return reserveNamedWorkspace(projectId, "circuit-dispatch-$dispatchId", base, integrationOwner)
+    }
+
+    @Synchronized
+    internal fun reserveGreenfieldBuildWorkspace(projectId: Int, commandId: Long, base: RepositoryHead): RepositoryHead =
+        reserveNamedWorkspace(projectId, "greenfield-build-$commandId", base, integrationOwner = false).first
+
+    internal fun verifiedGreenfieldBuildWorkspace(receipt: GreenfieldBuildReceipt): String? {
+        val path = directory.resolve("worktrees").resolve("greenfield-build-${receipt.commandId}").toAbsolutePath().normalize()
+        return path.toString().takeIf { Files.isDirectory(path) && checkoutMatches(it, receipt.candidateRevision) }
+    }
+
+    internal fun checkoutMatches(path: String, revision: String): Boolean {
+        val root = Path.of(path)
+        val head = runGit(root, "rev-parse", "--verify", "HEAD")
+        val status = runGit(root, "status", "--porcelain", "--untracked-files=normal")
+        return head.exitCode == 0 && head.output == revision && status.exitCode == 0 && status.output.isBlank()
+    }
+
+    private fun reserveNamedWorkspace(
+        projectId: Int,
+        owner: String,
+        base: RepositoryHead,
+        integrationOwner: Boolean,
+    ): Pair<RepositoryHead, DispatchWorkspaceReservation> {
         val binding = bindings[projectId] ?: throw IllegalStateException("Project $projectId has no repository binding")
         val root = Path.of(binding.path).toRealPath()
         require(root.toString() == base.path) { "Repository binding changed before dispatch admission" }
-        val owner = "circuit-dispatch-$dispatchId"
         val mode = if (integrationOwner) "INTEGRATION" else "ISOLATED"
         val branch = "orchard/$owner"
         val worktree = directory.resolve("worktrees").resolve(owner).toAbsolutePath().normalize()

@@ -50,8 +50,11 @@ import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.GenesisOutputMode
 import com.orchard.backend.vector.GenesisProposalOutputDomain
 import com.orchard.backend.vector.CatalogModelProvider
+import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.ModelBoundaryTraceEvent
 import com.orchard.backend.vector.ModelBoundaryTraceStore
+import com.orchard.backend.vector.ModelProfileOverride
+import com.orchard.backend.vector.TransientModelProfileSettingsStore
 import com.orchard.backend.vector.defaultLocalModelProviderCatalog
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -83,6 +86,56 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 class ProjectGenesisTest {
+    @Test
+    fun blueprintFitsTheConfiguredProfileUsingFormattedTokensRatherThanBytes() = kotlinx.coroutines.test.runTest {
+        val workspace = WorkspaceStore()
+        createHierarchy(workspace)
+        val classified = advance(workspace, ProjectGenesisSubmission(
+            classification = PROJECT_GREENFIELD_LOCAL,
+            productIntent = "Return the seeded content from H2 and return 404 for absent IDs.",
+            baseRevision = 0,
+        ), GENESIS_EXPERIENCE)
+        val experienced = advance(workspace, experienceSubmission(classified), GENESIS_ARCHITECTURE)
+        val architected = advance(workspace, architectureSubmission(experienced), GENESIS_BLUEPRINT)
+        val output = Json.encodeToString(GenesisProposalOutput(
+            blueprintSubmission(architected).let { it.copy(blueprint = it.blueprint?.copy(modules = emptyList())) },
+        ))
+        val requests = mutableListOf<JsonObject>()
+        val engine = MockEngine { request ->
+            requests += Json.parseToJsonElement((request.body as TextContent).text).jsonObject
+            respond(Json.encodeToString(buildJsonObject {
+                put("response", output)
+                put("done", true)
+                put("prompt_eval_count", 3_900)
+                put("eval_count", 500)
+            }), headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val catalog = defaultLocalModelProviderCatalog()
+        val binding = catalog.bindings.single().copy(bindingId = "gpt-oss", model = "gpt-oss:120b")
+        val settings = TransientModelProfileSettingsStore()
+        val profile = DefaultModelExecutionProfiles.boundedDefinitionReasoning
+        val inputBudget = 4_800
+        val outputBudget = 768
+        settings.save(listOf(ModelProfileOverride(profile.id, inputBudget, outputBudget, binding.bindingId)))
+        val background = "Use a fresh H2 database and a real Liquibase migration. ".repeat(160)
+        CatalogModelProvider(catalog.endpoints.single(), binding, engine = engine, ollamaResidentProbe = { _, _ -> null }).use { provider ->
+            val result = GenesisIntelligenceService(workspace, listOf(FakeGenesisModel("{}"), provider),
+                profileSettingsStore = settings).propose(1, GenesisProposalRequest(background))
+
+            assertEquals(GenesisProposalStatus.CREATED, result.status, result.diagnostic)
+            val request = requests.single()
+            val wirePrompt = request.getValue("prompt").jsonPrimitive.content
+            assertTrue(wirePrompt.encodeToByteArray().size > profile.inputBudgetTokens)
+            assertTrue(wirePrompt.endsWith("<|start|>assistant<|channel|>final<|message|>"))
+            assertTrue(request.getValue("raw").jsonPrimitive.content.toBooleanStrict())
+            val options = request.getValue("options").jsonObject
+            assertEquals((inputBudget + outputBudget).toString(), options.getValue("num_ctx").jsonPrimitive.content)
+            assertEquals(outputBudget.toString(), options.getValue("num_predict").jsonPrimitive.content)
+            assertEquals(architected.revision?.hash, result.proposal?.baseHash)
+            assertEquals(GENESIS_BLUEPRINT, workspace.snapshot(MESSAGE_READY).projectGenesis.single().phase)
+        }
+    }
+
     @Test
     fun outputRecoveryChangesDecoderOnceWithoutAdmittingAuthority() = kotlinx.coroutines.test.runTest {
         val valid = Json.encodeToString(GenesisProposalOutput(ProjectGenesisSubmission(
@@ -1314,6 +1367,8 @@ class ProjectGenesisTest {
     ) : ModelProvider {
         var lastPrompt: String = ""
             private set
+
+        override fun bindingProfile() = super.bindingProfile().copy(contextWindowTokens = 32_768)
 
         override suspend fun triage(prompt: String): String = error("unused")
         override suspend fun plan(

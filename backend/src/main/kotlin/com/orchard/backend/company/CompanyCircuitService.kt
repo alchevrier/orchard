@@ -28,6 +28,8 @@ import com.orchard.backend.workspace.WorkDefinitionStatus
 import com.orchard.backend.workspace.WorkDefinitionSubmission
 import com.orchard.backend.workspace.WorkspaceEntity
 import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.greenfieldScaffoldDirectoryName
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -302,15 +304,17 @@ class CompanyCircuitService(
         val toolchain = requireNotNull(GreenfieldToolchain.from(blueprint.toolchain)) { GreenfieldToolchain.constraint }
         val rootName = blueprint.rootName.trim().ifBlank { "project-$projectId" }
         require(rootName.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"))) { "The blueprint root name is invalid." }
-        val root = localProjectsDirectory.resolve(rootName).toAbsolutePath().normalize()
-        require(root.startsWith(localProjectsDirectory.toAbsolutePath().normalize())) { "The blueprint root escapes local projects." }
-        Files.createDirectories(root)
-        if (!Files.exists(root.resolve(".git"))) {
-            writeScaffold(root, toolchain, blueprint)
-            git(root, "init")
-            git(root, "add", ".")
-            git(root, "-c", "user.name=Orchard", "-c", "user.email=orchard@localhost", "commit", "-m", "Materialize admitted repository blueprint")
+        val parent = Files.createDirectories(localProjectsDirectory).toRealPath()
+        val root = parent.resolve(blueprint.greenfieldScaffoldDirectoryName(projectId))
+        try {
+            Files.createDirectory(root)
+        } catch (error: FileAlreadyExistsException) {
+            throw IllegalArgumentException("Cannot create a fresh scaffold for project $projectId: $root already exists and is not bound to this project.", error)
         }
+        writeScaffold(root, toolchain, blueprint)
+        git(root, "init")
+        git(root, "add", ".")
+        git(root, "-c", "user.name=Orchard", "-c", "user.email=orchard@localhost", "commit", "-m", "Materialize admitted repository blueprint")
         return root
     }
 

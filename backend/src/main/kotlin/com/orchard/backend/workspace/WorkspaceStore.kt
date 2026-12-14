@@ -151,6 +151,7 @@ class WorkspaceStore(
     private var repositoryCoordinateAdmission: RepositoryCoordinateAdmission? = null,
     private val projectArchiveStore: ProjectArchiveStore = TransientProjectArchiveStore(),
     private val requireRepositoryCoordinateAdmission: Boolean = false,
+    private val greenfieldBuildReceipts: GreenfieldBuildReceiptStore? = null,
 ) {
     private val entities = mutableListOf<WorkspaceEntity>()
     private var nextEntityId = 1
@@ -784,19 +785,39 @@ class WorkspaceStore(
 
     @Synchronized
     internal fun greenfieldPlanningContext(workItemId: Int, priorHash: String? = null): GreenfieldPlanningContext? {
+        val basis = greenfieldScaffoldBasis(workItemId, priorHash) ?: return null
+        if (greenfieldBuildReceipts != null && !basis.ready) return null
+        return basis.context
+    }
+
+    @Synchronized
+    internal fun greenfieldBuildBasis(workItemId: Int): GreenfieldBuildBasis? =
+        if (greenfieldBuildReceipts == null) null else greenfieldScaffoldBasis(workItemId)
+
+    internal fun verifiedGreenfieldBuildWorkspace(receipt: GreenfieldBuildReceipt): String? =
+        (repositoryBindings as? FileRepositoryBindingStore)?.verifiedGreenfieldBuildWorkspace(receipt)
+
+    internal val requiresGreenfieldBuild: Boolean get() = greenfieldBuildReceipts != null
+
+    private fun greenfieldScaffoldBasis(workItemId: Int, priorHash: String? = null): GreenfieldBuildBasis? {
         val project = committedEntity(workItemId)?.let(::projectFor) ?: return null
+        if (project.id in projectArchives) return null
         val dispatch = greenfieldDispatch(project.id)?.takeIf { it.workItemId == workItemId } ?: return null
         val genesis = currentProjectGenesis(project.id) ?: return null
         val head = repositoryBindings.resolveHead(project.id)?.takeIf { it.clean && it.remote.isEmpty() } ?: return null
         val tracked = repositoryBindings.trackedPaths(head) ?: return null
-        if (!isGreenfieldScaffold(genesis.blueprint ?: return null, head, tracked)) return null
+        val receipts = greenfieldBuildReceipts?.load().orEmpty().filter {
+            it.projectId == project.id && it.dispatchId == dispatch.dispatchId && it.genesisHash == genesis.hash
+        }
+        val verified = receipts.lastOrNull()?.takeIf { it.passed && it.candidateRevision == head.commitHash }
+        if (verified == null && !isGreenfieldScaffold(project.id, genesis.blueprint ?: return null, head, tracked)) return null
         val definition = workDefinitions.lastOrNull {
             it.workItemId == workItemId && (priorHash == null || it.hash == priorHash)
         }?.takeIf { it.assessment.status == DEFINITION_READY && it.definition.greenfieldDelivery == null } ?: return null
-        return GreenfieldPlanningContext(
-            GreenfieldDeliveryBasis(dispatch.dispatchId, genesis.hash, definition.hash, head.commitHash),
+        return GreenfieldBuildBasis(GreenfieldPlanningContext(
+            GreenfieldDeliveryBasis(dispatch.dispatchId, genesis.hash, definition.hash, head.commitHash, verified?.hash),
             definition.definition, genesis, head, tracked,
-        )
+        ), receipts)
     }
 
     private fun greenfieldPlanDiagnostic(workItemId: Int, definition: WorkDefinitionSubmission): String? {
@@ -1496,7 +1517,17 @@ class WorkspaceStore(
         )
         val firstDispatch = greenfieldDispatch(project.id)?.takeIf { it.workItemId == workItemId }
         val initialPlan = workDefinition.definition.greenfieldDelivery
+        if (requiresGreenfieldBuild && firstDispatch == null && currentProjectGenesis(project.id)?.classification == PROJECT_GREENFIELD_LOCAL &&
+            workflowRuns.none { it.context.projectId == project.id }
+        ) {
+            return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY,
+                "Start a new greenfield project's first delivery through the build-prepared setup workflow.")
+        }
         if (firstDispatch != null || initialPlan != null) {
+            if (requiresGreenfieldBuild && greenfieldScaffoldBasis(workItemId, initialPlan?.basis?.definitionHash)?.ready != true) {
+                return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY,
+                    "Greenfield application coding requires a successful BUILD receipt for its exact scaffold revision.")
+            }
             if (initialPlan == null) return workflowFailure(
                 WorkflowStartStatus.WORK_DEFINITION_NOT_READY,
                 "The pending greenfield first slice requires an admitted initial file plan.",
@@ -2697,10 +2728,12 @@ class WorkspaceStore(
             submission.components != null || submission.decisions != null || submission.firstEpicId != null
         ) return null
         val blueprint = submission.blueprint?.normalized() ?: return null
+        val greenfield = current.classification == PROJECT_GREENFIELD_LOCAL
         if (
-            blueprint.rootName.isEmpty() || blueprint.toolchain.isEmpty() || blueprint.modules.isEmpty() ||
+            blueprint.rootName.isEmpty() || blueprint.toolchain.isEmpty() ||
             blueprint.verificationCommands.isEmpty() ||
-            current.classification == PROJECT_GREENFIELD_LOCAL && GreenfieldToolchain.from(blueprint.toolchain) == null
+            (!greenfield && blueprint.modules.isEmpty()) ||
+            (greenfield && GreenfieldToolchain.from(blueprint.toolchain) == null)
         ) return null
         return newProjectGenesisRevision(
             projectId = projectId,

@@ -7,6 +7,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -46,6 +48,7 @@ data class Conversation(
 )
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class ConversationMessage(
     val messageId: Long,
     val conversationId: Long,
@@ -58,6 +61,8 @@ data class ConversationMessage(
     val actor: String,
     val createdAt: String,
     val hash: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val intent: String = MESSAGE_INTENT_STANDARD,
 )
 
 @Serializable

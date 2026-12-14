@@ -46,6 +46,8 @@ data class CodingWorkerClaim(
     val hash: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val requiredGradleProjects: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val feedbackContinuationAttemptId: Long? = null,
 )
 
 @Serializable
@@ -203,7 +205,8 @@ internal fun codingWorkerClaimHash(claim: CodingWorkerClaim): String = stagedPla
         "${claim.workPackageId}:${claim.workPackageHash.orEmpty()}:" +
         "${claim.toolchainPackId.orEmpty()}:${claim.toolchainPackVersion}:" +
         "${claim.toolchainProfileId.orEmpty()}:${claim.toolchainPolicyHash.orEmpty()}:${claim.claimedAt}" +
-        if (claim.requiredGradleProjects.isEmpty()) "" else ":${Json.encodeToString(claim.requiredGradleProjects)}"
+        (if (claim.requiredGradleProjects.isEmpty()) "" else ":${Json.encodeToString(claim.requiredGradleProjects)}") +
+        (claim.feedbackContinuationAttemptId?.let { ":feedback:$it" } ?: "")
 )
 
 private fun preWorkPackageCodingWorkerClaimHash(claim: CodingWorkerClaim): String = stagedPlanHash(
@@ -312,7 +315,11 @@ private fun validateCodingWorkerEvent(
         val prePlanHash = if (planAuthority.isEmpty()) prePlanCodingWorkerClaimHash(claim.copy(hash = "")) else null
         val preCompanyHash = if (staffingAuthority.isEmpty()) preCompanyCodingWorkerClaimHash(claim.copy(hash = "")) else null
         val legacyHash = if (toolchainAuthority.isEmpty()) legacyCodingWorkerClaimHash(claim.copy(hash = "")) else null
-        require(claim.hash == currentHash || claim.requiredGradleProjects.isEmpty() &&
+        require(claim.feedbackContinuationAttemptId == null ||
+            claim.feedbackContinuationAttemptId > 0 && planAuthority.size == 2 && claim.requiredGradleProjects.isNotEmpty()) {
+            "Coding feedback continuation claim is invalid"
+        }
+        require(claim.hash == currentHash || claim.feedbackContinuationAttemptId == null && claim.requiredGradleProjects.isEmpty() &&
             claim.hash in setOf(preWorkPackageHash, prePlanHash, preCompanyHash, legacyHash)) {
             "Coding worker claim hash mismatch"
         }

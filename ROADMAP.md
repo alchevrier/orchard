@@ -5,9 +5,9 @@
 | Field | Value |
 | --- | --- |
 | Roadmap ID | `ORCHARD-ROADMAP` |
-| Version | `9` |
+| Version | `10` |
 | Status | `ACTIVE` |
-| Updated | `2026-09-25` |
+| Updated | `2026-12-15` |
 | Delivered baseline | Milestone 10.1 |
 | Next milestone | `10.2.2` PR-Centered Multi-Actor Corrective Delivery |
 | Canonical path | `ROADMAP.md` |
@@ -471,6 +471,7 @@ Deliverables:
 4. **Claim-bound evidence and focused repair**
   - Bind every evidence record to the exact claim, completion contract, observation boundary, verification method, and candidate or release revision.
   - Compile failed observations into the smallest repair Attention frame containing the unresolved claim, failure class, responsible owner, permitted correction, and method to rerun.
+  - Initial greenfield slice: build preparation and repair compile the failed scaffold claim and its deferred delivery obligations into one frame. The passing scaffold receipt does not satisfy application claims.
   - Prevent test source, passing unrelated checks, model summaries, or candidate claims from substituting for purpose-linked evidence.
 5. **Resource-bounded persistence and stop authority**
   - Persist attempt bases, cumulative token and inference usage, wall-clock and queue time, model and skill identities, failure classes, evidence gain, and remaining budget.
@@ -499,6 +500,39 @@ Non-goals:
 - Unlimited autonomous retries because inference is local.
 - Allowing skills, models, tests, or conversations to define project purpose or accept their own output.
 - Requiring every role to receive the complete project authority graph.
+
+### Milestone 10.2.6: Evidence-Driven Replanning and Research
+
+- State: `IN_PROGRESS`
+- Depends on: `10.2.5`
+- Accepted decision: [ADR 057](docs/adrs/057-evidence-driven-replanning-and-research.md)
+- [Decision map and implementation trace](docs/adrs/057-evidence-driven-replanning-and-research.md#relationship-to-existing-adrs): how purpose, evidence, Attention, work-package authority, retry limits, and acceptance connect.
+
+Goal: research consequential uncertainties before planning, verify assumptions before coding, and revise only the affected parts of the plan when new evidence contradicts them.
+
+Deliverables:
+
+1. Define the ecosystem-neutral capability contract before implementing adapters: question, probe proposal, observation, and decision. Keep evidence reuse, planning, Attention, and retry authority in Orchard.
+   - Establish product deployment intent in plain language before stack selection. Derive trust boundaries, least-privilege coding rules, defensive tests, and recovery needs from audience, access, and data lifetime.
+2. Separate requirements from implementation choices. During Attention compilation, explain whether to reuse local evidence, probe, research, or replan. Compare target releases with actual source coverage, not just retrieval dates or model cutoffs.
+3. Have the planner map outcomes, implementation choices, prerequisites, and checks. Challenge consequential dependencies with alternatives and observations that could disprove them before plan admission.
+4. Implement Gradle as the reference adapter. Link wrapper, daemon JVM, plugin and DSL capabilities to the selected compiler, Java release, and test and application runtimes. Inspect dependencies, API signatures, and test wiring locally before bounded, opt-in public research.
+5. Reevaluate affected claims whenever evidence arrives. Supersede stale assignments and derive the next worker objective, scope, and success check from remaining obligations. Refresh Attention before dispatch without changing the product objective.
+6. Admit scoped successor plans, retain cumulative budgets and stop decisions, and expose the same decision through pilot and autonomous operation.
+7. Link delivered Attention and the model's concise decision summary to the actual proposal, verification receipts, and Orchard's next decision. Report required approvals separately from human and external-assistant rescues.
+8. Extend the ADR 052 pilot surface with a compact, evidence-derived scorecard for planning, Attention, execution, and recovery. Link each signal to selectable decision and diagnostic views so a pilot can investigate without ingesting the full history.
+
+Exit evidence:
+
+- Gradle and a minimal non-JVM fixture pass the same capability contract tests without ecosystem-specific changes to planning, Attention, or retry decisions.
+- Changing a product from local-only to shared use refreshes security and operational requirements. Executed tests demonstrate permitted behavior, denial without side effects, and safe failure at applicable boundaries, including model-driven actions.
+- A nontechnical user can tell what is built, verified, or deployed, who can access it, and how to start, stop, and recover it. Publishing requires separate authority and evidence from the running target.
+- A fresh plan exposes its dependency graph and detects unsupported dependencies and unwired test sources before coding, without relying on a previous failure or repeating applicable research.
+- A pinned Gradle probe corrects obsolete usage and distinguishes compiler capabilities from target-release APIs. Changing the toolchain invalidates dependent guidance.
+- Replay proves that new evidence redirects work to the right role or check, duplicate observations do not duplicate assignments, stale plans cannot execute, and research cannot widen authority.
+- Matched runs show fewer corrective interventions for the same verified outcome. Trace evidence distinguishes missing inputs, contradicted instructions, and failed proposals without relying on private model reasoning.
+- Matched pilot sessions demonstrate lower cumulative input cost with compact reads and targeted expansion, without losing authority, blockers, or stop conditions.
+- Project 53 demonstrates a live evidence-driven successor from run 36 through build, in-process H2 migration checks, unit and integration tests, and coverage on one final revision. Trace its artifact to a local Podman image and verify the running container and HTTP behavior with Podman and `curl`.
 
 ### Milestone 10.3: Identity, Delegation, Quorum, and Signed Decisions
 
@@ -669,6 +703,7 @@ Goal: derive reusable practices from accepted outcomes while keeping learned gui
 Candidate scope:
 
 - Distill recurring accepted patterns, failures, and review corrections into candidate practices.
+- Compare [ADR 057 scorecards and Attention traces](docs/adrs/057-evidence-driven-replanning-and-research.md#preserve-the-basis-for-later-diagnosis) across comparable attempts. Explain what worked or failed using the evidence available at each decision, separate later findings from original inputs, and flag unproven causes.
 - Track provenance from every candidate lesson to completed episodes and evidence.
 - Require explicit standards or policy-pack admission before learned guidance becomes enforceable.
 
@@ -817,6 +852,7 @@ Update this file in the same change that alters roadmap intent.
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-15 | 10 | Accepted ADR 057 and started Milestone 10.2.6 for evidence-driven replanning and research. The delivered baseline and sole `NEXT` milestone are unchanged. |
 | 2026-09-25 | 9 | Recorded the delivered commit-pinned repository intelligence manifest, lifecycle/tracing, graph-local context compilation, and pilot admission controls under Milestone 12.0. Preserved 10.2.2 as the sole `NEXT` milestone and left 12.0 `IN_PROGRESS` pending parser-backed symbols and remaining retrieval capabilities. |
 | 2026-07-21 | 5 | Reprioritized Milestone 10.2 around repository-first onboarding, an inbox-style report and ticket interface, and the Jira-like project overview; sequenced live visual correlation, conversational ADRs and documentation, and generalized self-healing as later product multipliers. |
 | 2026-07-19 | 4 | Expanded Milestone 13.2 from remote Architect access into a self-hosted organizational control plane with authenticated multi-client use, organization-managed runners, source custody, recovery, and authority export. |

@@ -6,6 +6,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from typing import Optional
 
 
 def fetch_json(base_url: str, path: str, timeout: float) -> object:
@@ -18,6 +19,24 @@ def fetch_json(base_url: str, path: str, timeout: float) -> object:
         raise RuntimeError(f"{url} returned HTTP {error.code}: {detail}") from error
     except urllib.error.URLError as error:
         raise RuntimeError(f"Could not reach {url}: {error.reason}") from error
+
+
+def fetch_status(
+    base_url: str, timeout: float, project_id: Optional[int], intake: bool, conversation_id: Optional[int]
+) -> dict:
+    path = "/api/pilot/intake" if intake or conversation_id is not None else "/api/pilot/status"
+    if project_id is not None:
+        path += f"?projectId={project_id}"
+    if conversation_id is not None:
+        path += f"?conversationId={conversation_id}"
+    status = fetch_json(base_url, path, timeout)
+    if not isinstance(status, dict):
+        raise RuntimeError("Orchard returned an invalid pilot status projection")
+    if project_id is not None and status.get("projectScopeId") != project_id:
+        raise RuntimeError(f"Orchard did not return status scoped to project {project_id}; ignoring its actions.")
+    if conversation_id is not None and status.get("conversationScopeId") != conversation_id:
+        raise RuntimeError(f"Orchard did not return intake scoped to conversation {conversation_id}; ignoring its actions.")
+    return status
 
 
 def main() -> int:
@@ -36,16 +55,24 @@ def main() -> int:
         help="Orchard base URL (default: ORCHARD_BASE_URL or http://127.0.0.1:8085).",
     )
     parser.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--project-id", type=int, help="Scope status and preflight to this project.")
+    scope.add_argument("--intake", action="store_true", help="Read status or preflight for a new project intake.")
+    scope.add_argument("--conversation-id", type=int, help="Scope intake status and preflight to this conversation.")
     args = parser.parse_args()
+    if any(value is not None and value <= 0 for value in (args.project_id, args.conversation_id)):
+        parser.error("scope IDs must be positive integers")
+    if args.command == "atlas" and (args.intake or args.project_id is not None or args.conversation_id is not None):
+        parser.error("scope flags apply only to status and preflight")
 
     try:
         if args.command == "preflight":
             if args.domain:
                 parser.error("preflight does not accept a domain")
-            status = fetch_json(args.base_url, "/api/pilot/status", args.timeout)
+            status = fetch_status(args.base_url, args.timeout, args.project_id, args.intake, args.conversation_id)
             catalog = fetch_json(args.base_url, "/api/model-providers", args.timeout)
             inspection = fetch_json(args.base_url, "/api/model-providers/inspection", args.timeout)
-            if not isinstance(status, dict) or not isinstance(catalog, dict) or not isinstance(inspection, list):
+            if not isinstance(catalog, dict) or not isinstance(inspection, list):
                 raise RuntimeError("Orchard returned an invalid pilot or provider projection")
             model_actions = [
                 action
@@ -76,10 +103,14 @@ def main() -> int:
                 "providerInspection": inspection,
                 "issues": issues,
             }
+            if args.project_id is not None:
+                result["projectScopeId"] = args.project_id
+            if args.conversation_id is not None:
+                result["conversationScopeId"] = args.conversation_id
         elif args.command == "status":
             if args.domain:
                 parser.error("status does not accept a domain")
-            result = fetch_json(args.base_url, "/api/pilot/status", args.timeout)
+            result = fetch_status(args.base_url, args.timeout, args.project_id, args.intake, args.conversation_id)
         else:
             atlas = fetch_json(args.base_url, "/api/pilot/state-atlas", args.timeout)
             if not isinstance(atlas, list):

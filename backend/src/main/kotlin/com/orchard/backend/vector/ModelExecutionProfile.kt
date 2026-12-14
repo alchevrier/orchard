@@ -1,5 +1,8 @@
 package com.orchard.backend.vector
 
+import com.orchard.backend.attention.GreenfieldBuildCheck
+import com.orchard.backend.conversation.GreenfieldBuildHypothesisDraft
+import com.orchard.backend.conversation.GreenfieldGradlePluginCompatibilityDraft
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.EncodingType
 import java.security.MessageDigest
@@ -34,6 +37,9 @@ data class RepositoryAnalysisOutputDomain(
 @Serializable
 enum class GenesisOutputMode { NATIVE_SCHEMA, JSON_OBJECT, NATIVE_SCHEMA_FINAL, JSON_OBJECT_FINAL }
 
+internal val GenesisOutputMode.usesFinalChannel: Boolean
+    get() = this == GenesisOutputMode.NATIVE_SCHEMA_FINAL || this == GenesisOutputMode.JSON_OBJECT_FINAL
+
 data class GenesisProposalOutputDomain(
     val phase: String,
     val assessmentOnly: Boolean,
@@ -45,6 +51,7 @@ data class GenesisProposalOutputDomain(
 enum class ModelOutputContract {
     JSON_OBJECT,
     GENESIS_PROPOSAL,
+    GREENFIELD_BUILD,
     GREENFIELD_FILE_PLAN,
     REPOSITORY_ANALYSIS_CANDIDATE,
     BOUNDED_CODING_TOOL_BATCH,
@@ -55,6 +62,7 @@ enum class ModelOutputContract {
         get() = when (this) {
             JSON_OBJECT -> "json-object-v1"
             GENESIS_PROPOSAL -> "genesis-proposal-v2"
+            GREENFIELD_BUILD -> "greenfield-build-files-v1"
             GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v2"
             REPOSITORY_ANALYSIS_CANDIDATE -> "repository-analysis-candidate-v4"
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH -> "bounded-coding-tool-batch-v1"
@@ -64,6 +72,7 @@ enum class ModelOutputContract {
     val arrayLimits: Map<String, Int>
         get() = when (this) {
             REPOSITORY_ANALYSIS_CANDIDATE -> mapOf("evidence" to 3, "reuse" to 2, "preservedInvariants" to 2, "nonGoals" to 2, "sourcePaths" to 12)
+            GREENFIELD_BUILD -> mapOf("files" to com.orchard.backend.conversation.MAX_GREENFIELD_BUILD_FILES)
             GREENFIELD_FILE_PLAN -> mapOf("files" to com.orchard.backend.workspace.MAX_GREENFIELD_FILES)
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH, BOUNDED_LITERAL_REPLACEMENTS -> mapOf("operations" to 12)
             JSON_OBJECT, GENESIS_PROPOSAL -> emptyMap()
@@ -88,6 +97,9 @@ enum class ModelOutputContract {
         if (this == GENESIS_PROPOSAL) return serializedOutputSchema(
             com.orchard.backend.agent.GenesisProposalOutput.serializer().descriptor,
         )
+        if (this == GREENFIELD_BUILD) return serializedOutputSchema(
+            com.orchard.backend.conversation.GreenfieldBuildDraft.serializer().descriptor, arrayLimits,
+        )
         if (this == GREENFIELD_FILE_PLAN) return serializedOutputSchema(
             com.orchard.backend.agent.GreenfieldFilePlanOutput.serializer().descriptor, arrayLimits,
         )
@@ -106,6 +118,48 @@ enum class ModelOutputContract {
         val evidence = properties.getValue("evidence").jsonObject
         properties["evidence"] = pinnedEvidenceArraySchema(evidence, outputDomain.evidenceHashes)
         return JsonObject(schema + ("properties" to JsonObject(properties)))
+    }
+
+    internal fun greenfieldBuildSchema(
+        allowedPaths: Set<String>, repair: Boolean, availableChecks: Set<GreenfieldBuildCheck>,
+        requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean = false,
+    ): JsonObject {
+        require(this == GREENFIELD_BUILD && allowedPaths.isNotEmpty())
+        if (lineCorrection) return buildJsonObject {
+            put("oneOf", JsonArray(listOf(
+                requireNotNull(serializedOutputSchema(com.orchard.backend.conversation.GreenfieldBuildResponse.SyntaxLine.serializer().descriptor)),
+                requireNotNull(serializedOutputSchema(com.orchard.backend.conversation.GreenfieldBuildResponse.LineRepairBlocked.serializer().descriptor)),
+            )))
+        }
+        fun hypothesisSchema(check: GreenfieldBuildCheck): JsonObject {
+            val descriptor = when (check) {
+                GreenfieldBuildCheck.ACTIVE_COMPILER -> GreenfieldBuildHypothesisDraft.serializer().descriptor
+                GreenfieldBuildCheck.GRADLE_PLUGIN_COMPATIBILITY -> GreenfieldGradlePluginCompatibilityDraft.serializer().descriptor
+            }
+            return requireNotNull(serializedOutputSchema(descriptor))
+        }
+        if (requiredCheck != null) {
+            require(requiredCheck in availableChecks)
+            return hypothesisSchema(requiredCheck)
+        }
+        val schema = requireNotNull(structuredSchema)
+        val files = schema.getValue("properties").jsonObject.getValue("files").jsonObject
+        val items = files.getValue("items").jsonObject
+        val fields = items.getValue("properties").jsonObject.toMutableMap()
+        fields["path"] = JsonObject(fields.getValue("path").jsonObject +
+            ("enum" to JsonArray(allowedPaths.sorted().map(::JsonPrimitive))))
+        if (repair) {
+            fields["content"] = JsonObject(fields.getValue("content").jsonObject +
+                ("type" to JsonArray(listOf(JsonPrimitive("string"), JsonPrimitive("null")))))
+        }
+        val boundedFiles = JsonObject(files + mapOf(
+            "minItems" to JsonPrimitive(1),
+            "items" to JsonObject(items + ("properties" to JsonObject(fields))),
+        ))
+        val fileSchema = JsonObject(schema + ("properties" to JsonObject(mapOf("files" to boundedFiles))))
+        if (availableChecks.isEmpty()) return fileSchema
+        val hypothesisSchemas = GreenfieldBuildCheck.entries.filter(availableChecks::contains).map(::hypothesisSchema)
+        return buildJsonObject { put("oneOf", JsonArray(listOf(fileSchema) + hypothesisSchemas)) }
     }
 
     internal fun genesisSchemaFor(domain: GenesisProposalOutputDomain): JsonObject {

@@ -1,5 +1,6 @@
 package com.orchard.backend.vector
 
+import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.workspaceApi
 import io.ktor.client.request.get
@@ -26,6 +27,7 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -56,6 +58,77 @@ class ModelProviderCatalogTest {
             assertEquals(accounting.totalTokens, result.promptTokens)
         } finally {
             provider.close()
+        }
+    }
+
+    @Test
+    fun `greenfield build bounds file edits and only advertises the hypothesis schema on an authorized turn`() = runTest {
+        val allowedPaths = setOf("build.gradle.kts", "settings.gradle.kts")
+        var requests = 0
+        fun assertPluginCheck(schema: JsonObject) {
+            assertEquals("false", schema.getValue("additionalProperties").jsonPrimitive.content)
+            val actions = schema.getValue("properties").jsonObject
+            assertEquals(setOf("checkGradlePluginCompatibility"), actions.keys)
+            assertEquals(listOf("checkGradlePluginCompatibility"),
+                schema.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+            val pluginCheck = actions.getValue("checkGradlePluginCompatibility").jsonObject
+            assertEquals(setOf("pluginId", "pluginVersion"),
+                pluginCheck.getValue("required").jsonArray.map { it.jsonPrimitive.content }.toSet())
+            assertEquals("false", pluginCheck.getValue("additionalProperties").jsonPrimitive.content)
+        }
+        val engine = MockEngine { request ->
+            requests++
+            val payload = Json.parseToJsonElement((request.body as TextContent).text).jsonObject
+            val format = payload.getValue("format").jsonObject
+            if (requests == 4) {
+                assertPluginCheck(format)
+                return@MockEngine respond("""{"response":"not JSON","done":true}""",
+                    headers = headersOf(HttpHeaders.ContentType, "application/json"))
+            }
+            val schema = if (requests == 3) {
+                val options = format.getValue("oneOf").jsonArray
+                assertEquals(3, options.size)
+                val (filesSchema, probeSchema, pluginSchema) = options
+                val probe = probeSchema.jsonObject
+                assertEquals("false", probe.getValue("additionalProperties").jsonPrimitive.content)
+                val test = probe.getValue("properties").jsonObject.getValue("testHypothesis").jsonObject
+                assertEquals(listOf("activeCompilerMajor"), test.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+                assertEquals("false", test.getValue("additionalProperties").jsonPrimitive.content)
+                assertEquals("integer", test.getValue("properties").jsonObject.getValue("activeCompilerMajor").jsonObject
+                    .getValue("type").jsonPrimitive.content)
+                assertPluginCheck(pluginSchema.jsonObject)
+                filesSchema.jsonObject
+            } else format
+            assertEquals(listOf("files"), schema.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+            assertEquals("false", schema.getValue("additionalProperties").jsonPrimitive.content)
+            val files = schema.getValue("properties").jsonObject.getValue("files").jsonObject
+            assertEquals("1", files.getValue("minItems").jsonPrimitive.content)
+            val item = files.getValue("items").jsonObject
+            assertEquals(setOf("path", "content"), item.getValue("required").jsonArray.map { it.jsonPrimitive.content }.toSet())
+            val properties = item.getValue("properties").jsonObject
+            val path = properties.getValue("path").jsonObject
+            assertEquals(allowedPaths, path.getValue("enum").jsonArray.map { it.jsonPrimitive.content }.toSet())
+            val contentType = properties.getValue("content").jsonObject.getValue("type")
+            if (requests == 1) assertEquals("string", contentType.jsonPrimitive.content)
+            else assertEquals(listOf("string", "null"), contentType.jsonArray.map { it.jsonPrimitive.content })
+            assertTrue(payload.getValue("prompt").jsonPrimitive.content.endsWith("<|start|>assistant<|channel|>final<|message|>"))
+            respond("""{"response":"not JSON","done":true}""",
+                headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val catalog = defaultLocalModelProviderCatalog()
+        CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single().copy(model = "gpt-oss:120b"), engine = engine).use {
+            for ((index, repair) in listOf(false, true, true, true).withIndex()) {
+                val required = GreenfieldBuildCheck.GRADLE_PLUGIN_COMPATIBILITY.takeIf { index == 3 }
+                val checks = when (index) {
+                    2 -> GreenfieldBuildCheck.entries.toSet()
+                    3 -> setOf(requireNotNull(required))
+                    else -> emptySet()
+                }
+                val result = it.executeGreenfieldBuild("Return the build files.", 512, 4_096, allowedPaths, repair,
+                    availableChecks = checks, requiredCheck = required)
+                assertEquals("not JSON", result.text)
+                assertEquals(index + 1, requests)
+            }
         }
     }
 

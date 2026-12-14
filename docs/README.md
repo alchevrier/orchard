@@ -30,6 +30,7 @@ Start with the [Developer Documentation](developer/README.md) when you want to b
 
 - [Architecture Decision Records](adrs/): accepted decisions and their consequences.
 - [Context Quality ADR](adrs/056-quality-governed-model-context-compilation.md): proposed rules for relevant evidence, honest budget accounting, and explainable model-context compilation.
+- [Evidence-Driven Replanning and Research ADR](adrs/057-evidence-driven-replanning-and-research.md): accepted rules for checking assumptions and revising plans. See the [ADR relationship map and Project 53 trace](adrs/057-evidence-driven-replanning-and-research.md#relationship-to-existing-adrs) for existing responsibilities and the missing decision.
 - [Roadmap](../ROADMAP.md): dependency-ordered product intent, milestone states, and exit evidence.
 - [README](../README.md): current status, quick start, and delivered milestone history.
 

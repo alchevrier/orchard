@@ -8,6 +8,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Instant
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -17,6 +19,10 @@ const val CODING_ATTEMPT_RETRY_AUTHORIZED = "RETRY_AUTHORIZED"
 const val CODING_ATTEMPT_RETRY_CONSUMED = "RETRY_CONSUMED"
 const val CODING_ATTEMPT_SCOPE_ACCEPTED = "SCOPE_ACCEPTED"
 
+@Serializable
+data class CodingFeedbackContinuation(val stopHash: String, val maxAttempts: Int)
+
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class CodingWorkerAttempt(
     val attemptId: Long,
@@ -28,6 +34,8 @@ data class CodingWorkerAttempt(
     val diagnostic: String,
     val proposalHash: String? = null,
     val recordedAt: String = Instant.now().toString(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val feedbackContinuation: CodingFeedbackContinuation? = null,
 )
 
 interface CodingWorkerAttemptStore {
@@ -172,6 +180,15 @@ private fun validateCodingWorkerAttempt(
         it.runId == attempt.runId &&
             it.executionPlanId == attempt.executionPlanId &&
             it.executionPlanHash == attempt.executionPlanHash
+    }
+    attempt.feedbackContinuation?.let {
+        require(attempt.state == CODING_ATTEMPT_RETRY_AUTHORIZED &&
+            it.stopHash.matches(Regex("[0-9a-f]{64}")) &&
+            it.maxAttempts > 0 &&
+            preceding?.state == CODING_ATTEMPT_BLOCKED &&
+            previous.none { prior -> prior.runId == attempt.runId && prior.feedbackContinuation != null }) {
+            "Coding feedback continuation requires unextended stop authority."
+        }
     }
     when (attempt.state) {
         CODING_ATTEMPT_RETRY_AUTHORIZED -> require(preceding?.state in setOf(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_CONSUMED)) {

@@ -11,8 +11,24 @@ import com.orchard.backend.analysis.RepositoryAnalysisAttempt
 import com.orchard.backend.analysis.RepositoryAnalysisPlanContent
 import com.orchard.backend.analysis.RepositoryAnalysisTickStatus
 import com.orchard.backend.analysis.RepositoryExecutionPlan
+import com.orchard.backend.conversation.CAPABILITY_CREATE_WORK_ITEM
+import com.orchard.backend.conversation.ConversationApiResponse
+import com.orchard.backend.conversation.ConversationConductorService
+import com.orchard.backend.conversation.ConversationInterpretation
+import com.orchard.backend.conversation.ConversationInterpreter
 import com.orchard.backend.conversation.ConversationObjectiveRevision
+import com.orchard.backend.conversation.CreateWorkItemCapabilityPayload
+import com.orchard.backend.conversation.InterpretedConversationTurn
+import com.orchard.backend.conversation.MESSAGE_INTENT_OBJECTIVE_REFINEMENT
+import com.orchard.backend.conversation.ObjectiveCandidate
 import com.orchard.backend.conversation.OBJECTIVE_ACTIVE
+import com.orchard.backend.conversation.OBJECTIVE_AWAITING_ADMISSION
+import com.orchard.backend.conversation.OBJECTIVE_READY
+import com.orchard.backend.conversation.SPEECH_PROPOSE_DOMAIN_ACTION
+import com.orchard.backend.conversation.SPEECH_PROPOSE_OBJECTIVE
+import com.orchard.backend.conversation.SPEECH_REVISE_OBJECTIVE
+import com.orchard.backend.conversation.TransientConversationStore
+import com.orchard.backend.conversation.defaultConversationCapabilities
 import com.orchard.backend.config.OrchardOperationMode
 import com.orchard.backend.resource.MachineCapacitySnapshot
 import com.orchard.backend.resource.MachineResourceConfiguration
@@ -26,9 +42,11 @@ import com.orchard.backend.vector.ModelProviderAuditEvent
 import com.orchard.backend.vector.PROVIDER_LOCALITY_LOCAL
 import com.orchard.backend.workspace.ContextManifest
 import com.orchard.backend.workspace.DispatchWorkspaceReservation
+import com.orchard.backend.workspace.ENTITY_PROJECT
 import com.orchard.backend.workspace.ENTITY_TASK
 import com.orchard.backend.workspace.EvidenceContract
 import com.orchard.backend.workspace.EvidenceRequirement
+import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.RepositoryHead
 import com.orchard.backend.workspace.ResolvedWorkflow
 import com.orchard.backend.workspace.RUN_STATE_CONTEXT_READY
@@ -37,16 +55,23 @@ import com.orchard.backend.workspace.WorkspaceSnapshot
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.workspaceApi
 import io.ktor.client.request.get
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 class PilotServiceTest {
     @Test
@@ -121,6 +146,191 @@ class PilotServiceTest {
         assertEquals("/api/repository-analysis/runs/7/tick", action.path)
         assertEquals("MODEL_DELIVERY", action.costClass)
     }
+
+    @Test
+    fun `project scope selects a new objective without exposing another project's blocked run`() {
+        val blocked = runningAttempt().copy(state = ANALYSIS_ATTEMPT_BLOCKED, diagnostic = "The old run needs review.")
+        val fresh = ConversationObjectiveRevision(
+            objectiveId = 8, revision = 1, conversationId = 3, projectId = 6, title = "Fresh setup",
+            outcome = "Set up a new project from a description.", priority = 10, state = OBJECTIVE_READY,
+            sourceMessageId = 11, sourceMessageHash = "d".repeat(64), actor = "HUMAN",
+            createdAt = "2026-09-16T00:00:02Z", hash = "e".repeat(64),
+        )
+        fun status(projectId: Int? = null) = compilePilotStatus(
+            snapshot = WorkspaceSnapshot(emptyMap(), workflowRuns = listOf(run())),
+            analysisAttempts = listOf(blocked), analysisPlans = emptyList(), providerEvents = emptyList(), resources = null,
+            objectives = listOf(fresh), now = Instant.parse("2026-09-16T00:00:11Z"),
+            projectScopeId = projectId,
+        )
+        assertEquals(blocked.runId, status().currentRun?.runId)
+        val scoped = status(fresh.projectId)
+        assertEquals(fresh.objectiveId, scoped.activeObjective?.objectiveId)
+        assertNull(scoped.currentRun)
+        assertNull(scoped.currentOperation)
+        assertTrue(scoped.authorizedActions.isEmpty())
+        assertTrue(scoped.disallowedActions.isEmpty())
+        assertEquals(blocked.attemptId, status(2).currentOperation?.attemptId)
+        assertNull(status(9).activeObjective)
+    }
+
+    @Test
+    fun `conversational refinement supersedes approval while preserving the intake and its later admissions`() =
+        testApplication {
+            val workspace = WorkspaceStore()
+            val conductor = intakeConductor(workspace, ENTITY_PROJECT)
+            val pilot = PilotService(workspace, conversationConductor = conductor, operationMode = OrchardOperationMode.PILOTED)
+            application { workspaceApi(workspace, conversationConductor = conductor, pilotService = pilot) }
+            val client = client
+            suspend fun status(conversationId: Long? = null): PilotStatus {
+                val response = client.get("/api/pilot/intake" + (conversationId?.let { "?conversationId=$it" } ?: ""))
+                assertEquals(HttpStatusCode.OK, response.status)
+                return Json.decodeFromString<PilotStatus>(response.bodyAsText()).also {
+                    assertEquals(conversationId, it.conversationScopeId)
+                    assertNull(it.currentRun)
+                }
+            }
+            suspend fun perform(
+                action: PilotAction,
+                expectedStatus: HttpStatusCode,
+                vararg fields: Pair<String, JsonPrimitive>,
+            ): ConversationApiResponse {
+                assertEquals("POST", action.method)
+                val response = client.post(action.path) {
+                    contentType(ContentType.Application.Json)
+                    setBody(JsonObject(action.requestBody + fields.toMap()).toString())
+                }
+                assertEquals(expectedStatus, response.status, response.bodyAsText())
+                return Json.decodeFromString(response.bodyAsText())
+            }
+
+            val open = status().authorizedActions.single()
+            assertEquals(listOf("title"), open.requiredInputs)
+            val opened = perform(open, HttpStatusCode.Created, "title" to JsonPrimitive("New local service"))
+            val conversationId = requireNotNull(opened.projection).conversation.conversationId
+            assertEquals(HttpStatusCode.NotFound, client.get("/api/pilot/intake?conversationId=${conversationId + 1}").status)
+            assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/intake?conversationId=1&conversationId=2").status)
+
+            val proposeObjective = status(conversationId).authorizedActions.single()
+            assertEquals(listOf("content"), proposeObjective.requiredInputs)
+            assertTrue(proposeObjective.costClass.startsWith("MODEL"))
+            val description = "Deliver a new service and verify persisted content with tests."
+            val proposed = perform(proposeObjective, HttpStatusCode.Conflict, "content" to JsonPrimitive(description))
+            val objective = requireNotNull(proposed.projection).objectives.single()
+            assertEquals(OBJECTIVE_AWAITING_ADMISSION, objective.state)
+            assertEquals(description, objective.outcome)
+            assertEquals(0, workspace.entityCount)
+
+            suspend fun action(id: String) = status(conversationId).authorizedActions.single { it.id == id }
+            val originalAdmission = action("admit-intake-objective")
+            val refine = action("refine-intake-objective")
+            assertEquals(listOf("content"), refine.requiredInputs)
+            assertTrue(refine.costClass.startsWith("MODEL"))
+            val feedback = "Use Liquibase and return 404 for a missing ID."
+            val wrongBasis = perform(refine, HttpStatusCode.UnprocessableEntity,
+                "expectedObjectiveHash" to JsonPrimitive("0".repeat(64)), "content" to JsonPrimitive(feedback))
+            assertEquals(proposed.projection, wrongBasis.projection)
+
+            val invalid = perform(refine, HttpStatusCode.UnprocessableEntity, "content" to JsonPrimitive("Create the project instead."))
+            assertEquals(objective, requireNotNull(invalid.projection).objectives.single())
+            assertTrue(invalid.projection.commands.isEmpty())
+            val result = perform(action("refine-intake-objective"), HttpStatusCode.Conflict, "content" to JsonPrimitive(feedback))
+            val projection = requireNotNull(result.projection)
+            val revised = projection.objectives.single()
+            assertEquals(objective.objectiveId, revised.objectiveId)
+            assertEquals(objective.revision + 1, revised.revision)
+            assertEquals(objective.hash, revised.previousHash)
+            assertEquals(objective.priority, revised.priority)
+            assertEquals(OBJECTIVE_AWAITING_ADMISSION, revised.state)
+            assertNull(revised.projectId)
+            assertEquals(description, revised.outcome)
+            assertEquals(listOf(feedback), revised.constraints)
+            assertEquals(feedback, projection.messages.single { it.messageId == revised.sourceMessageId }.content)
+            assertTrue(projection.commands.isEmpty())
+            assertEquals(0, workspace.entityCount)
+
+            val stale = perform(originalAdmission, HttpStatusCode.UnprocessableEntity)
+            assertEquals("Objective revision has changed.", stale.diagnostic)
+            val admitObjective = action("admit-intake-objective")
+            assertEquals("HUMAN_AUTHORITY", admitObjective.costClass)
+            perform(admitObjective, HttpStatusCode.UnprocessableEntity,
+                "sourceMessageId" to JsonPrimitive(objective.sourceMessageId), "sourceMessageHash" to JsonPrimitive(objective.sourceMessageHash))
+            perform(admitObjective, HttpStatusCode.OK)
+            val proposeProject = status(conversationId).authorizedActions.single()
+            assertTrue(proposeProject.costClass.startsWith("MODEL"))
+            perform(proposeProject, HttpStatusCode.Conflict)
+            assertEquals(0, workspace.entityCount)
+
+            val admitProject = status(conversationId).authorizedActions.single { it.id == "admit-intake-project" }
+            assertEquals("HUMAN_AUTHORITY", admitProject.costClass)
+            perform(admitProject, HttpStatusCode.UnprocessableEntity, "commandHash" to JsonPrimitive("0".repeat(64)))
+            assertEquals(0, workspace.entityCount)
+            perform(admitProject, HttpStatusCode.OK)
+            assertEquals("RUNNING", status(conversationId).state)
+            assertTrue(status(conversationId).authorizedActions.isEmpty())
+            assertEquals(1, conductor.projectWorkspaceActivity(workspace))
+            val completed = status(conversationId)
+            assertEquals("COMPLETE", completed.state)
+            assertEquals(workspace.entityAt(0).id, completed.activeObjective?.projectId)
+            assertTrue(completed.authorizedActions.isEmpty())
+            assertTrue(workspace.snapshot(MESSAGE_READY).repositories.isEmpty())
+            assertTrue(workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+
+    @Test
+    fun `intake cannot admit a nonproject proposal or retry it after rejection`() = testApplication {
+        val workspace = WorkspaceStore()
+        val conductor = intakeConductor(workspace, ENTITY_TASK)
+        val pilot = PilotService(workspace, conversationConductor = conductor, operationMode = OrchardOperationMode.PILOTED)
+        application { workspaceApi(workspace, conversationConductor = conductor, pilotService = pilot) }
+        val opened = requireNotNull(conductor.create(com.orchard.backend.conversation.CreateConversationRequest("Local service")).projection)
+        val conversationId = opened.conversation.conversationId
+        suspend fun action(id: String? = null) = Json.decodeFromString<PilotStatus>(
+            client.get("/api/pilot/intake?conversationId=$conversationId").bodyAsText(),
+        ).authorizedActions.single { id == null || it.id == id }
+        suspend fun perform(action: PilotAction, extra: JsonObject = JsonObject(emptyMap())) =
+            client.post(action.path) {
+                contentType(ContentType.Application.Json)
+                setBody(JsonObject(action.requestBody + extra).toString())
+            }.status
+
+        assertEquals(HttpStatusCode.Conflict, perform(action(), JsonObject(mapOf("content" to JsonPrimitive("New service")))))
+        assertEquals(HttpStatusCode.OK, perform(action("admit-intake-objective")))
+        assertEquals(HttpStatusCode.Conflict, perform(action()))
+        val reject = action()
+        assertEquals("reject-intake-project", reject.id)
+        assertEquals(HttpStatusCode.OK, perform(reject))
+        val blocked = Json.decodeFromString<PilotStatus>(client.get("/api/pilot/intake?conversationId=$conversationId").bodyAsText())
+        assertEquals("BLOCKED", blocked.state)
+        assertTrue(blocked.authorizedActions.isEmpty())
+        assertEquals(0, workspace.entityCount)
+        val autonomous = PilotService(workspace, conversationConductor = conductor)
+        assertTrue(assertNotNull(autonomous.intakeStatus(null)).authorizedActions.isEmpty())
+    }
+
+    private fun intakeConductor(workspace: WorkspaceStore, entityType: Int) = ConversationConductorService(
+        TransientConversationStore(),
+        ConversationInterpreter { context, message ->
+            InterpretedConversationTurn(
+                when {
+                    message.objectiveId == null -> ConversationInterpretation(SPEECH_PROPOSE_OBJECTIVE, "Review the objective.",
+                        objective = ObjectiveCandidate(title = "New local service", outcome = message.content, priority = 90))
+                    message.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT && message.content != "Create the project instead." -> {
+                        val prior = context.objectives.single()
+                        assertEquals(prior.outcome, context.recentMessages.single().content)
+                        assertTrue(context.capabilities.isEmpty())
+                        ConversationInterpretation(SPEECH_REVISE_OBJECTIVE, "Review the refined objective.",
+                            objective = ObjectiveCandidate(title = prior.title, outcome = prior.outcome, constraints = listOf(message.content)))
+                    }
+                    else -> ConversationInterpretation(SPEECH_PROPOSE_DOMAIN_ACTION, "Review the command.",
+                        capabilityId = CAPABILITY_CREATE_WORK_ITEM, payloadJson = Json.encodeToString(
+                            CreateWorkItemCapabilityPayload(entityTypeId = entityType, title = "Local service", content = "New product"),
+                        ))
+                },
+            )
+        },
+        defaultConversationCapabilities(workspace),
+        now = { "2026-09-16T00:00:00Z" },
+    )
 
     @Test
     fun `pilot refreshes missing intelligence for admitted coordinates before requesting another successor`() {
@@ -485,6 +695,12 @@ class PilotServiceTest {
         assertNotNull(status.atlasDomains.singleOrNull { it == "WORKFLOW_RUN" })
         assertTrue(status.authorizedActions.isEmpty())
         assertFalse(statusResponse.bodyAsText().contains("prompt content"))
+
+        val scoped = client.get("/api/pilot/status?projectId=3")
+        assertEquals(HttpStatusCode.OK, scoped.status)
+        assertEquals(3, Json.decodeFromString<PilotStatus>(scoped.bodyAsText()).projectScopeId)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/status?projectId=0").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/status?projectId=3&projectId=4").status)
 
         assertEquals(HttpStatusCode.OK, atlasResponse.status)
         val atlas = Json.decodeFromString<List<PilotStateDomain>>(atlasResponse.bodyAsText())

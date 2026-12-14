@@ -3,6 +3,9 @@ package com.orchard.backend.conversation
 import com.orchard.backend.agent.CandidatePullRequest
 import com.orchard.backend.agent.CandidatePullRequestCorrection
 import com.orchard.backend.agent.CandidatePullRequestReview
+import com.orchard.backend.agent.GradleScriptApiEvidence
+import com.orchard.backend.agent.GradleScriptLineIssue
+import com.orchard.backend.attention.GreenfieldBuildFailure
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.resource.ResourceAdmissionDecision
@@ -24,8 +27,10 @@ import com.orchard.backend.workspace.ENTITY_EPIC
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -47,6 +52,7 @@ const val SPEECH_CLARIFY = "CLARIFY"
 
 const val MESSAGE_INTENT_STANDARD = "STANDARD"
 const val MESSAGE_INTENT_ADVISORY = "ADVISORY"
+const val MESSAGE_INTENT_OBJECTIVE_REFINEMENT = "OBJECTIVE_REFINEMENT"
 
 private val ADVISORY_FORBIDDEN_SPEECH_ACTS = setOf(
     SPEECH_ADMIT_DOMAIN_ACTION,
@@ -77,6 +83,7 @@ data class SubmitConversationMessageRequest(
     val objectiveId: Long? = null,
     val actor: String = "HUMAN",
     val intent: String = MESSAGE_INTENT_STANDARD,
+    val expectedObjectiveHash: String? = null,
 )
 
 @Serializable
@@ -93,6 +100,7 @@ data class ControlConversationObjectiveRequest(
     val priority: Int? = null,
     val dependencyObjectiveIds: List<Long>? = null,
     val actor: String = "HUMAN",
+    val expectedObjectiveHash: String? = null,
 )
 
 @Serializable
@@ -288,7 +296,10 @@ class ModelConversationInterpreter(
         val profile = DefaultModelExecutionProfiles.boundedConversationConductor
         val provider = ModelProfileResolver.resolve(profile, providers)
         val prompt = buildString {
-            append(SYSTEM_PROMPT)
+            append(when {
+                message.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT -> REFINEMENT_PROMPT
+                else -> SYSTEM_PROMPT
+            })
             append("\n\nAuthoritative context manifest:\n")
             append(json.encodeToString(context))
             append("\n\nNew user message:\n")
@@ -350,6 +361,17 @@ class ModelConversationInterpreter(
     }
 
     private companion object {
+        val REFINEMENT_PROMPT = """
+            Propose a revision of the one selected unapproved Orchard objective using the new user feedback.
+            Use the original description and current objective as the basis. Apply explicit changes and preserve
+            unaffected requirements. Make the outcome and constraints self-contained: state observable behavior,
+            exact examples, and required verification in order. Do not write "as described" in place of requirements.
+            Do not admit, create, or bind anything. Return exactly one JSON object matching ConversationInterpretation:
+            speechAct "REVISE_OBJECTIVE", a concise response, and an objective with title, outcome, and constraints.
+            Omit projectId, priority, dependencyObjectiveIds, capabilityId, payloadJson, commandId, and commandHash.
+            If the feedback is too ambiguous to apply safely, return speechAct "CLARIFY" and one focused question in response.
+        """.trimIndent()
+
         val SYSTEM_PROMPT = """
             You are Orchard's conversational conductor. Return exactly one JSON object matching ConversationInterpretation.
             The top-level keys are exactly speechAct, response, objective, capabilityId, payloadJson, commandId, and commandHash. Return no other top-level keys.
@@ -451,10 +473,45 @@ class ConversationConductorService(
     private val contextCompiler: ConversationContextCompiler = ConversationContextCompiler(),
     private val now: () -> String = { Instant.now().toString() },
     private val projectSetup: ProjectSetupWorkflow? = null,
+    private val greenfieldBuildProposer: GreenfieldBuildProposer? = null,
+    private val springBootBuildResearch: suspend (String, Int) -> SpringBootBuildResearch = ::researchSpringBootBuild,
 ) {
     private val authorityLock = Any()
     private val objectiveLocks = ConcurrentHashMap<Long, Mutex>()
     private val setupLocks = ConcurrentHashMap<Long, Mutex>()
+    private val activeBuildRepairs = mutableSetOf<Int>()
+
+    private fun previousBuildEdits(events: List<ConversationEvent>, failure: GreenfieldBuildFailure): List<GreenfieldBuildFile>? {
+        val command = events.mapNotNull { it.command }.singleOrNull {
+            it.commandId == failure.commandId && it.hash == failure.commandHash && it.capabilityId == CAPABILITY_PREPARE_GREENFIELD_BUILD
+        } ?: return null
+        val previous = try {
+            Json.decodeFromString<GreenfieldBuildProposal>(command.payloadJson)
+        } catch (_: SerializationException) {
+            return null
+        }
+        return previous.files.takeIf { previous.patchHash == failure.patchHash }
+    }
+
+    private fun availableBuildFeedback(
+        workflow: ProjectSetupWorkflow, objective: ConversationObjectiveRevision, state: ProjectSetupState, events: List<ConversationEvent>,
+    ): ProjectSetupProposal.PrepareBuild? {
+        if (state.step != ProjectSetupStep.PREPARE_BUILD || state.remainingBuildAttempts != 0) return null
+        val workItem = state.workItemId ?: return null
+        val consumed = events.mapNotNull { it.activity?.takeIf { activity -> activity.authorityId == workItem.toString() }?.authorityType }
+        val kind = if (BUILD_FEEDBACK_APPROVED in consumed) GreenfieldBuildFeedbackKind.API_RECOVERY
+            else GreenfieldBuildFeedbackKind.CONTINUATION
+        if (kind.approvalType in consumed) return null
+        val proposal = workflow.prepareBuild(objective, workItem, feedback = kind) ?: return null
+        val failure = proposal.instructions.frame.activeBuild.failedEvidence ?: return null
+        val files = previousBuildEdits(events, failure) ?: return null
+        val window = workflow.feedbackWindow(proposal, files) ?: return null
+        return ProjectSetupProposal.PrepareBuild(
+            proposal.authority, proposal.repairScope, proposal.remainingAttempts,
+            proposal.instructions.copy(feedbackWindow = window),
+            kind,
+        )
+    }
 
     fun projectSetupState(objectiveId: Long): ProjectSetupState? = synchronized(authorityLock) {
         val workflow = projectSetup ?: return@synchronized null
@@ -472,14 +529,20 @@ class ConversationConductorService(
             return@synchronized state.copy(status = ProjectSetupStatus.BLOCKED,
                 diagnostic = "Objective dependencies must complete before project setup continues.")
         }
-        if (state.status != ProjectSetupStatus.READY) return@synchronized state
-        val projectObjectives = objectives.filter { it.projectId == objective.projectId }.mapTo(hashSetOf()) { it.objectiveId }
+        if (objective.projectId in activeBuildRepairs) {
+            return@synchronized state.copy(status = ProjectSetupStatus.DISPATCHING,
+                diagnostic = "Orchard is running the authorized isolated build repair loop.")
+        }
+        if (state.status != ProjectSetupStatus.READY &&
+            (state.step != ProjectSetupStep.PREPARE_BUILD || state.remainingBuildAttempts != 0)) return@synchronized state
+        val projectObjectives = objectives.filter { it.projectId == objective.projectId }.associateBy { it.objectiveId }
         val executions = events.mapNotNull { it.execution }.groupBy { it.commandId }
         val pending = events.mapNotNull { it.command }.firstOrNull { command ->
+            val owner = projectObjectives[command.objectiveId] ?: return@firstOrNull false
             val execution = executions[command.commandId].orEmpty().lastOrNull()
-            command.objectiveId in projectObjectives && command.mutation &&
+            command.mutation &&
                 execution?.state !in setOf(COMMAND_CORRELATED, COMMAND_REJECTED) &&
-                (execution?.state != COMMAND_FAILED || workflow.isCurrentCommandBasis(state, command))
+                (execution?.state != COMMAND_FAILED || workflow.isCurrentCommandBasis(state, command, owner))
         }
         if (pending != null) {
             val execution = executions[pending.commandId].orEmpty().lastOrNull()
@@ -496,17 +559,31 @@ class ConversationConductorService(
                 },
             )
         }
+        if (state.status == ProjectSetupStatus.BLOCKED) {
+            val feedback = availableBuildFeedback(workflow, objective, state, events) ?: return@synchronized state
+            val window = requireNotNull(feedback.instructions.feedbackWindow)
+            val kind = requireNotNull(feedback.feedbackKind)
+            return@synchronized state.copy(
+                buildFeedbackHash = greenfieldFeedbackHash(feedback.instructions.frame, kind),
+                buildFeedbackScope = "${window.path}:${window.firstLine}-${window.firstLine + window.lines.lastIndex}",
+                buildFeedbackApiRecovery = kind == GreenfieldBuildFeedbackKind.API_RECOVERY,
+            )
+        }
         if (state.step?.modelBacked == true) {
             val basis = workflow.generationBasisHash(objective)
             val exhausted = events.mapNotNull { it.activity }.lastOrNull {
                 it.objectiveId == objectiveId && it.authorityType == "PROJECT_SETUP_GENERATION_BLOCK" && it.authorityHash == basis
             }
             if (exhausted != null) return@synchronized state.copy(status = ProjectSetupStatus.BLOCKED, diagnostic = exhausted.summary)
+            if (state.step == ProjectSetupStep.PREPARE_BUILD) return@synchronized state.copy(buildRepairBasisHash = basis)
         }
         state
     }
 
-    suspend fun continueProjectSetup(objectiveId: Long, actor: String): ConversationOperationResult {
+    suspend fun continueProjectSetup(
+        objectiveId: Long, actor: String, buildRepairBasisHash: String? = null,
+        buildFeedbackHash: String? = null, allowVerifiedFeedbackRetry: Boolean = false,
+    ): ConversationOperationResult {
         val workflow = projectSetup ?: return ConversationOperationResult(
             ConversationOperationStatus.REJECTED, diagnostic = "Project setup coordination is unavailable.",
         )
@@ -518,7 +595,16 @@ class ConversationConductorService(
         return lock.withLock {
             val state = projectSetupState(objectiveId)
                 ?: return@withLock ConversationOperationResult(ConversationOperationStatus.NOT_FOUND)
-            if (state.status != ProjectSetupStatus.READY) {
+            if (allowVerifiedFeedbackRetry && (actor != "HUMAN" || buildRepairBasisHash == null || buildFeedbackHash != null)) {
+                return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(objective.conversationId),
+                    "A verified feedback retry must be approved with the current isolated build repair basis.")
+            }
+            if (buildFeedbackHash != null && (actor != "HUMAN" || buildRepairBasisHash != null ||
+                    buildFeedbackHash != state.buildFeedbackHash)) {
+                return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(objective.conversationId),
+                    "Feedback continuation requires the current one-time build feedback hash and explicit human approval.")
+            }
+            if (state.status != ProjectSetupStatus.READY && buildFeedbackHash == null) {
                 return@withLock ConversationOperationResult(
                     when (state.status) {
                         ProjectSetupStatus.AWAITING_ADMISSION -> ConversationOperationStatus.ADMISSION_REQUIRED
@@ -529,6 +615,10 @@ class ConversationConductorService(
                     state.diagnostic,
                 )
             }
+            if (buildRepairBasisHash != null && buildRepairBasisHash != state.buildRepairBasisHash) {
+                return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED,
+                    projection(objective.conversationId), "Build repair approval does not match the current setup basis.")
+            }
             val currentObjective = synchronized(authorityLock) {
                 latestObjectives(store.events()).single { it.objectiveId == objectiveId }
             }
@@ -536,32 +626,80 @@ class ConversationConductorService(
                 return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED,
                     projection(currentObjective.conversationId), "Objective ownership changed; continue again from its current project.")
             }
+            val attempts = buildRepairBasisHash?.let { requireNotNull(state.remainingBuildAttempts) }
             val recorded = synchronized(authorityLock) {
                 val sequence = store.events().count { it.message?.conversationId == objective.conversationId } + 1L
+                val request = when {
+                    buildFeedbackHash != null && state.buildFeedbackApiRecovery ->
+                        "Authorize one scoped Gradle API recovery on $buildFeedbackHash, without resetting attempts or promoting."
+                    buildFeedbackHash != null -> "Authorize one scoped build feedback continuation on $buildFeedbackHash, without promotion."
+                    attempts != null -> "Authorize up to $attempts isolated BUILD attempts on basis $buildRepairBasisHash" +
+                        (if (allowVerifiedFeedbackRetry) " and one scoped retry on new verified Gradle API evidence" else "") +
+                        ", without promotion."
+                    else -> "Continue project setup."
+                }
                 appendUserMessage(objective.conversationId, SubmitConversationMessageRequest(
-                    "project-setup:$objectiveId:$sequence", sequence, "Continue project setup.",
+                    "project-setup:$objectiveId:$sequence", sequence, request,
                     objectiveId, actor,
                 ))
             }
             if (recorded.status != ConversationOperationStatus.RECORDED) return@withLock recorded
             val source = requireNotNull(recorded.projection).messages.last()
-            val original = synchronized(authorityLock) {
-                store.events().mapNotNull { it.message }.singleOrNull {
-                    it.messageId == currentObjective.sourceMessageId && it.hash == currentObjective.sourceMessageHash && it.role == MESSAGE_ROLE_USER
+            if (buildFeedbackHash != null) {
+                val feedback = synchronized(authorityLock) {
+                    val events = store.events()
+                    val latest = latestObjectives(events).single { it.objectiveId == currentObjective.objectiveId }
+                    availableBuildFeedback(workflow, latest, state, events)?.takeIf {
+                        latest.hash == currentObjective.hash &&
+                            greenfieldFeedbackHash(it.instructions.frame, requireNotNull(it.feedbackKind)) == buildFeedbackHash
+                    }?.also {
+                        val kind = requireNotNull(it.feedbackKind)
+                        appendActivity(source.conversationId, currentObjective.objectiveId, ACTIVITY_ATTENTION,
+                            "One ${if (state.buildFeedbackApiRecovery) "Gradle API recovery" else "build feedback continuation"} " +
+                                "approved for ${state.buildFeedbackScope}; original attempts remain exhausted.",
+                            kind.approvalType, it.authority.workItemId.toString(), buildFeedbackHash)
+                    }
+                } ?: return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(objective.conversationId),
+                    "Build feedback authority changed before it could be recorded.")
+                val projectId = requireNotNull(currentObjective.projectId)
+                synchronized(authorityLock) { check(activeBuildRepairs.add(projectId)) }
+                try {
+                    return@withLock proposeBuild(source, currentObjective, feedback, isolated = true)
+                } finally {
+                    synchronized(authorityLock) { activeBuildRepairs.remove(projectId) }
                 }
             }
-            if (original == null) {
+            val requirement = synchronized(authorityLock) {
+                val events = store.events()
+                val source = events.objectiveSource(currentObjective) ?: return@synchronized null
+                val refined = source.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT
+                val original = if (refined) events.originalObjectiveSource(currentObjective) ?: return@synchronized null else source
+                original.content to refined
+            }
+            if (requirement == null) {
                 val diagnostic = "The admitted objective's original user requirement could not be resolved."
                 appendAssistant(source.conversationId, source, objectiveId, diagnostic)
                 return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
             }
-            val proposal = workflow.propose(currentObjective, original.content)
+            val (originalRequirement, refined) = requirement
+            if (attempts != null) {
+                val projectId = requireNotNull(currentObjective.projectId)
+                synchronized(authorityLock) { check(activeBuildRepairs.add(projectId)) }
+                try {
+                    return@withLock runBuildRepairLoop(workflow, source, currentObjective, requireNotNull(state.workItemId),
+                        requireNotNull(buildRepairBasisHash), attempts, allowVerifiedFeedbackRetry)
+                } finally {
+                    synchronized(authorityLock) { activeBuildRepairs.remove(projectId) }
+                }
+            }
+            val proposal = workflow.propose(currentObjective, originalRequirement, refined)
             if (synchronized(authorityLock) { latestObjectives(store.events()).single { it.objectiveId == objectiveId }.hash } != currentObjective.hash) {
                 val diagnostic = "Objective authority changed while project setup was preparing its next transition."
                 appendAssistant(source.conversationId, source, objectiveId, diagnostic)
                 return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
             }
             when (proposal) {
+                is ProjectSetupProposal.PrepareBuild -> proposeBuild(source, currentObjective, proposal)
                 is ProjectSetupProposal.Blocked -> {
                     proposal.exhaustedBasisHash?.let { basis ->
                         appendActivity(source.conversationId, objectiveId, ACTIVITY_ATTENTION, proposal.diagnostic,
@@ -572,6 +710,306 @@ class ConversationConductorService(
                 }
                 is ProjectSetupProposal.Proposed -> proposeOrExecuteCommand(source, currentObjective, proposal.interpretation, readOnlyRequired = false)
             }
+        }
+    }
+
+    private suspend fun runBuildRepairLoop(
+        workflow: ProjectSetupWorkflow,
+        source: ConversationMessage,
+        objective: ConversationObjectiveRevision,
+        workItemId: Int,
+        approvedBasis: String,
+        attempts: Int,
+        allowVerifiedFeedbackRetry: Boolean,
+    ): ConversationOperationResult {
+        fun stop(diagnostic: String): ConversationOperationResult {
+            appendAssistant(source.conversationId, source, objective.objectiveId, diagnostic)
+            return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
+        }
+        val first = workflow.prepareBuild(objective, workItemId)
+            ?: return stop("The approved build repair no longer has a current build basis.")
+        if (first.repairBasisHash != approvedBasis || first.remainingAttempts != attempts) {
+            return stop("Build repair approval became stale before dispatch.")
+        }
+        fun current(): ProjectSetupProposal.PrepareBuild? {
+            if (synchronized(authorityLock) {
+                    latestObjectives(store.events()).single { it.objectiveId == objective.objectiveId }.hash
+                } != objective.hash) return null
+            return workflow.prepareBuild(objective, workItemId)?.takeIf {
+                it.repairScope == first.repairScope &&
+                    it.authority.copy(previousReceiptHash = null) == first.authority.copy(previousReceiptHash = null)
+            }?.takeUnless { proposal ->
+                synchronized(authorityLock) {
+                    store.events().any { event ->
+                        event.activity?.let {
+                            it.objectiveId == objective.objectiveId && it.authorityType == "PROJECT_SETUP_GENERATION_BLOCK" &&
+                                it.authorityHash == proposal.repairBasisHash
+                        } == true
+                    }
+                }
+            }
+        }
+        var next = first
+        val suppliedApiEvidence = mutableSetOf<GradleScriptApiEvidence>()
+        repeat(attempts) { index ->
+            if (current()?.repairBasisHash != next.repairBasisHash) return stop("Build repair authority changed before the next proposal.")
+            next.instructions.frame.activeBuild.failedEvidence?.gradleCompileEvidence?.scriptApiEvidence?.let(suppliedApiEvidence::add)
+            var draft = proposeBuild(source, objective, next, isolated = true)
+            if (draft.status == ConversationOperationStatus.REJECTED && current()?.repairBasisHash == next.repairBasisHash) {
+                draft = proposeBuild(source, objective, next, isolated = true, rejectedDraftDiagnostic = draft.diagnostic)
+                if (draft.status == ConversationOperationStatus.REJECTED && current()?.repairBasisHash == next.repairBasisHash) {
+                    val latest = next.instructions.frame.activeBuild.failedEvidence?.let {
+                        " Latest BUILD: exit ${it.exitCode}, candidate ${it.candidateRevision}, output ${it.outputHash}."
+                    }.orEmpty()
+                    val diagnostic = "Build repair stopped after two rejected drafts on the same basis. ${draft.diagnostic}$latest"
+                    appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, diagnostic,
+                        "PROJECT_SETUP_GENERATION_BLOCK", objective.objectiveId.toString(), next.repairBasisHash)
+                    return stop(diagnostic)
+                }
+            }
+            if (draft.status != ConversationOperationStatus.ADMISSION_REQUIRED) return draft
+            val command = requireNotNull(draft.projection).commands.last { it.proposal.sourceMessageId == source.messageId }.proposal
+            val result = admitCommand(command.commandId, AdmitConversationCommandRequest(command.hash, source.actor))
+            if (result.status != ConversationOperationStatus.REJECTED) return result
+            if (index == attempts - 1) {
+                val state = workflow.state(objective.projectId)
+                val feedback = if (allowVerifiedFeedbackRetry) synchronized(authorityLock) {
+                    val events = store.events()
+                    val latest = latestObjectives(events).single { it.objectiveId == objective.objectiveId }
+                    if (latest.hash != objective.hash) return@synchronized null
+                    availableBuildFeedback(workflow, latest, state, events)?.takeIf { proposal ->
+                        val failure = proposal.instructions.frame.activeBuild.failedEvidence
+                        val api = failure?.gradleCompileEvidence?.scriptApiEvidence
+                        proposal.repairScope == first.repairScope &&
+                            proposal.authority.copy(previousReceiptHash = null) == first.authority.copy(previousReceiptHash = null) &&
+                            failure?.commandId == command.commandId && api != null && api !in suppliedApiEvidence
+                    }?.also { proposal ->
+                        val window = requireNotNull(proposal.instructions.feedbackWindow)
+                        appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION,
+                            "Orchard selected the preapproved retry for ${window.path}:${window.firstLine} on new verified Gradle API evidence.",
+                            BUILD_FEEDBACK_APPROVED, workItemId.toString(), greenfieldFeedbackHash(proposal.instructions.frame))
+                    }
+                } else null
+                if (feedback != null) {
+                    val repair = proposeBuild(source, objective, feedback, isolated = true)
+                    if (repair.status != ConversationOperationStatus.ADMISSION_REQUIRED) return repair
+                    val scopedCommand = requireNotNull(repair.projection).commands.last { it.proposal.sourceMessageId == source.messageId }.proposal
+                    return admitCommand(scopedCommand.commandId, AdmitConversationCommandRequest(scopedCommand.hash, source.actor))
+                }
+                return if (state.remainingBuildAttempts == 0) stop(state.diagnostic) else result
+            }
+            val feedback = current()
+            if (feedback?.instructions?.frame?.activeBuild?.failedEvidence?.commandId != command.commandId) return result
+            next = feedback
+        }
+        error("The authorized build repair budget must be positive.")
+    }
+
+    private suspend fun proposeBuild(
+        source: ConversationMessage,
+        objective: ConversationObjectiveRevision,
+        proposal: ProjectSetupProposal.PrepareBuild,
+        isolated: Boolean = false,
+        rejectedDraftDiagnostic: String? = null,
+    ): ConversationOperationResult {
+        var revisingResearchDraft = false
+        var reportedSyntaxIssue: GradleScriptLineIssue? = null
+        val receiptLineRepair = proposal.instructions.lineCorrection?.fromGradle == true
+        fun fail(status: ConversationOperationStatus, diagnostic: String): ConversationOperationResult {
+            val message = if (status == ConversationOperationStatus.REJECTED && (receiptLineRepair || revisingResearchDraft)) {
+                val stopped = if (receiptLineRepair) "Build repair stopped on the same Gradle receipt. $diagnostic"
+                else "Build repair stopped on the same research basis after bounded draft correction. $diagnostic"
+                appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, stopped,
+                    "PROJECT_SETUP_GENERATION_BLOCK", objective.objectiveId.toString(), proposal.repairBasisHash)
+                stopped
+            } else diagnostic
+            appendAssistant(source.conversationId, source, objective.objectiveId, message)
+            return ConversationOperationResult(status, projection(source.conversationId), message)
+        }
+        val proposer = greenfieldBuildProposer ?: return fail(
+            ConversationOperationStatus.MODEL_UNAVAILABLE, "The build proposal model is not configured.",
+        )
+        val frame = proposal.instructions.frame
+        val feedbackWindow = proposal.instructions.feedbackWindow
+        fun buildFrameIsCurrent(): Boolean = synchronized(authorityLock) {
+            latestObjectives(store.events()).single { it.objectiveId == objective.objectiveId }.hash
+        } == objective.hash && projectSetup?.prepareBuild(objective, proposal.authority.workItemId, feedback = proposal.feedbackKind)
+            ?.instructions?.frame?.hash == frame.hash
+        val priorFiles = frame.activeBuild.failedEvidence?.let { failure ->
+            synchronized(authorityLock) { previousBuildEdits(store.events(), failure) }
+                ?: return fail(ConversationOperationStatus.REJECTED, "The failed build receipt has no matching command and edits for Attention.")
+        }.orEmpty()
+        var instructions = proposal.instructions.copy(previousFiles = priorFiles, rejectedDraftDiagnostic = rejectedDraftDiagnostic)
+        if (proposal.feedbackKind == GreenfieldBuildFeedbackKind.API_RECOVERY) {
+            val workflow = requireNotNull(projectSetup)
+            val evidence = try {
+                withContext(Dispatchers.IO) { workflow.observeRecoveryApi(proposal) }
+            } catch (error: IllegalArgumentException) {
+                return fail(ConversationOperationStatus.REJECTED, "Gradle API recovery stopped: ${error.message}")
+            } catch (error: java.io.IOException) {
+                return fail(ConversationOperationStatus.REJECTED, "Gradle API recovery probe could not run: ${error.message}")
+            }
+            if (!buildFrameIsCurrent()) {
+                return fail(ConversationOperationStatus.REJECTED, "Build authority changed during the Gradle API recovery probe.")
+            }
+            instructions = instructions.copy(recoveryApiObservation = evidence)
+            appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION,
+                "Observed ${evidence.api.signature} in a disposable build using pinned Gradle ${evidence.api.gradleVersion}.",
+                "GREENFIELD_BUILD_API_OBSERVATION", requireNotNull(frame.activeBuild.failedEvidence).receiptHash, evidence.outputHash)
+        }
+        instructions.lineCorrection?.takeIf { it.fromGradle }?.let { issue ->
+            val file = priorFiles.singleOrNull { it.path == issue.path && it.path in frame.activeBuild.allowedPaths }
+            if (file?.content?.lineSequence()?.elementAtOrNull(issue.error.line - 1) != issue.error.sourceLine) {
+                return fail(ConversationOperationStatus.REJECTED, "The line in the Gradle receipt no longer matches the admitted build edits. ${issue.diagnostic}")
+            }
+        }
+        val files: List<GreenfieldBuildFile>
+        var feedbackPatch: GreenfieldBuildFeedbackPatch? = null
+        while (true) {
+            val response = try {
+                proposer.propose(instructions)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: GreenfieldBuildDraftRejected) {
+                return fail(ConversationOperationStatus.REJECTED, requireNotNull(error.message))
+            } catch (error: Exception) {
+                return fail(ConversationOperationStatus.MODEL_UNAVAILABLE,
+                    "The build configuration could not be proposed: ${error.message.orEmpty()}")
+            }
+            val lineCorrection = instructions.lineCorrection
+            val draft = if (feedbackWindow != null) {
+                if (!buildFrameIsCurrent()) {
+                    return fail(ConversationOperationStatus.REJECTED, "Build authority changed before applying the feedback continuation.")
+                }
+                val edits = (response as? GreenfieldBuildResponse.Files)?.files.orEmpty()
+                val patched = feedbackWindow.apply(priorFiles, edits)
+                    ?: return fail(ConversationOperationStatus.REJECTED, "Feedback repair must replace only the reported lines, without changing their count.")
+                feedbackPatch = GreenfieldBuildFeedbackPatch(
+                    greenfieldFeedbackHash(frame, requireNotNull(proposal.feedbackKind)), priorFiles, edits.single(),
+                    instructions.recoveryApiObservation,
+                )
+                GreenfieldBuildResponse.Files(patched)
+            } else if (lineCorrection == null) response else {
+                if (!buildFrameIsCurrent()) {
+                    return fail(ConversationOperationStatus.REJECTED, "Build authority changed before applying the line repair.")
+                }
+                if (response is GreenfieldBuildResponse.LineRepairBlocked) return fail(
+                    ConversationOperationStatus.REJECTED, "${lineCorrection.diagnostic} Worker reported: ${response.blockedReason}",
+                )
+                val line = (response as? GreenfieldBuildResponse.SyntaxLine)?.replacementLine
+                if (line == null || '\n' in line || '\r' in line || line == lineCorrection.error.sourceLine) {
+                    return fail(ConversationOperationStatus.REJECTED,
+                        "Line repair must replace the reported line without changing any other lines. ${lineCorrection.diagnostic}")
+                }
+                val priorDraft = if (lineCorrection.fromGradle) priorFiles else instructions.rejectedResearchDraftFiles
+                GreenfieldBuildResponse.Files(lineCorrection.replaceLine(priorDraft, line))
+            }
+            when (draft) {
+                is GreenfieldBuildResponse.Files -> {
+                    instructions.requiredCheck?.let { return fail(
+                        ConversationOperationStatus.REJECTED, "The failed build requires ${it.actionId} before file edits.",
+                    ) }
+                    val research = instructions.hypothesisObservation as? GreenfieldBuildHypothesisObservation.GradlePluginCompatibility
+                    val replacement = research?.publicResearch?.supportedVersion
+                    if (replacement != null) {
+                        val syntaxIssue = gradleDraftSyntaxIssue(draft.files)
+                        val version = declaredSpringBootVersion(draft.files)
+                        if (version != replacement && (version != null || syntaxIssue == null)) {
+                            return fail(ConversationOperationStatus.REJECTED,
+                                "The repair must use the researched Spring Boot $replacement in the root build plugins block.")
+                        }
+                        val wiringDiagnostic = springBootResearchWiringDiagnostic(draft.files, replacement)
+                        val diagnostic = listOfNotNull(syntaxIssue?.diagnostic, wiringDiagnostic).joinToString("\n")
+                        if (diagnostic.isNotEmpty()) {
+                            val canCorrectLine = frame.activeBuild.allowResearchSyntaxLineCorrection && wiringDiagnostic == null &&
+                                syntaxIssue != null && !syntaxIssue.repeats(reportedSyntaxIssue)
+                            if (lineCorrection != null || rejectedDraftDiagnostic != null || (revisingResearchDraft && !canCorrectLine)) {
+                                return fail(ConversationOperationStatus.REJECTED, diagnostic)
+                            }
+                            if (!buildFrameIsCurrent()) {
+                                return fail(ConversationOperationStatus.REJECTED, "Build authority changed before revising the researched draft.")
+                            }
+                            appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, diagnostic,
+                                "GREENFIELD_BUILD_DRAFT_REJECTION", frame.hash, research.hash)
+                            revisingResearchDraft = true
+                            reportedSyntaxIssue = syntaxIssue
+                            instructions = instructions.copy(
+                                rejectedDraftDiagnostic = diagnostic,
+                                rejectedResearchDraftFiles = draft.files,
+                                syntaxCorrection = syntaxIssue.takeIf { canCorrectLine },
+                            )
+                            continue
+                        }
+                    }
+                    files = draft.files
+                    break
+                }
+                is GreenfieldBuildResponse.SyntaxLine, is GreenfieldBuildResponse.LineRepairBlocked -> return fail(
+                    ConversationOperationStatus.REJECTED, "No line repair was requested for this draft.",
+                )
+                is GreenfieldBuildResponse.Hypothesis -> {
+                    if (draft.check !in instructions.availableChecks) {
+                        return fail(ConversationOperationStatus.REJECTED, "The requested hypothesis is not allowed on this build turn.")
+                    }
+                    draft.validationError()?.let { return fail(ConversationOperationStatus.REJECTED, it) }
+                    val researchTarget = instructions.springBootResearchTarget
+                    if (researchTarget != null && (draft !is GreenfieldBuildResponse.CheckGradlePluginCompatibility ||
+                            draft.pluginId != SPRING_BOOT_GRADLE_PLUGIN || draft.pluginVersion != researchTarget)) {
+                        return fail(ConversationOperationStatus.REJECTED,
+                            "The opted-in research must start from $SPRING_BOOT_GRADLE_PLUGIN $researchTarget in the failed root build.")
+                    }
+                    if (!buildFrameIsCurrent()) {
+                        return fail(ConversationOperationStatus.REJECTED, "Build authority changed before the hypothesis could be tested.")
+                    }
+                    val checked = testGreenfieldBuildHypothesis(frame, draft)
+                    val observation = if (researchTarget != null && checked is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility) {
+                        checked.copy(publicResearch = springBootBuildResearch(checked.gradleVersion, checked.approvedJdkMajor))
+                    } else checked
+                    appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, observation.summary(),
+                        "GREENFIELD_BUILD_HYPOTHESIS", frame.hash, observation.hash)
+                    if (observation is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility &&
+                        observation.publicResearch?.supportedVersion == null && researchTarget != null) {
+                        return fail(ConversationOperationStatus.REJECTED, requireNotNull(observation.publicResearch).diagnostic)
+                    }
+                    instructions = instructions.copy(hypothesisObservation = observation)
+                }
+            }
+        }
+        if (synchronized(authorityLock) { latestObjectives(store.events()).single { it.objectiveId == objective.objectiveId }.hash } != objective.hash) {
+            return fail(ConversationOperationStatus.REJECTED, "Objective authority changed while proposing build configuration.")
+        }
+        val candidate = proposal.authority.copy(
+            files = files, repairScope = proposal.repairScope.takeIf { isolated }, attentionFrameHash = frame.hash,
+            feedbackPatch = feedbackPatch,
+            buildResearchObservationHash = (instructions.hypothesisObservation as? GreenfieldBuildHypothesisObservation.GradlePluginCompatibility)
+                ?.takeIf { it.publicResearch != null }?.hash,
+        )
+        if (wasBuildPatchDismissed(candidate)) {
+            return fail(ConversationOperationStatus.REJECTED,
+                "A human already rejected these exact build edits for this scaffold. Propose a materially different repair.")
+        }
+        val result = proposeOrExecuteCommand(source, objective, ConversationInterpretation(
+            SPEECH_PROPOSE_DOMAIN_ACTION, if (feedbackPatch != null) "Scoped feedback repair proposed. Exact admission runs one isolated BUILD; promotion is separate."
+            else if (isolated) "Build candidate proposed for the authorized isolated check." else
+                "Build configuration proposed. Approval is required before applying it and running the build.",
+            capabilityId = CAPABILITY_PREPARE_GREENFIELD_BUILD,
+            payloadJson = Json.encodeToString(candidate),
+        ), readOnlyRequired = false)
+        return if ((revisingResearchDraft || receiptLineRepair) && result.status == ConversationOperationStatus.REJECTED) {
+            fail(result.status, result.diagnostic)
+        } else result
+    }
+
+    private fun wasBuildPatchDismissed(candidate: GreenfieldBuildProposal): Boolean = synchronized(authorityLock) {
+        val events = store.events()
+        val dismissed = events.mapNotNull { event -> event.execution?.takeIf { it.state == COMMAND_REJECTED }?.commandId }.toHashSet()
+        val patchHash = candidate.patchHash
+        events.mapNotNull { it.command }.filter {
+            it.commandId in dismissed && it.capabilityId == CAPABILITY_PREPARE_GREENFIELD_BUILD
+        }.any { command ->
+            val prior = Json.decodeFromString<GreenfieldBuildProposal>(command.payloadJson)
+            prior.projectId == candidate.projectId && prior.workItemId == candidate.workItemId &&
+                prior.genesisHash == candidate.genesisHash && prior.baseRevision == candidate.baseRevision && prior.patchHash == patchHash
         }
     }
 
@@ -615,17 +1053,30 @@ class ConversationConductorService(
     ): ConversationOperationResult {
         val recorded = appendUserMessage(conversationId, request)
         if (recorded.status != ConversationOperationStatus.RECORDED) return recorded
-        val userMessage = requireNotNull(recorded.projection).messages.last { it.clientMessageId == request.clientMessageId }
+        val recordedProjection = requireNotNull(recorded.projection)
+        val userMessage = recordedProjection.messages.last { it.clientMessageId == request.clientMessageId }
         val events = synchronized(authorityLock) {
             appendRollingSummaryLocked(conversationId)
             store.events()
         }
         val objective = resolveObjective(events, conversationId, request.objectiveId)
-        val context = contextCompiler.compile(
+        val context = if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
+            val original = objective?.let { events.originalObjectiveSource(it) }
+            if (objective == null || objective.hash != request.expectedObjectiveHash || original == null) {
+                val diagnostic = "The exact objective or its original user request could not be resolved for refinement."
+                appendAssistant(conversationId, userMessage, objective?.objectiveId, diagnostic)
+                return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(conversationId), diagnostic)
+            }
+            ConversationContextManifest(
+                conversationId, objective.objectiveId, listOf(original), listOf(objective),
+                commandStates = emptyList(), summaries = emptyList(), capabilities = emptyList(),
+                conversationTitle = recordedProjection.conversation.title,
+            )
+        } else contextCompiler.compile(
             events,
             conversationId,
             objective?.objectiveId,
-            capabilities.descriptors(),
+            capabilities.descriptors().filterNot { it.id in buildSetupCapabilities },
             sourceMessage = userMessage,
         )
         val turn = runCatching { interpreter.interpret(context, userMessage) }.getOrElse { error ->
@@ -986,6 +1437,19 @@ class ConversationConductorService(
             val events = store.events()
             val prior = latestObjectives(events).singleOrNull { it.objectiveId == objectiveId }
                 ?: return@synchronized ConversationOperationResult(ConversationOperationStatus.NOT_FOUND)
+            if (request.expectedObjectiveHash != null && request.expectedObjectiveHash != prior.hash) {
+                return@synchronized ConversationOperationResult(
+                    ConversationOperationStatus.REJECTED, project(events, prior.conversationId), "Objective revision has changed.",
+                )
+            }
+            if (request.action == OBJECTIVE_CONTROL_ADMIT &&
+                (request.expectedObjectiveHash != null || events.objectiveSource(prior)?.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) &&
+                (request.sourceMessageId != prior.sourceMessageId || request.sourceMessageHash != prior.sourceMessageHash)
+            ) {
+                return@synchronized ConversationOperationResult(
+                    ConversationOperationStatus.REJECTED, project(events, prior.conversationId), "Admission must cite the current proposal's source message.",
+                )
+            }
             val source = events.mapNotNull { it.message }.singleOrNull {
                 it.messageId == request.sourceMessageId && it.conversationId == prior.conversationId && it.hash == request.sourceMessageHash
             } ?: return@synchronized ConversationOperationResult(ConversationOperationStatus.REJECTED, project(events, prior.conversationId), "Source message is invalid.")
@@ -1024,11 +1488,23 @@ class ConversationConductorService(
             )
             if (
                 request.content.isBlank() || request.actor.isBlank() ||
-                request.intent !in setOf(MESSAGE_INTENT_STANDARD, MESSAGE_INTENT_ADVISORY)
+                request.intent !in setOf(MESSAGE_INTENT_STANDARD, MESSAGE_INTENT_ADVISORY, MESSAGE_INTENT_OBJECTIVE_REFINEMENT)
             ) {
                 return@synchronized ConversationOperationResult(ConversationOperationStatus.INVALID_REQUEST, project(events, conversationId))
             }
-            if (request.objectiveId != null && latestObjectives(events, conversationId).none { it.objectiveId == request.objectiveId }) {
+            if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
+                val objective = latestObjectives(events, conversationId).singleOrNull()
+                if (objective == null || objective.objectiveId != request.objectiveId ||
+                    !objective.canRefineIntake() || objective.hash != request.expectedObjectiveHash
+                ) {
+                    return@synchronized ConversationOperationResult(
+                        ConversationOperationStatus.REJECTED, project(events, conversationId),
+                        "Refinement requires the exact current revision of one unbound objective awaiting admission.",
+                    )
+                }
+            } else if (request.objectiveId != null &&
+                latestObjectives(events, conversationId).none { it.objectiveId == request.objectiveId }
+            ) {
                 return@synchronized ConversationOperationResult(ConversationOperationStatus.NOT_FOUND, project(events, conversationId))
             }
             val message = newConversationMessage(ConversationMessage(
@@ -1042,6 +1518,7 @@ class ConversationConductorService(
                 actor = request.actor.trim(),
                 createdAt = now(),
                 hash = "",
+                intent = if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) request.intent else MESSAGE_INTENT_STANDARD,
             ))
             runCatching { store.appendMessage(message) }.fold(
                 onSuccess = { ConversationOperationResult(ConversationOperationStatus.RECORDED, project(store.events(), conversationId)) },
@@ -1055,6 +1532,19 @@ class ConversationConductorService(
         interpretation: ConversationInterpretation,
         messageIntent: String,
     ): ConversationOperationResult {
+        if (messageIntent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
+            if (interpretation.speechAct == SPEECH_REVISE_OBJECTIVE &&
+                interpretation.capabilityId == null && interpretation.payloadJson == null &&
+                interpretation.commandId == null && interpretation.commandHash == null
+            ) {
+                return reviseObjective(source, selectedObjective, interpretation.objective)
+            }
+            val diagnostic = if (interpretation.speechAct == SPEECH_CLARIFY && interpretation.response.isNotBlank()) {
+                interpretation.response
+            } else "Refinement can propose only an objective revision, not a command or authority change."
+            appendAssistant(source.conversationId, source, selectedObjective?.objectiveId, diagnostic)
+            return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
+        }
         if (messageIntent == MESSAGE_INTENT_ADVISORY && interpretation.speechAct in ADVISORY_FORBIDDEN_SPEECH_ACTS) {
             appendAssistant(
                 source.conversationId,
@@ -1076,7 +1566,13 @@ class ConversationConductorService(
         SPEECH_PROPOSE_OBJECTIVE -> proposeObjective(source, interpretation)
         SPEECH_REVISE_OBJECTIVE -> reviseObjective(source, selectedObjective, interpretation.objective)
         SPEECH_REQUEST_STATUS, SPEECH_INSPECT -> proposeOrExecuteCommand(source, selectedObjective, interpretation, readOnlyRequired = true)
-        SPEECH_PROPOSE_DOMAIN_ACTION -> proposeOrExecuteCommand(source, selectedObjective, interpretation, readOnlyRequired = false)
+        SPEECH_PROPOSE_DOMAIN_ACTION -> {
+            if (interpretation.capabilityId in buildSetupCapabilities) {
+                val diagnostic = "Build preparation and promotion proposals must come from project setup continuation."
+                appendAssistant(source.conversationId, source, selectedObjective?.objectiveId, diagnostic)
+                ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
+            } else proposeOrExecuteCommand(source, selectedObjective, interpretation, readOnlyRequired = false)
+        }
         SPEECH_PAUSE_OBJECTIVE -> controlFromSpeech(source, selectedObjective, OBJECTIVE_CONTROL_PAUSE)
         SPEECH_RESUME_OBJECTIVE -> controlFromSpeech(source, selectedObjective, OBJECTIVE_CONTROL_RESUME)
         SPEECH_CANCEL_OBJECTIVE -> controlFromSpeech(source, selectedObjective, OBJECTIVE_CONTROL_CANCEL)
@@ -1146,18 +1642,35 @@ class ConversationConductorService(
             appendAssistantLocked(source, selected?.objectiveId, "Select one objective and provide its complete revised outcome.")
             return@synchronized ConversationOperationResult(ConversationOperationStatus.AMBIGUOUS_OBJECTIVE, project(store.events(), source.conversationId))
         }
+        val refining = source.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT
+        if (refining) {
+            val events = store.events()
+            val diagnostic = when {
+                latestObjectives(events, source.conversationId).singleOrNull()?.hash != selected.hash || !selected.canRefineIntake() ->
+                    "Objective authority changed while refinement was running."
+                candidate.projectId != null || candidate.dependencyObjectiveIds.isNotEmpty() ->
+                    "Refinement cannot bind a project or add objective dependencies."
+                else -> null
+            }
+            if (diagnostic != null) {
+                appendAssistantLocked(source, selected.objectiveId, diagnostic)
+                return@synchronized ConversationOperationResult(
+                    ConversationOperationStatus.REJECTED, project(store.events(), source.conversationId), diagnostic,
+                )
+            }
+        }
         val revision = newConversationObjective(selected.copy(
             revision = selected.revision + 1,
             projectId = candidate.projectId ?: selected.projectId,
             title = candidate.title.trim(),
             outcome = candidate.outcome.trim(),
             constraints = candidate.constraints.map(String::trim),
-            priority = candidate.priority,
+            priority = if (refining) selected.priority else candidate.priority,
             dependencyObjectiveIds = candidate.dependencyObjectiveIds,
             state = OBJECTIVE_AWAITING_ADMISSION,
             sourceMessageId = source.messageId,
             sourceMessageHash = source.hash,
-            actor = source.actor,
+            actor = if (refining) "MODEL_PROPOSAL" else source.actor,
             createdAt = now(),
             previousHash = selected.hash,
             hash = "",
@@ -1328,22 +1841,14 @@ class ConversationConductorService(
                 }
             }
             val adopted = if (terminal?.state == COMMAND_DISPATCHED) capability.reconcile(command, objective) else null
-            if (adopted != null) {
-                synchronized(authorityLock) {
-                    appendExecutionLocked(command, COMMAND_CORRELATED, adopted)
-                    val source = store.events().mapNotNull { it.message }.single { it.messageId == command.sourceMessageId }
-                    appendAssistantLocked(source, command.objectiveId, "Recovered after restart. ${adopted.summary}")
+            val result = adopted ?: run {
+                synchronized(authorityLock) { appendExecutionLocked(command, COMMAND_DISPATCHED) }
+                runCatching { capability.execute(command.payloadJson, objective, command) }.getOrElse { error ->
+                    synchronized(authorityLock) { appendExecutionLocked(command, COMMAND_FAILED, diagnostic = error.message.orEmpty()) }
+                    appendActivity(command.conversationId, command.objectiveId, ACTIVITY_ATTENTION,
+                        "${command.capabilityId} failed: ${error.message.orEmpty()}", "CONVERSATION_COMMAND", command.commandId.toString(), command.hash)
+                    return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(command.conversationId), error.message.orEmpty())
                 }
-                appendActivity(command.conversationId, command.objectiveId, ACTIVITY_INFO, adopted.summary,
-                    adopted.downstreamType, adopted.downstreamId, adopted.downstreamHash)
-                return@withLock ConversationOperationResult(ConversationOperationStatus.RECORDED, projection(command.conversationId))
-            }
-            synchronized(authorityLock) { appendExecutionLocked(command, COMMAND_DISPATCHED) }
-            val result = runCatching { capability.execute(command.payloadJson, objective, command) }.getOrElse { error ->
-                synchronized(authorityLock) { appendExecutionLocked(command, COMMAND_FAILED, diagnostic = error.message.orEmpty()) }
-                appendActivity(command.conversationId, command.objectiveId, ACTIVITY_ATTENTION,
-                    "${command.capabilityId} failed: ${error.message.orEmpty()}", "CONVERSATION_COMMAND", command.commandId.toString(), command.hash)
-                return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(command.conversationId), error.message.orEmpty())
             }
             if (!result.success) {
                 synchronized(authorityLock) { appendExecutionLocked(command, COMMAND_FAILED, diagnostic = result.summary) }
@@ -1354,7 +1859,7 @@ class ConversationConductorService(
             synchronized(authorityLock) {
                 appendExecutionLocked(command, COMMAND_CORRELATED, result)
                 val source = store.events().mapNotNull { it.message }.single { it.messageId == command.sourceMessageId }
-                appendAssistantLocked(source, command.objectiveId, result.summary)
+                appendAssistantLocked(source, command.objectiveId, if (adopted != null) "Recovered after restart. ${result.summary}" else result.summary)
             }
             appendActivity(command.conversationId, command.objectiveId, ACTIVITY_INFO, result.summary,
                 result.downstreamType, result.downstreamId, result.downstreamHash)
@@ -1456,6 +1961,20 @@ class ConversationConductorService(
         else -> null
     }
 }
+
+internal fun ConversationObjectiveRevision.canRefineIntake(): Boolean =
+    state == OBJECTIVE_AWAITING_ADMISSION && projectId == null && dependencyObjectiveIds.isEmpty()
+
+private fun List<ConversationEvent>.objectiveSource(objective: ConversationObjectiveRevision): ConversationMessage? =
+    asSequence().mapNotNull { it.message }.singleOrNull {
+        it.conversationId == objective.conversationId && it.messageId == objective.sourceMessageId &&
+            it.hash == objective.sourceMessageHash && it.role == MESSAGE_ROLE_USER
+    }
+
+private fun List<ConversationEvent>.originalObjectiveSource(objective: ConversationObjectiveRevision): ConversationMessage? =
+    asSequence().mapNotNull { it.objective }.firstOrNull {
+        it.objectiveId == objective.objectiveId && it.conversationId == objective.conversationId && it.revision == 1
+    }?.let { objectiveSource(it) }
 
 private fun project(events: List<ConversationEvent>, conversationId: Long, afterEventId: Long = 0): ConversationProjection? {
     val conversation = events.mapNotNull { it.conversation }.singleOrNull { it.conversationId == conversationId } ?: return null

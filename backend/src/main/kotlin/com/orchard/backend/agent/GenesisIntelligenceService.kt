@@ -18,9 +18,19 @@ import com.orchard.backend.vector.ModelBoundaryTraceStore
 import com.orchard.backend.vector.ModelOutputContract
 import com.orchard.backend.vector.GenesisProposalOutputDomain
 import com.orchard.backend.vector.GenesisOutputMode
-import com.orchard.backend.vector.estimateModelTokens
+import com.orchard.backend.vector.MODEL_TOKEN_COUNT_BYTE_FALLBACK
+import com.orchard.backend.vector.ModelBindingProfile
+import com.orchard.backend.vector.ModelExecutionProfile
+import com.orchard.backend.vector.ModelProfileOverride
+import com.orchard.backend.vector.ModelProfileResolver
+import com.orchard.backend.vector.ModelProfileSettingsStore
+import com.orchard.backend.vector.TransientModelProfileSettingsStore
+import com.orchard.backend.vector.accountModelInput
+import com.orchard.backend.vector.effectiveModelExecutionProfile
 import com.orchard.backend.vector.modelBindingFingerprint
 import com.orchard.backend.vector.PROVIDER_PROTOCOL_OLLAMA_NATIVE
+import com.orchard.backend.vector.usesFinalChannel
+import com.orchard.backend.vector.withGptOssFinalChannel
 import com.orchard.backend.workspace.GENESIS_ADMISSION
 import com.orchard.backend.workspace.GENESIS_ARCHITECTURE
 import com.orchard.backend.workspace.GENESIS_BLUEPRINT
@@ -147,18 +157,55 @@ internal fun genesisProposalDiagnostic(status: GenesisProposalStatus): String = 
 
 class GenesisIntelligenceService(
     private val workspace: WorkspaceStore,
-    private val modelProvider: ModelProvider,
+    private val modelProviders: List<ModelProvider>,
     private val resourceController: MachineResourceController = MachineResourceController.unrestricted(),
     private val repositoryContextProvider: GenesisRepositoryContextProvider? = null,
     private val assessmentStore: RepositoryObjectiveAssessmentStore = TransientRepositoryObjectiveAssessmentStore(),
     private val json: Json = Json { encodeDefaults = true },
     private val systemPrompt: String = loadPrompt(),
     private val modelBoundaryTraces: ModelBoundaryTraceStore? = null,
+    private val profileSettingsStore: ModelProfileSettingsStore = TransientModelProfileSettingsStore(),
 ) {
     private val mutex = Mutex()
     private val strictJson = Json { encodeDefaults = true }
 
-    fun bindingFingerprint(): String = modelBindingFingerprint(modelProvider.bindingProfile())
+    constructor(
+        workspace: WorkspaceStore,
+        modelProvider: ModelProvider,
+        resourceController: MachineResourceController = MachineResourceController.unrestricted(),
+        repositoryContextProvider: GenesisRepositoryContextProvider? = null,
+        assessmentStore: RepositoryObjectiveAssessmentStore = TransientRepositoryObjectiveAssessmentStore(),
+        json: Json = Json { encodeDefaults = true },
+        systemPrompt: String = loadPrompt(),
+        modelBoundaryTraces: ModelBoundaryTraceStore? = null,
+        profileSettingsStore: ModelProfileSettingsStore = TransientModelProfileSettingsStore(),
+    ) : this(workspace, listOf(modelProvider), resourceController, repositoryContextProvider,
+        assessmentStore, json, systemPrompt, modelBoundaryTraces, profileSettingsStore)
+
+    private fun profileOverride(): ModelProfileOverride? = profileSettingsStore.load()
+        .singleOrNull { it.profileId == DefaultModelExecutionProfiles.boundedDefinitionReasoning.id }
+
+    private fun execution(override: ModelProfileOverride?): GenesisExecution? {
+        val profile = effectiveModelExecutionProfile(DefaultModelExecutionProfiles.boundedDefinitionReasoning, override)
+        val eligible = override?.preferredBindingId?.let { preferred ->
+            modelProviders.filter { it.bindingProfile().bindingId == preferred }
+        } ?: modelProviders
+        val provider = try {
+            ModelProfileResolver.resolve(profile, eligible)
+        } catch (_: IllegalStateException) {
+            return null
+        }
+        return GenesisExecution(profile, provider)
+    }
+
+    fun bindingFingerprint(): String {
+        val override = runCatching { profileOverride() }.getOrElse { return "genesis-profile-settings-unavailable" }
+        val execution = execution(override) ?: return "genesis-compatible-binding-unavailable"
+        val fingerprint = modelBindingFingerprint(execution.provider.bindingProfile())
+        val profile = execution.profile
+        return if (profile == DefaultModelExecutionProfiles.boundedDefinitionReasoning) fingerprint
+        else "$fingerprint:${profile.inputBudgetTokens}:${profile.outputBudgetTokens}"
+    }
 
     fun latestRepositoryAssessment(projectId: Int): RepositoryObjectiveAssessment? {
         val snapshot = workspace.snapshot(0)
@@ -225,11 +272,17 @@ class GenesisIntelligenceService(
         request: GenesisProposalRequest,
         assessmentOnly: Boolean,
     ): GenesisProposalResult {
+        val override = runCatching { profileOverride() }.getOrElse {
+            return GenesisProposalResult(GenesisProposalStatus.STORAGE_UNAVAILABLE,
+                diagnostic = "The Architect execution profile could not be read. Restore Orchard profile settings and retry.")
+        }
+        val execution = execution(override) ?: return GenesisProposalResult(GenesisProposalStatus.MODEL_UNAVAILABLE,
+            diagnostic = "No installed binding satisfies the configured Architect execution profile.")
         val basis = workspace.snapshot(0).projectGenesis.singleOrNull { it.projectId == projectId }
-        val first = generate(projectId, request, assessmentOnly)
+        val first = generate(projectId, request, assessmentOnly, execution)
         if (assessmentOnly || !request.recoverInvalidOutput || request.outputMode != GenesisOutputMode.NATIVE_SCHEMA_FINAL ||
             !first.outputFailure) return first
-        if (modelProvider.bindingProfile().configuration["protocol"] != PROVIDER_PROTOCOL_OLLAMA_NATIVE) {
+        if (execution.provider.bindingProfile().configuration["protocol"] != PROVIDER_PROTOCOL_OLLAMA_NATIVE) {
             return first.copy(recoveryExhausted = true,
                 diagnostic = "No alternate Genesis decoder is available for this provider. ${first.diagnostic} No equivalent automatic retry is authorized.")
         }
@@ -240,7 +293,7 @@ class GenesisIntelligenceService(
         currentCoroutineContext()[ModelBoundaryTrace]?.record("GENESIS_RECOVERY", first.diagnostic,
             mapOf("attempt" to "2", "outputMode" to GenesisOutputMode.JSON_OBJECT_FINAL.name))
         val recovered = generate(projectId,
-            request.copy(outputMode = GenesisOutputMode.JSON_OBJECT_FINAL, recoverInvalidOutput = false), assessmentOnly)
+            request.copy(outputMode = GenesisOutputMode.JSON_OBJECT_FINAL, recoverInvalidOutput = false), assessmentOnly, execution)
         return if (recovered.status == GenesisProposalStatus.INVALID_OUTPUT) recovered.copy(
             recoveryExhausted = true,
             diagnostic = "Bounded output recovery exhausted: ${recovered.diagnostic} No further automatic retry is authorized on this basis.",
@@ -251,6 +304,7 @@ class GenesisIntelligenceService(
         projectId: Int,
         request: GenesisProposalRequest,
         assessmentOnly: Boolean,
+        execution: GenesisExecution,
     ): GenesisProposalResult {
         if (request.prompt.isBlank() || request.prompt.encodeToByteArray().size > MAX_PROMPT_BYTES) {
             return GenesisProposalResult(GenesisProposalStatus.INVALID_OUTPUT)
@@ -299,7 +353,10 @@ class GenesisIntelligenceService(
                 return GenesisProposalResult(GenesisProposalStatus.STORAGE_UNAVAILABLE)
             }
         }
-        val profile = DefaultModelExecutionProfiles.boundedDefinitionReasoning
+        val (profile, modelProvider) = execution
+        val binding = modelProvider.bindingProfile().let {
+            if (request.outputMode.usesFinalChannel) it.withGptOssFinalChannel() else it
+        }
         val promptContext = fitPromptContext(
             genesis = genesis,
             userMessage = objective,
@@ -307,9 +364,14 @@ class GenesisIntelligenceService(
             repositoryObservation = repositoryObservation,
             priorAssessment = priorAssessment,
             inputBudgetTokens = profile.inputBudgetTokens,
+            binding = binding,
             assessmentOnly = assessmentOnly,
-        ) ?: run {
-            return GenesisProposalResult(GenesisProposalStatus.CONTEXT_BUDGET_EXCEEDED)
+        )
+        if (promptContext.inputTokens > profile.inputBudgetTokens) {
+            return GenesisProposalResult(GenesisProposalStatus.CONTEXT_BUDGET_EXCEEDED,
+                diagnostic = "The ${genesis.phase.lowercase()} context requires ${promptContext.inputTokens} input units " +
+                    "(${promptContext.accountingMethod}); the Architect profile allows ${profile.inputBudgetTokens}. " +
+                    "No inference was attempted.")
         }
         val prompt = promptContext.prompt
         val suppliedRepositoryContext = promptContext.repositoryContext
@@ -321,6 +383,9 @@ class GenesisIntelligenceService(
             "assessmentOnly" to assessmentOnly.toString(),
             "contract" to ModelOutputContract.GENESIS_PROPOSAL.versionedId,
             "outputMode" to request.outputMode.name,
+            "inputTokens" to promptContext.inputTokens.toString(),
+            "inputAccounting" to promptContext.accountingMethod,
+            "inputBudgetTokens" to profile.inputBudgetTokens.toString(),
         ))
         val admission = resourceController.acquire(modelProvider.resourceDemand(profile), ModelWorkPriority.INTERACTIVE)
         val lease = admission.lease ?: return GenesisProposalResult(
@@ -424,7 +489,7 @@ class GenesisIntelligenceService(
                             claims = output.repositoryClaims,
                             unresolvedQuestions = output.unresolvedQuestions.take(MAX_LIST_ENTRIES),
                             omittedRepositoryFileCount = suppliedRepositoryContext?.omittedFileCount ?: 0,
-                            model = modelProvider.bindingProfile().model,
+                            model = binding.model,
                             promptHash = sha256Content(prompt),
                             outputHash = sha256Content(generation.text),
                         )
@@ -449,7 +514,7 @@ class GenesisIntelligenceService(
                 },
                 omittedRepositoryFileCount = suppliedRepositoryContext?.omittedFileCount ?: 0,
                 repositoryAssessment = assessment,
-                model = modelProvider.bindingProfile().model,
+                model = binding.model,
             ),
         )
     }
@@ -461,10 +526,12 @@ class GenesisIntelligenceService(
         repositoryObservation: GenesisRepositoryObservation?,
         priorAssessment: RepositoryObjectiveAssessment?,
         inputBudgetTokens: Int,
+        binding: ModelBindingProfile,
         assessmentOnly: Boolean,
-    ): FittedGenesisPrompt? {
+    ): FittedGenesisPrompt {
         var files = repositoryObservation?.context?.files.orEmpty()
         var includePriorAssessment = priorAssessment != null
+        val greenfield = genesis.revision?.classification == PROJECT_GREENFIELD_LOCAL
         while (true) {
             val omittedFileCount = repositoryObservation?.context?.let {
                 it.omittedFileCount + (it.files.size - files.size)
@@ -479,20 +546,18 @@ class GenesisIntelligenceService(
                 requiredSubmissionShape = if (assessmentOnly) {
                     "no Genesis transition; submission contains only the supplied baseRevision and baseHash"
                 } else {
-                    requiredShape(genesis.phase)
+                    requiredShape(genesis.phase, greenfield)
                 },
                 requiredOutputExample = if (assessmentOnly) {
                     repositoryAssessmentOutputExample(genesis, files.firstOrNull())
                 } else {
                     requiredOutputExample(genesis, availableFirstEpics.firstOrNull()?.epicId, files.firstOrNull())
                 },
-                availableFirstEpics = availableFirstEpics,
-                supportedGreenfieldToolchains = GreenfieldToolchain.supportedNames.takeIf {
-                    genesis.revision?.classification == PROJECT_GREENFIELD_LOCAL
-                }.orEmpty(),
-                greenfieldToolchainConstraint = GreenfieldToolchain.constraint.takeIf {
-                    genesis.revision?.classification == PROJECT_GREENFIELD_LOCAL
-                },
+                availableFirstEpics = if (!assessmentOnly && genesis.phase == GENESIS_BLUEPRINT && greenfield) {
+                    emptyList()
+                } else availableFirstEpics,
+                supportedGreenfieldToolchains = GreenfieldToolchain.supportedNames.takeIf { greenfield }.orEmpty(),
+                greenfieldToolchainConstraint = GreenfieldToolchain.constraint.takeIf { greenfield },
                 repositoryContext = repositoryObservation?.let {
                     GenesisRepositoryContext(it.revision, files, omittedFileCount)
                 },
@@ -505,13 +570,15 @@ class GenesisIntelligenceService(
                 },
             )
             val prompt = "$systemPrompt\n${ModelOutputContract.GENESIS_PROPOSAL.instruction}\n\nAuthoritative genesis envelope:\n${json.encodeToString(envelope)}"
-            if (estimateModelTokens(prompt) <= inputBudgetTokens) {
-                return FittedGenesisPrompt(prompt, repositoryContext)
+            val accounting = accountModelInput(prompt, binding)
+            val tokens = if (accounting.capacityEstablished) accounting.totalTokens else accounting.contentBytes
+            if (tokens <= inputBudgetTokens || (!includePriorAssessment && files.isEmpty())) {
+                return FittedGenesisPrompt(prompt, repositoryContext, tokens,
+                    if (accounting.capacityEstablished) accounting.method else MODEL_TOKEN_COUNT_BYTE_FALLBACK)
             }
             when {
                 includePriorAssessment -> includePriorAssessment = false
-                files.isNotEmpty() -> files = files.dropLast(1)
-                else -> return null
+                else -> files = files.dropLast(1)
             }
         }
     }
@@ -716,11 +783,13 @@ class GenesisIntelligenceService(
         }
     }
 
-    private fun requiredShape(phase: String): String = when (phase) {
+    private fun requiredShape(phase: String, greenfield: Boolean): String = when (phase) {
         GENESIS_CLASSIFICATION -> "classification and productIntent only"
         "EXPERIENCE" -> "experience only; include audience, promise, journey, principles, qualities, exclusions, accessibility"
-        "ARCHITECTURE" -> "components, decisions, and firstEpicId only; IDs must correlate"
-        GENESIS_BLUEPRINT -> "blueprint only; include root name, toolchain, modules, verification commands, policy pack IDs"
+        GENESIS_ARCHITECTURE -> "components, decisions, and firstEpicId only; IDs must correlate." +
+            if (greenfield) " Default to one build target at the repository root. Add separate targets only for an explicit requirement or a concrete architectural need." else ""
+        GENESIS_BLUEPRINT -> "blueprint only; include root name, toolchain, modules, verification commands, policy pack IDs." +
+            if (greenfield) " Preserve the requirements in current.revision.productIntent. Use an empty modules array for a single root build target. List modules only when requested or required by admitted architecture; source and test directories are not modules." else ""
         else -> "no proposal"
     }
 
@@ -774,7 +843,7 @@ class GenesisIntelligenceService(
                 blueprint = RepositoryBlueprint(
                     rootName = "project",
                     toolchain = if (genesis.revision?.classification == PROJECT_GREENFIELD_LOCAL) "gradle" else "Detected project toolchain",
-                    modules = listOf("app"),
+                    modules = if (genesis.revision?.classification == PROJECT_GREENFIELD_LOCAL) emptyList() else listOf("app"),
                     verificationCommands = listOf("project test command"),
                 ),
                 baseRevision = baseRevision,
@@ -874,7 +943,11 @@ private data class ProposalDecodeResult(
 private data class FittedGenesisPrompt(
     val prompt: String,
     val repositoryContext: CodingRepositoryContext?,
+    val inputTokens: Int,
+    val accountingMethod: String,
 )
+
+private data class GenesisExecution(val profile: ModelExecutionProfile, val provider: ModelProvider)
 
 @Serializable
 private data class GenesisProposalEnvelope(

@@ -1,18 +1,23 @@
 package com.orchard.backend.workspace
 
-import kotlinx.serialization.Serializable
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
 
 internal const val MAX_GREENFIELD_FILES = 12
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class GreenfieldDeliveryBasis(
     val dispatchId: Long,
     val genesisHash: String,
     val definitionHash: String,
     val repositoryRevision: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val buildReceiptHash: String? = null,
 )
 
 @Serializable
@@ -33,6 +38,13 @@ internal fun RepositoryBlueprint.gradleModuleProjects(): List<String> {
     // Older blueprints use the module list for root-project source directories as well.
     return modules.filterNot { it.substringBefore('/') in ROOT_GRADLE_SOURCE_DIRECTORIES }
         .map { ":" + it.replace('/', ':') }.distinct().sorted()
+}
+
+internal fun RepositoryBlueprint.gradleScaffoldProjects(): List<String> {
+    val projects = gradleModuleProjects()
+    return if (projects.isEmpty() || modules.any { it.substringBefore('/') in ROOT_GRADLE_SOURCE_DIRECTORIES }) {
+        listOf(":") + projects
+    } else projects
 }
 
 internal data class GreenfieldGradleModule(
@@ -79,11 +91,16 @@ internal data class GreenfieldPlanningContext(
     val head: RepositoryHead,
     val trackedPaths: Set<String>,
 ) {
-    val editablePaths: List<String> = trackedPaths.filter { it in GREENFIELD_SCAFFOLD_EDITABLE }.sorted()
+    val buildPrepared: Boolean get() = basis.buildReceiptHash != null
+    val editablePaths: List<String> = trackedPaths.filter {
+        it in GREENFIELD_SCAFFOLD_EDITABLE && (!buildPrepared || it == "README.md")
+    }.sorted()
 
     fun definitionFor(files: List<GreenfieldFileOperation>): WorkDefinitionSubmission = definition.copy(
         repositoryEvidenceSelectors = emptyList(),
-        repositoryCoordinates = (editablePaths.filter { it != "README.md" } + files.filter {
+        repositoryCoordinates = (trackedPaths.filter { path ->
+            path != "README.md" && (path in editablePaths || buildPrepared && path in genesis.blueprint?.buildPreparationPaths().orEmpty())
+        }.sorted() + files.filter {
             it.action == GreenfieldFileAction.MODIFY
         }.map { it.path }).distinct().mapIndexed { index, path ->
             RepositoryCoordinate("scaffold-${index + 1}", path, definition.scope.indices.toList())
@@ -126,21 +143,28 @@ internal data class GreenfieldPlanningContext(
             }
         }
         val blueprint = genesis.blueprint
+        if (buildPrepared && plan.files.any { it.path in blueprint?.buildPreparationPaths().orEmpty() }) {
+            return "The application file plan cannot change prepared build files."
+        }
         val projects = blueprint?.gradleModuleProjects().orEmpty()
-        if (projects.isNotEmpty() && plan.files.none { it.path == GRADLE_SETTINGS_PATH && it.action == GreenfieldFileAction.MODIFY }) {
+        if (!buildPrepared && projects.isNotEmpty() && plan.files.none { it.path == GRADLE_SETTINGS_PATH && it.action == GreenfieldFileAction.MODIFY }) {
             return "The initial file plan must modify $GRADLE_SETTINGS_PATH to register Gradle projects ${projects.joinToString()}."
         }
         val admittedPaths = plan.files.mapTo(hashSetOf()) { it.path }
         return blueprint?.gradleSourceOwnershipDiagnostic(admittedPaths)
-            ?: greenfieldGradleModules(projects, admittedPaths).buildWiringDiagnostic()
+            ?: if (buildPrepared) null else greenfieldGradleModules(projects, admittedPaths).buildWiringDiagnostic()
     }
 }
 
 internal val GREENFIELD_SCAFFOLD_EDITABLE = setOf("README.md", "build.gradle.kts", "settings.gradle.kts", "Cargo.toml", "package.json")
 
-internal fun isGreenfieldScaffold(blueprint: RepositoryBlueprint, head: RepositoryHead, tracked: Set<String>): Boolean {
+internal fun RepositoryBlueprint.greenfieldScaffoldDirectoryName(projectId: Int): String =
+    "$projectId-${rootName.trim().ifBlank { "project-$projectId" }}"
+
+internal fun isGreenfieldScaffold(projectId: Int, blueprint: RepositoryBlueprint, head: RepositoryHead, tracked: Set<String>): Boolean {
     val root = Path.of(head.path)
-    if (root.fileName.toString() != blueprint.rootName) return false
+    val directoryName = root.fileName.toString()
+    if (directoryName != blueprint.greenfieldScaffoldDirectoryName(projectId) && directoryName != blueprint.rootName) return false
     val buildFiles = when (GreenfieldToolchain.from(blueprint.toolchain)) {
         GreenfieldToolchain.GRADLE -> setOf(GRADLE_ROOT_BUILD_PATH, GRADLE_SETTINGS_PATH, "gradlew")
         GreenfieldToolchain.CARGO -> setOf("Cargo.toml")

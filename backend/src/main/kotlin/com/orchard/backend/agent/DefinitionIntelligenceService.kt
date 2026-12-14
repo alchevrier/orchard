@@ -242,7 +242,13 @@ class DefinitionIntelligenceService(
                 greenfield.basis, greenfield.trackedPaths.sorted(), greenfield.editablePaths,
             ),
         )
-        val moduleRequirement = greenfield?.genesis?.blueprint?.gradleModuleProjects().orEmpty()
+        val blueprint = greenfield?.genesis?.blueprint
+        val moduleRequirement = if (greenfield?.buildPrepared == true) {
+            "The build configuration is already verified for this scaffold. Do not edit or add build configuration. " +
+                "Use the admitted build targets and verification commands; plan only remaining application and test files."
+        } else if (blueprint?.modules?.isEmpty() == true) {
+            "The admitted blueprint has a single root build target. Plan the root build and its source and test files without adding another build target."
+        } else blueprint?.gradleModuleProjects().orEmpty()
             .takeIf { it.isNotEmpty() }?.let {
                 "Include $GRADLE_SETTINGS_PATH and make its purpose register Gradle project paths ${it.joinToString()}. " +
                     "Plan build wiring for each subproject that owns sources: include its own build script or include " +
@@ -255,7 +261,7 @@ class DefinitionIntelligenceService(
             Use 1 to $MAX_GREENFIELD_FILES exact files, enough for the runnable implementation and all requested tests in a single change.
             For an existing file, choose only one of editablePaths. Orchard decides whether to create or modify each file from the scaffold.
             Do not include file contents, shell commands, glob paths, or metadata.
-            Allocate unit and integration test files when required. Include the build wiring necessary for the admitted commands to execute them,
+            Allocate unit and integration test files when required. Ensure the admitted commands can execute them,
             not just report success. Keep the admitted module layout, behavior, decisions, and verification commands.
             $moduleRequirement
 

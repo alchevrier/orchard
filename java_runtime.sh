@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 
-ORCHARD_JAVA_LTS_MAJOR=25
-ORCHARD_JAVA_LTS_CANDIDATE=25.0.5.1+2-tem
+source "$(dirname "${BASH_SOURCE[0]}")/backend/src/main/resources/java-lts.properties" || return 1
 
 orchard_java_is_supported() {
 	local java_home="$1" version

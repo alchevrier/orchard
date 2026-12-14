@@ -70,7 +70,9 @@ import com.orchard.backend.conversation.ConversationConductorService
 import com.orchard.backend.conversation.ConversationContextCompiler
 import com.orchard.backend.conversation.ProjectSetupWorkflow
 import com.orchard.backend.conversation.FileConversationStore
+import com.orchard.backend.conversation.GreenfieldBuildCapability
 import com.orchard.backend.conversation.ModelConversationInterpreter
+import com.orchard.backend.conversation.ModelGreenfieldBuildProposer
 import com.orchard.backend.conversation.conversationRoutes
 import com.orchard.backend.conversation.defaultConversationCapabilities
 import com.orchard.backend.report.FileProjectReportStore
@@ -131,6 +133,7 @@ import com.orchard.backend.workspace.FileCircuitProposalStore
 import com.orchard.backend.workspace.FileCircuitDispatchStore
 import com.orchard.backend.workspace.FileDesignGovernanceStore
 import com.orchard.backend.workspace.FileProjectGenesisStore
+import com.orchard.backend.workspace.FileGreenfieldBuildReceiptStore
 import com.orchard.backend.workspace.FileProjectArchiveStore
 import com.orchard.backend.workspace.ProjectArchiveRequest
 import com.orchard.backend.workspace.ProjectArchiveStatus
@@ -192,6 +195,7 @@ fun main() {
     OrchardPaths.initialize()
     println("Orchard operation mode: $operationMode")
     val repositoryBindings = FileRepositoryBindingStore(OrchardPaths.WORKSPACE_DIR)
+    val greenfieldBuildReceipts = FileGreenfieldBuildReceiptStore(OrchardPaths.WORKSPACE_DIR)
     val workspace = WorkspaceStore(
         FileWorkspaceRepository(OrchardPaths.WORKSPACE_DIR),
         repositoryBindings,
@@ -207,6 +211,7 @@ fun main() {
         enforceProjectGenesis = true,
         projectArchiveStore = FileProjectArchiveStore(OrchardPaths.WORKSPACE_DIR),
         requireRepositoryCoordinateAdmission = true,
+        greenfieldBuildReceipts = greenfieldBuildReceipts,
     )
     val machineCapacityMonitor = SystemMachineCapacityMonitor()
     val modelProviderCatalogStore = FileModelProviderCatalogStore(OrchardPaths.WORKSPACE_DIR)
@@ -254,11 +259,12 @@ fun main() {
     )
     val genesisIntelligence = GenesisIntelligenceService(
         workspace,
-        modelProviderRegistry,
+        modelProviders,
         resourceController,
         CodingGenesisRepositoryContextProvider(codingWorkspaceGateway),
         repositoryObjectiveAssessmentStore,
         modelBoundaryTraces = modelBoundaryTraces,
+        profileSettingsStore = modelProfileSettingsStore,
     )
     val repositoryBaselineAnalysis = RepositoryBaselineAnalysisService(
         workspace,
@@ -427,6 +433,7 @@ fun main() {
             candidateDispositionService = candidatePullRequestDispositions,
     )
     val repositoryOnboarding = RepositoryOnboardingService(workspace, OrchardPaths.LOCAL_REPOSITORIES_DIR)
+    val allowPublicBuildResearch = System.getenv("ORCHARD_PUBLIC_BUILD_RESEARCH") == "1"
     val conversationConductor = ConversationConductorService(
         FileConversationStore(OrchardPaths.WORKSPACE_DIR),
         ModelConversationInterpreter(modelProviders, resourceController),
@@ -438,9 +445,15 @@ fun main() {
             companyCircuit,
             repositoryOnboarding,
             modelProviderRegistry,
+            greenfieldBuild = GreenfieldBuildCapability(
+                workspace, repositoryBindings, codingWorkspaceGateway, greenfieldBuildReceipts,
+                allowPublicBuildResearch = allowPublicBuildResearch,
+            ),
         ),
         contextCompiler = ConversationContextCompiler(workspace = workspace),
-        projectSetup = ProjectSetupWorkflow(workspace, genesisIntelligence, definitionIntelligence = definitionIntelligence),
+        projectSetup = ProjectSetupWorkflow(workspace, genesisIntelligence, definitionIntelligence = definitionIntelligence,
+            allowPublicBuildResearch = allowPublicBuildResearch),
+        greenfieldBuildProposer = ModelGreenfieldBuildProposer(modelProviders, resourceController),
     )
     val pilotService = PilotService(
         workspace,
@@ -1989,6 +2002,24 @@ fun Application.workspaceApi(
                 CandidateAutomatedReviewTickStatus.INVALID_OUTPUT -> HttpStatusCode.UnprocessableEntity
             }
             call.respond(status, result)
+        }
+        post("/api/coding-worker/runs/{runId}/feedback-continuation") {
+            val runId = call.parameters["runId"]?.toLongOrNull()?.takeIf { it > 0 }
+            if (codingWorker == null || runId == null) {
+                call.respond(if (runId == null) HttpStatusCode.BadRequest else HttpStatusCode.ServiceUnavailable)
+                return@post
+            }
+            val request = runCatching { call.receive<com.orchard.backend.agent.AuthorizeCodingFeedbackRequest>() }.getOrNull()
+            if (request == null) {
+                call.respond(HttpStatusCode.BadRequest)
+                return@post
+            }
+            val result = codingWorker.authorizeFeedbackContinuation(runId, request.stopHash)
+            call.respond(when (result.status) {
+                CodingWorkerTickStatus.RETRY_AUTHORIZED -> HttpStatusCode.Accepted
+                CodingWorkerTickStatus.STORAGE_UNAVAILABLE -> HttpStatusCode.ServiceUnavailable
+                else -> HttpStatusCode.Conflict
+            }, result)
         }
         post("/api/coding-worker/runs/{runId}/retry") {
             val runId = call.parameters["runId"]?.toLongOrNull()
