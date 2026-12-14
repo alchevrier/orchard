@@ -1,5 +1,8 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.agent.GradleCapabilityReceipt
+import com.orchard.backend.attention.CapabilityDecision
+
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -8,6 +11,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 internal const val MAX_GREENFIELD_FILES = 12
+internal const val MAX_COMPILE_PACKAGES = 12
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
@@ -21,13 +25,37 @@ data class GreenfieldDeliveryBasis(
 )
 
 @Serializable
-data class GreenfieldFileOperation(val path: String, val action: GreenfieldFileAction, val purpose: String)
+@OptIn(ExperimentalSerializationApi::class)
+data class GreenfieldFileOperation(
+    val path: String,
+    val action: GreenfieldFileAction,
+    val purpose: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val compilePackages: List<String> = emptyList(),
+)
 
 @Serializable
 enum class GreenfieldFileAction { CREATE, MODIFY }
 
 @Serializable
-data class GreenfieldDeliveryPlan(val basis: GreenfieldDeliveryBasis, val files: List<GreenfieldFileOperation>)
+@OptIn(ExperimentalSerializationApi::class)
+data class GreenfieldDeliveryPlan(
+    val basis: GreenfieldDeliveryBasis,
+    val files: List<GreenfieldFileOperation>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val successor: CompileSuccessor? = null,
+)
+
+@Serializable
+data class CompileSuccessor(
+    val sourceRunId: Long,
+    val sourcePlanHash: String,
+    val sourceDefinitionHash: String,
+    val failedChecks: List<Long>,
+    val inspectionHash: String,
+    val missingPackage: String,
+    val affectedPaths: List<String>,
+)
 
 internal const val GRADLE_SETTINGS_PATH = "settings.gradle.kts"
 internal const val GRADLE_ROOT_BUILD_PATH = "build.gradle.kts"
@@ -90,11 +118,27 @@ internal data class GreenfieldPlanningContext(
     val genesis: ProjectGenesisRevision,
     val head: RepositoryHead,
     val trackedPaths: Set<String>,
+    val inspection: GradleCapabilityReceipt? = null,
+    val successor: CompileSuccessor? = null,
 ) {
     val buildPrepared: Boolean get() = basis.buildReceiptHash != null
     val editablePaths: List<String> = trackedPaths.filter {
         it in GREENFIELD_SCAFFOLD_EDITABLE && (!buildPrepared || it == "README.md")
     }.sorted()
+
+    fun successorFiles(proposed: List<GreenfieldFileOperation>): List<GreenfieldFileOperation> {
+        val link = requireNotNull(successor)
+        val observed = requireNotNull(inspection)
+        require(proposed.map { it.path }.sorted() == link.affectedPaths.sorted()) {
+            "The planner must replace exactly the affected operations or escalate to the definition owner."
+        }
+        return requireNotNull(definition.greenfieldDelivery).files.map { prior ->
+            proposed.singleOrNull { it.path == prior.path } ?: if (observed.sourceDiagnostic(prior.path) != null) {
+                val root = requireNotNull(observed.observed.testRoots.singleOrNull()) { "A unique verified test root is required." }
+                prior.copy(path = "$root/${prior.path.removePrefix("src/integrationTest/java/")}")
+            } else prior
+        }
+    }
 
     fun definitionFor(files: List<GreenfieldFileOperation>): WorkDefinitionSubmission = definition.copy(
         repositoryEvidenceSelectors = emptyList(),
@@ -105,11 +149,36 @@ internal data class GreenfieldPlanningContext(
         }.map { it.path }).distinct().mapIndexed { index, path ->
             RepositoryCoordinate("scaffold-${index + 1}", path, definition.scope.indices.toList())
         },
-        greenfieldDelivery = GreenfieldDeliveryPlan(basis, files),
+        greenfieldDelivery = GreenfieldDeliveryPlan(basis, files, successor),
     )
 
     fun diagnostic(plan: GreenfieldDeliveryPlan): String? {
         if (plan.basis != basis) return "The admitted Genesis, definition, dispatch, or scaffold revision changed."
+        if (plan.successor != successor) return "The compile successor authority changed."
+        if (successor != null) {
+            val original = requireNotNull(definition.greenfieldDelivery)
+            if (inspection?.hash != successor.inspectionHash ||
+                inspection.packageDecision(successor.missingPackage) != CapabilityDecision.CONTRADICTED
+            ) return "The missing compile package is no longer confirmed."
+            if (original.files.size != plan.files.size) return "A successor cannot widen or drop file ownership."
+            var moved = 0
+            for (prior in original.files) {
+                val destination = if (inspection.sourceDiagnostic(prior.path) != null) {
+                    if (!prior.path.startsWith("src/integrationTest/java/") || prior.action != GreenfieldFileAction.CREATE ||
+                        ++moved > 1 || inspection.observed.testRoots.size != 1
+                    ) return "Only one unwired integration test may move to a verified test root."
+                    inspection.observed.testRoots.single() + "/" + prior.path.removePrefix("src/integrationTest/java/")
+                } else prior.path
+                val replacement = plan.files.singleOrNull { it.path == destination && it.action == prior.action }
+                    ?: return "The successor must retain $destination and its admitted file action."
+                if (prior.path !in successor.affectedPaths && replacement != prior.copy(path = destination)) {
+                    return "The successor cannot change the instruction or checks for ${prior.path}."
+                }
+            }
+            if (original.files.none { it.path in successor.affectedPaths && it !in plan.files }) {
+                return "The successor must revise a contradicted file instruction."
+            }
+        }
         if (!head.clean) return "The greenfield scaffold must have a clean Git head."
         if (plan.files.size !in 1..MAX_GREENFIELD_FILES || plan.files.none { it.action == GreenfieldFileAction.CREATE }) {
             return "The initial file plan requires at least one CREATE and at most $MAX_GREENFIELD_FILES files."
@@ -121,6 +190,20 @@ internal data class GreenfieldPlanningContext(
         val root = Path.of(head.path)
         val tracked = trackedPaths.mapTo(hashSetOf()) { it.lowercase() }
         for (file in plan.files) {
+            inspection?.sourceDiagnostic(file.path)?.let { return it }
+            if (file.compilePackages.size > MAX_COMPILE_PACKAGES || file.compilePackages.distinct().size != file.compilePackages.size) {
+                return "Declare at most $MAX_COMPILE_PACKAGES distinct compile packages per file."
+            }
+            for (name in file.compilePackages) {
+                if (name.length > 200 || !name.matches(Regex("""[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*""")) ||
+                    inspection == null || inspection.observed.mainRoots.none { file.path.startsWith("$it/") }
+                ) return "Invalid or unverified main compile prerequisite for ${file.path}."
+                when (inspection.packageDecision(name)) {
+                    CapabilityDecision.SUPPORTED -> Unit
+                    CapabilityDecision.CONTRADICTED -> return "The verified compile classpath lacks $name required by ${file.path}. Revise the design or request build-owner review."
+                    CapabilityDecision.UNRESOLVED -> return "Compile package $name is unresolved for ${file.path}; inspect the uncovered classpath entries."
+                }
+            }
             val segments = file.path.split('/')
             if (file.path.length > 240 || segments.any { !GREENFIELD_PATH_SEGMENT.matches(it) } ||
                 segments.first().lowercase() in GREENFIELD_RESERVED_ROOTS ||

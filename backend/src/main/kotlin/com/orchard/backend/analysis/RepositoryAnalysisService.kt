@@ -583,8 +583,14 @@ class RepositoryAnalysisService(
             val provenance = snapshot.definitionProposals.singleOrNull {
                 it.proposal.proposalId == source.proposalId && it.proposal.hash == source.proposalHash
             }?.proposal?.provenance ?: return blocked("The initial file plan is missing its model proposal provenance.")
+            val dispatchMatches = if (initial.successor == null) run.context.circuitDispatchId == initial.basis.dispatchId else {
+                run.context.circuitDispatchId == null && run.context.workspaceReservation?.mode == "ISOLATED" &&
+                    workspace.compileSuccessorContext(run.context.workItemId, initial.successor)?.let { it.diagnostic(initial) == null } == true &&
+                    snapshot.workflowRuns.any { it.runId == initial.successor.sourceRunId &&
+                        it.context.circuitDispatchId == initial.basis.dispatchId && it.workDefinition?.hash == initial.successor.sourceDefinitionHash }
+            }
             if (currentRevision != initial.basis.repositoryRevision || baseRevision != currentRevision ||
-                run.context.circuitDispatchId != initial.basis.dispatchId ||
+                !dispatchMatches ||
                 intelligenceGraph == null || coordinateResolutions.isEmpty()
             ) return blocked("The initial file plan is missing exact dispatch, revision, or scaffold evidence.")
             if (admittedDesignOverride != null && admittedDesignOverride != run.context.acceptanceContract?.design) {

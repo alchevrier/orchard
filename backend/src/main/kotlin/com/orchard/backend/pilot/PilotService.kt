@@ -2,6 +2,7 @@ package com.orchard.backend.pilot
 
 import com.orchard.backend.agent.CODING_ATTEMPT_BLOCKED
 import com.orchard.backend.agent.CODING_ATTEMPT_RETRY_AUTHORIZED
+import com.orchard.backend.agent.CompileCapabilityReview
 import com.orchard.backend.agent.CODING_ATTEMPT_RETRY_CONSUMED
 import com.orchard.backend.agent.CODING_ATTEMPT_SCOPE_ACCEPTED
 import com.orchard.backend.agent.CODING_EXECUTION_BLOCKED
@@ -183,6 +184,43 @@ data class PilotAction(
 )
 
 @Serializable
+enum class PilotTraceLevel { COMPACT, DECISION, DIAGNOSTIC }
+
+@Serializable
+data class PilotCompileScorecard(
+    val reference: String,
+    val planning: String,
+    val attention: String,
+    val execution: String,
+    val tests: String,
+    val recovery: String,
+)
+
+@Serializable
+data class PilotCompileTrace(
+    val level: PilotTraceLevel,
+    val expected: String,
+    val observed: String,
+    val nextObjective: String,
+    val attempts: List<PilotCompileAttempt>,
+)
+
+@Serializable
+data class PilotCompileAttempt(
+    val executionId: Long,
+    val evidenceId: Long,
+    val proposalHash: String?,
+    val modelExecutionId: Long?,
+    val attentionHash: String? = null,
+    val promptHash: String? = null,
+    val outputHash: String? = null,
+    val inputTokens: Int? = null,
+    val outputTokens: Int? = null,
+    val latencyMillis: Long? = null,
+    val schemaValid: Boolean? = null,
+)
+
+@Serializable
 data class PilotStatus(
     val operationMode: OrchardOperationMode,
     val state: String,
@@ -199,6 +237,9 @@ data class PilotStatus(
     val postRunFeedback: PostRunGradleFeedback? = null,
     val projectScopeId: Int? = null,
     val conversationScopeId: Long? = null,
+    val compileReview: CompileCapabilityReview? = null,
+    val scorecard: PilotCompileScorecard? = null,
+    val compileTrace: PilotCompileTrace? = null,
 )
 
 @Serializable
@@ -234,7 +275,7 @@ class PilotService(
     private val codingWorker: CodingWorkerService? = null,
     private val codingProfile: () -> ModelProfileConfiguration? = { null },
 ) {
-    fun status(projectId: Int? = null): PilotStatus {
+    fun status(projectId: Int? = null, trace: PilotTraceLevel = PilotTraceLevel.COMPACT): PilotStatus {
         val status = compilePilotStatus(
             snapshot = workspace.snapshot(MESSAGE_READY),
             analysisAttempts = repositoryAnalysis?.attempts().orEmpty(),
@@ -268,8 +309,10 @@ class PilotService(
             latestCodingExecution = ::latestCodingExecution,
             codingFeedbackContinuation = { plan -> codingWorker?.availableFeedbackContinuation(plan) },
             codingPostRunFeedback = { run, plan, blocked -> codingWorker?.postRunGradleFeedback(run, plan, blocked) },
+            compileReview = { run, plan, retry -> codingWorker?.compileCapabilityReview(run, plan, retry) },
             projectScopeId = projectId,
         )
+        if (status.compileReview != null) return compileTrace(status, status.compileReview, trace)
         if (status.currentRun != null || status.state == "RUNNING") return status
         val objectiveId = status.activeObjective?.objectiveId ?: return status
         val setup = conversationConductor?.projectSetupState(objectiveId) ?: return status
@@ -349,6 +392,49 @@ class PilotService(
         )
     }
 
+    private fun compileTrace(status: PilotStatus, review: CompileCapabilityReview, level: PilotTraceLevel): PilotStatus {
+        val run = requireNotNull(status.currentRun)
+        val history = codingWorker?.executions().orEmpty().filter {
+            it.claim.runId == run.runId && it.claim.executionPlanHash == review.executionPlanHash
+        }.takeLast(2)
+        val observations = workspace.modelExecutions(run.workItemId).associateBy { it.executionId }
+        val attempts = review.failedChecks.mapNotNull { check ->
+            val execution = history.singleOrNull { it.result?.revision == check.revision } ?: return@mapNotNull null
+            val result = requireNotNull(execution.result)
+            val model = observations[result.modelExecutionId]
+            PilotCompileAttempt(execution.claim.executionId, check.evidenceId, result.proposalHash, result.modelExecutionId,
+                model?.attentionFrameHash, model?.promptHash, model?.outputHash, model?.inputTokens, model?.outputTokens,
+                model?.latencyMillis, model?.schemaValid)
+        }
+        val recovery = when {
+            review.plannerRejection != null -> "OWNER_REVIEW"
+            review.inspectionBasis == null -> "OWNER_REVIEW"
+            review.inspectionHash == null -> "INSPECT"
+            review.packageDecision == "CONTRADICTED" || review.unwiredSources.isNotEmpty() -> "REPLAN"
+            else -> "INVESTIGATE"
+        }
+        val score = PilotCompileScorecard(
+            reference = com.orchard.backend.workspace.stagedPlanHash(kotlinx.serialization.json.Json.encodeToString(review)),
+            planning = if (review.packageDecision == "CONTRADICTED" || review.unwiredSources.isNotEmpty()) "CONFLICT" else "UNRESOLVED",
+            attention = if (attempts.size == 2 && attempts.all { it.attentionHash != null }) "HASH_RECORDED" else "UNKNOWN",
+            execution = "REPEATED_COMPILE_FAILURE",
+            tests = if ("TEST" in status.evidence.missing) "NOT_RUN_AFTER_BUILD_FAILURE" else "CHECK_RECEIPTS",
+            recovery = recovery,
+        )
+        val detail = when (level) {
+            PilotTraceLevel.COMPACT -> null
+            PilotTraceLevel.DECISION, PilotTraceLevel.DIAGNOSTIC -> PilotCompileTrace(
+                level, "Compile ${review.path} under the admitted plan.",
+                "Both javac checks rejected ${review.missingPackage}. Scaffold package: ${review.packageDecision ?: "UNKNOWN"}.",
+                status.authorizedActions.singleOrNull()?.reason ?: review.diagnostic,
+                if (level == PilotTraceLevel.DIAGNOSTIC) attempts else attempts.map {
+                    PilotCompileAttempt(it.executionId, it.evidenceId, it.proposalHash, it.modelExecutionId)
+                },
+            )
+        }
+        return status.copy(scorecard = score, compileTrace = detail)
+    }
+
     fun atlas(): List<PilotStateDomain> = PilotStateAtlas.domains
 
     fun intakeStatus(conversationId: Long?): PilotStatus? {
@@ -394,6 +480,7 @@ internal fun compilePilotStatus(
     latestCodingExecution: (RepositoryExecutionPlan) -> CodingWorkerExecutionView? = { null },
     codingFeedbackContinuation: (RepositoryExecutionPlan) -> com.orchard.backend.agent.CodingFeedbackContinuation? = { null },
     codingPostRunFeedback: (WorkflowRunView, RepositoryExecutionPlan, CodingWorkerAttempt) -> PostRunGradleFeedback? = { _, _, _ -> null },
+    compileReview: (WorkflowRunView, RepositoryExecutionPlan, CodingWorkerAttempt) -> CompileCapabilityReview? = { _, _, _ -> null },
     projectScopeId: Int? = null,
 ): PilotStatus {
     val activeRuns = snapshot.workflowRuns.filter {
@@ -416,6 +503,9 @@ internal fun compilePilotStatus(
         }
     }
     val codingInProgress = run?.let { codingRunning(it.runId) } == true
+    val review = if (!codingInProgress && attempt?.state != ANALYSIS_ATTEMPT_RUNNING &&
+        run != null && plan != null && codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED
+    ) compileReview(run, plan, codingAttempt) else null
     val codingBlocked = codingAttempt?.state in setOf(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_CONSUMED)
     val objective = selectObjective(objectives, run, projectScopeId)
     val providerCycle = if (projectScopeId == null || attempt?.promptHash != null) {
@@ -423,6 +513,7 @@ internal fun compilePilotStatus(
     } else emptyList()
     val operation = when {
         codingInProgress -> PilotOperationStatus("CODING_ATTEMPT", CODING_EXECUTION_CLAIMED, diagnostic = "The coding worker owns this run.")
+        review != null -> PilotOperationStatus("CODING_ATTEMPT", CODING_ATTEMPT_BLOCKED, codingAttempt?.attemptId, review.diagnostic)
         codingAttempt != null -> PilotOperationStatus(
             "CODING_ATTEMPT", codingAttempt.state, attemptId = codingAttempt.attemptId, diagnostic = codingAttempt.diagnostic,
         )
@@ -430,7 +521,55 @@ internal fun compilePilotStatus(
     }
     val evidence = compileEvidence(run)
     val coordinateSuccessor = run?.let { selected -> snapshot.definitionProposals.lastOrNull { it.proposal.content.successorOfRunId == selected.runId } }
-    val actions = compileActions(
+    val actions = if (review != null && run != null) {
+        val inspect = review.inspectionBasis?.takeIf { review.inspectionHash == null }?.let { basis ->
+            PilotAction("inspect-compile-classpath", "POST", "/api/coding-worker/runs/${run.runId}/compile-inspection",
+                "DETERMINISTIC", "Inspect the promoted Gradle scaffold offline without spending the coding retry.",
+                buildJsonObject { put("basis", basis) })
+        }
+        val successor = coordinateSuccessor?.takeIf {
+            it.proposal.content.definition.greenfieldDelivery?.successor?.sourcePlanHash == review.executionPlanHash
+        }
+        val sourceDesign = run.context.acceptanceContract?.design
+        val original = snapshot.designRevisions.singleOrNull { it.design.hash == sourceDesign?.hash }?.design
+        val correctionDesign = successor?.let { proposal ->
+            snapshot.designRevisions.lastOrNull { it.design.workItemId == proposal.proposal.workItemId }
+        }
+        val preservedDesign = successor?.let {
+            original?.content?.copy(workItemId = it.proposal.workItemId, baseHash = null, baseRevision = 0)
+        }
+        val next = when {
+            inspect != null -> inspect
+            successor != null && successor.acceptedDefinitionId == null -> PilotAction(
+                "accept-compile-successor", "POST", "/api/definition-proposals/${successor.proposal.proposalId}/accept",
+                "HUMAN_AUTHORITY", "Review the replacement file instructions and test locations before admitting the exact successor.",
+                buildJsonObject { put("proposalHash", successor.proposal.hash) },
+            )
+            successor != null && sourceDesign != null && preservedDesign == null -> null
+            preservedDesign != null && correctionDesign == null -> PilotAction(
+                "prepare-compile-design", "POST", "/api/designs", "HUMAN_AUTHORITY",
+                "Review the original requirements and checks before carrying them to the isolated correction.",
+                kotlinx.serialization.json.Json.encodeToJsonElement(com.orchard.backend.workspace.DesignSubmission.serializer(), preservedDesign) as JsonObject,
+            )
+            correctionDesign != null && correctionDesign.design.content != preservedDesign -> null
+            correctionDesign != null && correctionDesign.decision == null -> PilotAction(
+                "admit-compile-design", "POST", "/api/designs/${correctionDesign.design.designId}/admission", "HUMAN_AUTHORITY",
+                "Admit the preserved acceptance design against current parent requirements.",
+            )
+            correctionDesign != null && correctionDesign.status != com.orchard.backend.workspace.DESIGN_STATUS_ADMITTED -> null
+            successor != null -> PilotAction("start-compile-successor", "POST", "/api/work-items/${successor.proposal.workItemId}/runs",
+                "DETERMINISTIC", "Start the separately admitted correction without rewriting the failed run.")
+            coordinateSuccessor == null && review.successor != null -> PilotAction(
+                "propose-compile-successor", "POST", "/api/coding-worker/runs/${run.runId}/compile-successor",
+                "MODEL_DEFINITION", "Ask the definition planner to revise only contradicted operations under the verified scaffold.",
+                buildJsonObject { put("basis", com.orchard.backend.workspace.stagedPlanHash(kotlinx.serialization.json.Json.encodeToString(review.successor))) },
+            )
+            else -> null
+        }
+        listOfNotNull(next) to listOf(
+            PilotAction("retry-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", review.diagnostic),
+        )
+    } else compileActions(
         run,
         attempt,
         plan,
@@ -463,7 +602,8 @@ internal fun compilePilotStatus(
         run == null -> "IDLE"
         codingInProgress || attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> "RUNNING"
         attempt?.state == ANALYSIS_ATTEMPT_BLOCKED -> "BLOCKED"
-        codingBlocked -> "BLOCKED"
+        review != null && actions.first.isNotEmpty() -> "ACTION_REQUIRED"
+        codingBlocked || review != null -> "BLOCKED"
         codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED -> "ACTION_REQUIRED"
         attempt?.state == ANALYSIS_ATTEMPT_RETRY_AUTHORIZED -> "ACTION_REQUIRED"
         run.state == RUN_STATE_EVIDENCE_BLOCKED -> "BLOCKED"
@@ -489,6 +629,7 @@ internal fun compilePilotStatus(
             )
         },
         currentOperation = operation,
+        compileReview = review,
         model = compileModel(attempt, providerCycle),
         evidence = evidence,
         resources = resources?.toPilotStatus(),

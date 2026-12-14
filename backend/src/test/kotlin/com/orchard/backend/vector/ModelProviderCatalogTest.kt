@@ -138,7 +138,14 @@ class ModelProviderCatalogTest {
             val payload = Json.parseToJsonElement((request.body as TextContent).text).jsonObject
             val files = payload.getValue("format").jsonObject.getValue("properties").jsonObject.getValue("files").jsonObject
             assertEquals("12", files.getValue("maxItems").jsonPrimitive.content)
-            assertEquals(setOf("path", "purpose"), files.getValue("items").jsonObject.getValue("properties").jsonObject.keys)
+            val fields = files.getValue("items").jsonObject.getValue("properties").jsonObject
+            assertEquals(setOf("path", "purpose", "compilePackages"), fields.keys)
+            assertEquals("12", fields.getValue("compilePackages").jsonObject.getValue("maxItems").jsonPrimitive.content)
+            if ("Plan against verified packages." in payload.getValue("prompt").jsonPrimitive.content) {
+                val choices = fields.getValue("compilePackages").jsonObject.getValue("items").jsonObject.getValue("enum").jsonArray
+                assertEquals(listOf("org.springframework.jdbc.core"), choices.map { it.jsonPrimitive.content })
+                assertTrue(files.getValue("items").jsonObject.getValue("required").jsonArray.any { it.jsonPrimitive.content == "compilePackages" })
+            }
             assertTrue(payload.getValue("prompt").jsonPrimitive.content.endsWith("<|start|>assistant<|channel|>final<|message|>"))
             respond("""{"response":"{\"files\":[{\"path\":\"src/main.kt\",\"purpose\":\"Implement the first outcome\"}]}","done":true}""",
                 headers = headersOf(HttpHeaders.ContentType, "application/json"))
@@ -148,6 +155,7 @@ class ModelProviderCatalogTest {
         try {
             val result = provider.executeGreenfieldFilePlan("Plan exact new files.", 512, 4_096)
             assertEquals("src/main.kt", Json.decodeFromString<com.orchard.backend.agent.GreenfieldFilePlanOutput>(result.text).files.single().path)
+            provider.executeGreenfieldFilePlan("Plan against verified packages.", 512, 4_096, listOf("org.springframework.jdbc.core"))
         } finally {
             provider.close()
         }

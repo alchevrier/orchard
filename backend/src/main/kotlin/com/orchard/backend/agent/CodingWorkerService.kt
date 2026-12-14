@@ -30,6 +30,7 @@ import com.orchard.backend.attention.codingAttentionContextPaths
 import com.orchard.backend.attention.codingAttentionContextDiagnostic
 import com.orchard.backend.attention.codingAttentionContextQuery
 import com.orchard.backend.attention.compileCodingAttentionFrame
+import com.orchard.backend.attention.AttentionAuthorityReference
 import com.orchard.backend.attention.evaluatePersistence
 import com.orchard.backend.attention.newPersistenceStopRecord
 import com.orchard.backend.attention.verifyCodingAttentionFrame
@@ -59,6 +60,7 @@ import com.orchard.backend.vector.modelBindingFingerprint
 import com.orchard.backend.vector.withGptOssFinalChannel
 import com.orchard.backend.workspace.CRITERION_HUMAN
 import com.orchard.backend.workspace.EvidenceRecord
+import com.orchard.backend.workspace.CompileSuccessor
 import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.EvidenceSubmission
 import com.orchard.backend.workspace.GRADLE_SETTINGS_PATH
@@ -124,6 +126,35 @@ data class CodingWorkerTickResult(
 
 @Serializable
 data class AuthorizeCodingFeedbackRequest(val stopHash: String)
+
+@Serializable
+data class CompileCapabilityReview(
+    val executionPlanHash: String,
+    val path: String,
+    val missingPackage: String,
+    val failedChecks: List<PostRunFailedCheck>,
+    val inspectionBasis: String? = null,
+    val inspectionHash: String? = null,
+    val packageDecision: String? = null,
+    val unwiredSources: List<String> = emptyList(),
+    val successor: CompileSuccessor? = null,
+    val plannerExecutionId: Long? = null,
+    val plannerRejection: String? = null,
+) {
+    val diagnostic: String get() = "Build evidence ${failedChecks.joinToString { it.evidenceId.toString() }}: " +
+        "javac repeatedly could not resolve $missingPackage in $path. " + when (packageDecision) {
+            "CONTRADICTED" -> "The inspected scaffold lacks this package. Review the file instruction with the definition owner; a successor requires admission."
+            "SUPPORTED" -> "The scaffold contains the package. Investigate candidate and compiler differences before retrying."
+            "UNRESOLVED" -> "Classpath inspection was incomplete. Resolve uncovered entries before retrying."
+            else -> "Inspect the resolved compile classpath and review the admitted file instruction before another coding attempt."
+        } + (if (unwiredSources.isEmpty()) "" else " Review ${unwiredSources.size} unwired Java source(s).") +
+            (plannerRejection?.let { " Planner execution $plannerExecutionId stopped: $it. A new planning basis requires owner review." } ?: "")
+}
+
+@Serializable
+data class CompileInspectionRequest(val basis: String)
+
+private val missingJavaPackage = Regex("""^(.+\.java):\d+: error: package ([a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)*) does not exist$""")
 
 @Serializable
 data class PostRunGradleFeedback(
@@ -289,23 +320,17 @@ class CodingWorkerService(
     private fun latestPersistenceStop(plan: RepositoryExecutionPlan): PersistenceStopRecord? =
         persistenceStopStore.load().lastOrNull { it.runId == plan.runId && it.authorityHash == plan.hash }
 
-    internal fun postRunGradleFeedback(
+    private fun consecutiveBuildFailures(
         run: WorkflowRunView,
         plan: RepositoryExecutionPlan,
-        blocked: CodingWorkerAttempt,
-    ): PostRunGradleFeedback? {
-        if (run.state != RUN_STATE_EVIDENCE_BLOCKED || plan.provenance.initialFilePlanSource == null || isExecuting(run.runId)) return null
-        val candidates = executions().filter {
-            it.claim.runId == run.runId && it.claim.contextHash == run.context.hash &&
-                it.claim.executionPlanId == plan.planId && it.claim.executionPlanHash == plan.hash
-        }.takeLast(2)
-        if (candidates.size != 2) return null
-        val latest = candidates.last().result ?: return null
-        if (latest.proposalHash == null || latest.proposalHash != blocked.proposalHash ||
-            latest.diagnostic != blocked.diagnostic.take(MAX_DIAGNOSTIC_LENGTH)
+        candidates: List<CodingWorkerExecutionView>,
+    ): List<EvidenceRecord>? {
+        if (run.state != RUN_STATE_EVIDENCE_BLOCKED || plan.provenance.initialFilePlanSource == null ||
+            candidates.size != 2 || candidates.any {
+                it.claim.contextHash != run.context.hash || it.claim.executionPlanId != plan.planId ||
+                    it.claim.executionPlanHash != plan.hash
+            }
         ) return null
-        val projects = candidates.map { it.claim.requiredGradleProjects }.distinct().singleOrNull()
-            ?.takeIf { it.isNotEmpty() } ?: return null
         val checks = candidates.map { candidate ->
             val result = candidate.result?.takeIf { it.status == CODING_EXECUTION_FAILED } ?: return null
             run.evidence.lastOrNull { it.kind == "BUILD" && it.revision == result.revision }
@@ -316,6 +341,125 @@ class CodingWorkerService(
         }
         val (first, last) = checks
         if (first.revision == last.revision || first.command != last.command) return null
+        return checks
+    }
+
+    internal fun compileCapabilityReview(
+        run: WorkflowRunView,
+        plan: RepositoryExecutionPlan,
+        retry: CodingWorkerAttempt,
+        history: List<CodingWorkerExecutionView> = executions(),
+    ): CompileCapabilityReview? {
+        if (retry.state != CODING_ATTEMPT_RETRY_AUTHORIZED || retry.proposalHash == null ||
+            retry.executionPlanHash != plan.hash || retry.executionPlanId != plan.planId || retry.runId != run.runId
+        ) return null
+        val candidates = history.filter { it.claim.runId == run.runId }.takeLast(2)
+        val checks = consecutiveBuildFailures(run, plan, candidates) ?: return null
+        val reservation = run.context.workspaceReservation ?: return null
+        if (checks.last() != run.evidence.lastOrNull() || candidates.last().result?.proposalHash != retry.proposalHash ||
+            reservation.baseRevision != plan.baseRevision || candidates.any {
+                it.claim.workspacePath != reservation.path || it.claim.workPackageId == null
+            }
+        ) return null
+        val failures = checks.map { check ->
+            check.summary.lineSequence().mapNotNull { line ->
+                val (file, pkg) = missingJavaPackage.matchEntire(line.trim())?.destructured ?: return@mapNotNull null
+                val path = file.removePrefix("${reservation.path}/")
+                if (plan.content.operations.none { it.path == path }) return@mapNotNull null
+                path to pkg
+            }.toSet()
+        }
+        val (path, pkg) = failures.first().intersect(failures.last()).firstOrNull() ?: return null
+        val review = CompileCapabilityReview(plan.hash, path, pkg, checks.map {
+            PostRunFailedCheck(it.evidenceId, it.revision, it.exitCode, it.outputHash)
+        })
+        val delivery = run.workDefinition?.definition?.greenfieldDelivery ?: return review
+        val build = workspace.rootInspectionBuild(run.context.projectId, delivery.basis)
+            ?.takeIf { it.candidateRevision == plan.baseRevision && path.startsWith("src/main/java/") } ?: return review
+        val inspection = workspace.gradleInspection(build.hash)
+        val affected = failures.first().intersect(failures.last()).filter { (source, name) ->
+            source.startsWith("src/main/java/") && inspection?.packageDecision(name)?.name == "CONTRADICTED"
+        }.map { it.first }.distinct().sorted()
+        val source = requireNotNull(run.workDefinition)
+        val successor = if (inspection != null && path in affected && delivery.successor == null &&
+            latestPersistenceStop(plan) == null && retry.feedbackContinuation == null &&
+            workspace.compileSourceCurrent(run.runId, reservation, checks.last().revision) &&
+            !Json.encodeToString(source.definition.copy(greenfieldDelivery = null)).contains(pkg, ignoreCase = true)
+        ) CompileSuccessor(run.runId, plan.hash, source.hash, checks.map { it.evidenceId }, inspection.hash, pkg, affected)
+        else null
+        val planning = successor?.let(workspace::compilePlanningExecution)
+        return review.copy(
+            inspectionBasis = sha256Content("${run.runId}:${retry.attemptId}:${build.hash}:$capabilityMethodHash:$capabilityRuntime:${Json.encodeToString(review)}"),
+            inspectionHash = inspection?.hash,
+            packageDecision = inspection?.packageDecision(pkg)?.name,
+            successor = successor?.takeIf { planning == null },
+            plannerExecutionId = planning?.executionId,
+            plannerRejection = planning?.takeUnless { it.schemaValid }?.let { it.compileRejection ?: "INVALID_OUTPUT" },
+            unwiredSources = inspection?.let { evidence ->
+                delivery.files.map { it.path }.filter { evidence.sourceDiagnostic(it) != null }
+            }.orEmpty(),
+        )
+    }
+
+    suspend fun proposeCompileSuccessor(
+        runId: Long, expectedHash: String, planner: DefinitionIntelligenceService,
+    ): ProposalGenerationResult? {
+        val mutex = runMutexes.computeIfAbsent(runId) { Mutex() }
+        if (!mutex.tryLock()) return null
+        try {
+            val run = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId } ?: return null
+            val plan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == runId } ?: return null
+            val retry = attemptStore.latestAttempt(runId, plan.planId, plan.hash) ?: return null
+            val link = compileCapabilityReview(run, plan, retry)?.successor ?: return null
+            if (sha256Content(Json.encodeToString(link)) != expectedHash) return null
+            val item = workspace.prepareCompileSuccessor(link) ?: return null
+            val context = workspace.compileSuccessorContext(item, link) ?: return null
+            return planner.propose(item, originalRequirement = context.genesis.productIntent, successor = link)
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    fun inspectCompileCapability(runId: Long, request: CompileInspectionRequest): CompileCapabilityReview? {
+        val mutex = runMutexes.computeIfAbsent(runId) { Mutex() }
+        if (!mutex.tryLock()) return null
+        try {
+            val run = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId } ?: return null
+            val plan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == runId } ?: return null
+            val retry = attemptStore.latestAttempt(runId, plan.planId, plan.hash) ?: return null
+            val review = compileCapabilityReview(run, plan, retry)?.takeIf { it.inspectionBasis == request.basis } ?: return null
+            if (review.inspectionHash != null) return review
+            val basis = run.workDefinition?.definition?.greenfieldDelivery?.basis ?: return null
+            val build = workspace.rootInspectionBuild(run.context.projectId, basis) ?: return null
+            workspace.inspectGradle(build, workspaceGateway)
+            val current = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId } ?: return null
+            if (repositoryAnalysis.plans().lastOrNull { it.runId == runId } != plan ||
+                attemptStore.latestAttempt(runId, plan.planId, plan.hash) != retry
+            ) return null
+            return compileCapabilityReview(current, plan, retry)?.takeIf { it.inspectionBasis == request.basis }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    internal fun postRunGradleFeedback(
+        run: WorkflowRunView,
+        plan: RepositoryExecutionPlan,
+        blocked: CodingWorkerAttempt,
+    ): PostRunGradleFeedback? {
+        if (isExecuting(run.runId)) return null
+        val candidates = executions().filter {
+            it.claim.runId == run.runId && it.claim.contextHash == run.context.hash &&
+                it.claim.executionPlanId == plan.planId && it.claim.executionPlanHash == plan.hash
+        }.takeLast(2)
+        val checks = consecutiveBuildFailures(run, plan, candidates) ?: return null
+        val latest = candidates.last().result ?: return null
+        if (latest.proposalHash == null || latest.proposalHash != blocked.proposalHash ||
+            latest.diagnostic != blocked.diagnostic.take(MAX_DIAGNOSTIC_LENGTH)
+        ) return null
+        val projects = candidates.map { it.claim.requiredGradleProjects }.distinct().singleOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val (first, last) = checks
         val failure = gradleApiLinkageFailure(last.summary) ?: return null
         if (gradleApiLinkageFailure(first.summary) != failure) return null
         return PostRunGradleFeedback(
@@ -426,8 +570,15 @@ class CodingWorkerService(
                 )
                 return appendResult(events, superseded.claim, result, CodingWorkerTickStatus.PLAN_STALE)
             }
-        val run = candidateRuns(executions).singleOrNull { it.runId == runId }
+        val run = candidateRuns(executions, requestedRunId = runId).singleOrNull { it.runId == runId }
             ?: return CodingWorkerTickResult(CodingWorkerTickStatus.IDLE)
+        if (newestPlan != null) {
+            attemptStore.latestAttempt(runId, newestPlan.planId, newestPlan.hash)?.let { retry ->
+                compileCapabilityReview(run, newestPlan, retry, executions)?.let {
+                    return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = it.diagnostic)
+                }
+            }
+        }
         val workspacePath = requireNotNull(run.context.workspaceReservation).path
         val latestFailedExecution = executions.lastOrNull {
             it.claim.runId == run.runId && it.result?.status == CODING_EXECUTION_FAILED && it.result.revision != null
@@ -625,6 +776,12 @@ class CodingWorkerService(
             return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = it)
         }
         val gradleSuites = buildSet {
+            val prepared = run.workDefinition?.definition?.greenfieldDelivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)
+            for (root in prepared?.observed?.testRoots.orEmpty()) {
+                for (file in admittedPaths.filter { it.startsWith("$root/") && it.endsWith(".java") }) {
+                    add(GradleTestSuite(":test", file.removePrefix("$root/").removeSuffix(".java").replace('/', '.')))
+                }
+            }
             for (module in gradleModules) {
                 for (path in admittedPaths.filter { it.startsWith(module.sourceRoot) }) {
                     val testSource = GRADLE_TEST_SOURCE.matchEntire(path.removePrefix(module.sourceRoot)) ?: continue
@@ -660,6 +817,17 @@ class CodingWorkerService(
         }
         val attention = workPackage?.let { packageAuthority ->
             val plan = requireNotNull(executionPlan)
+            val compileFacts = run.workDefinition?.definition?.greenfieldDelivery?.let { delivery ->
+                val evidence = delivery.basis.buildReceiptHash?.let(workspace::gradleInspection)
+                if (evidence == null && delivery.files.any { it.compilePackages.isNotEmpty() }) {
+                    return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED,
+                        diagnostic = "The admitted compile prerequisites require a current scaffold inspection.")
+                }
+                evidence?.let {
+                    val facts = it.planningFacts()
+                    AttentionAuthorityReference("GRADLE_COMPILE", it.buildHash, facts.receiptHash, Json.encodeToString(facts))
+                }
+            }
             val frame = runCatching {
                 compileCodingAttentionFrame(
                     CODING_WORKFLOW_STEP_ID,
@@ -669,6 +837,7 @@ class CodingWorkerService(
                     attentionScopeKinds(plan),
                     projectPurpose,
                     correction,
+                    compileFacts,
                 )
             }.getOrElse { error ->
                 return CodingWorkerTickResult(
@@ -676,7 +845,7 @@ class CodingWorkerService(
                     diagnostic = "Attention compilation failed: ${error.message.orEmpty()}",
                 )
             }
-            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose, correction)
+            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose, correction, compileFacts)
             if (!adequacy.adequate) {
                 return CodingWorkerTickResult(
                     CodingWorkerTickStatus.PLAN_BLOCKED,
@@ -686,13 +855,25 @@ class CodingWorkerService(
             frame
         }
         val persistence = if (attention != null) {
+            val link = run.workDefinition?.definition?.greenfieldDelivery?.successor
+            val sourceRun = link?.let { prior ->
+                val source = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == prior.sourceRunId }
+                val sourcePlan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == prior.sourceRunId }
+                if (source == null || sourcePlan == null || sourcePlan.hash != prior.sourcePlanHash ||
+                    latestPersistenceStop(sourcePlan) != null ||
+                    workspace.compileSuccessorContext(run.context.workItemId, prior) == null
+                ) return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "Compile successor authority changed.")
+                source
+            }
             codingPersistenceDecision(
                 run = run,
                 plan = requireNotNull(executionPlan),
                 packageAuthority = requireNotNull(workPackage),
                 attention = attention,
                 executions = executions,
-                modelExecutions = workspace.modelExecutions(run.context.workItemId),
+                modelExecutions = workspace.modelExecutions(run.context.workItemId) +
+                    sourceRun?.let { workspace.modelExecutions(it.context.workItemId) }.orEmpty(),
+                sourceRun = sourceRun,
                 budget = feedbackAuthority?.feedbackContinuation?.let { persistenceBudget.copy(maxAttempts = it.maxAttempts) } ?: persistenceBudget,
                 feedbackContinuationAttemptId = feedbackAuthority?.attemptId,
             )
@@ -1341,11 +1522,19 @@ class CodingWorkerService(
         }.exceptionOrNull()?.message ?: return null
     }
 
-    private fun candidateRuns(executions: List<CodingWorkerExecutionView>): List<WorkflowRunView> {
+    private fun candidateRuns(executions: List<CodingWorkerExecutionView>, requestedRunId: Long? = null): List<WorkflowRunView> {
         val codingAttempts = attemptStore.load()
         val repositoryPlans = repositoryAnalysis?.plans().orEmpty()
         val pullRequests = pullRequestStore.load()
         return workspace.snapshot(MESSAGE_READY).workflowRuns.asSequence()
+            .filter { requestedRunId == null || it.runId == requestedRunId }
+            .filter { run ->
+                if (requestedRunId != null) return@filter true
+                val plan = repositoryPlans.lastOrNull { it.runId == run.runId } ?: return@filter true
+                val attempt = codingAttempts.lastOrNull { it.runId == run.runId && it.executionPlanHash == plan.hash }
+                    ?: return@filter true
+                compileCapabilityReview(run, plan, attempt, executions) == null
+            }
             .filter { it.state in setOf(RUN_STATE_CONTEXT_READY, RUN_STATE_EVIDENCE_PENDING, RUN_STATE_EVIDENCE_BLOCKED) }
             .filter { run -> run.context.workspaceReservation?.mode in setOf("ISOLATED", "INTEGRATION") }
             .filter { run ->
@@ -1498,7 +1687,7 @@ class CodingWorkerService(
         for (requirement in requirements) {
             if (requirement.gate == CRITERION_HUMAN) continue
             val verifyModules = requirement.kind == "BUILD" && requiredGradleProjects.isNotEmpty()
-            val verifySuites = requirement.kind == "TEST" && requiredGradleSuites.isNotEmpty()
+            val verifySuites = requirement.kind in setOf("TEST", "REGRESSION_TEST") && requiredGradleSuites.isNotEmpty()
             if (!verifyModules && !verifySuites && run.evidence.any { it.kind == requirement.kind && it.revision == candidate.revision && it.passed }) continue
             val moduleProof = if (verifyModules) {
                 if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
@@ -2079,6 +2268,7 @@ internal fun codingPersistenceDecision(
     budget: PersistenceBudget,
     now: Instant = Instant.now(),
     feedbackContinuationAttemptId: Long? = null,
+    sourceRun: WorkflowRunView? = null,
 ): PersistenceDecision {
     val latestFailure = executions.asReversed().firstNotNullOfOrNull { execution ->
         execution.takeIf { it.claim.runId == run.runId && it.claim.executionPlanId == plan.planId &&
@@ -2096,13 +2286,13 @@ internal fun codingPersistenceDecision(
     val modelById = modelExecutions.associateBy { it.executionId }
     val previous = executions.mapNotNull { execution ->
         val result = execution.result ?: return@mapNotNull null
-        if (execution.claim.runId != run.runId || execution.claim.executionPlanId != plan.planId ||
-            execution.claim.executionPlanHash != plan.hash
+        if (execution.claim.runId != sourceRun?.runId && (execution.claim.runId != run.runId ||
+            execution.claim.executionPlanId != plan.planId || execution.claim.executionPlanHash != plan.hash)
         ) return@mapNotNull null
         val model = result.modelExecutionId?.let(modelById::get) ?: return@mapNotNull null
         val priorBasis = codingAttemptBasis(
-            run.runId,
-            plan.hash,
+            execution.claim.runId,
+            execution.claim.executionPlanHash ?: plan.hash,
             packageAuthority.repositoryRevision,
             model.attentionFrameHash ?: attention.hash,
             result.diagnostic,
@@ -2117,7 +2307,7 @@ internal fun codingPersistenceDecision(
             producedEvidence = result.revision != null,
         )
     }
-    return evaluatePersistence(budget, run.createdAt, basis, previous, now)
+    return evaluatePersistence(budget, sourceRun?.createdAt ?: run.createdAt, basis, previous, now)
 }
 
 private fun codingAttemptBasis(

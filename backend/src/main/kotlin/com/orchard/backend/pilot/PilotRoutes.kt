@@ -13,7 +13,15 @@ fun Route.pilotRoutes(service: PilotService) {
             call.respond(HttpStatusCode.BadRequest, mapOf("message" to "Supply projectId once as a positive integer."))
             return@get
         }
-        call.respond(service.status(projectId))
+        val levels = call.request.queryParameters.getAll("trace")
+        val level = if (levels == null) PilotTraceLevel.COMPACT else PilotTraceLevel.entries.singleOrNull {
+            it.name == levels.singleOrNull()
+        }
+        if (level == null) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("message" to "Supply trace once: COMPACT, DECISION or DIAGNOSTIC."))
+            return@get
+        }
+        call.respond(service.status(projectId, level))
     }
     get("/api/pilot/intake") {
         val scope = call.request.queryParameters.getAll("conversationId")

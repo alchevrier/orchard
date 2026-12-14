@@ -1,6 +1,9 @@
 package com.orchard.backend.workspace
 
 import com.orchard.backend.agent.GradleScaffoldCompileEvidence
+import com.orchard.backend.agent.GradleCapabilityReceipt
+import com.orchard.backend.agent.capabilityMethodHash
+import com.orchard.backend.agent.capabilityRuntime
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -46,6 +49,32 @@ interface GreenfieldBuildReceiptStore {
 }
 
 class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptStore {
+    private val inspectionPath = directory.resolve("gradle-capabilities.jsonl")
+    private val inspections = loadRecoverableJsonl(inspectionPath, "gradle-capabilities") { line, _ ->
+        val record = Json.decodeFromString<InspectionRecord>(line)
+        require(record.hash == record.receipt.hash) { "Invalid Gradle inspection hash." }
+        record.receipt
+    }.toMutableList()
+
+    @Serializable
+    private data class InspectionRecord(val receipt: GradleCapabilityReceipt, val hash: String)
+
+    @Synchronized
+    internal fun inspection(buildHash: String): GradleCapabilityReceipt? = inspections.lastOrNull {
+        it.buildHash == buildHash && it.methodHash == capabilityMethodHash && it.runtime == capabilityRuntime
+    }
+
+    private val inspectionLock = Any()
+
+    internal fun inspect(buildHash: String, probe: () -> GradleCapabilityReceipt): GradleCapabilityReceipt = synchronized(inspectionLock) {
+        inspection(buildHash)?.let { return it }
+        val receipt = probe()
+        require(receipt.buildHash == buildHash)
+        appendLine(inspectionPath, Json.encodeToString(InspectionRecord(receipt, receipt.hash)))
+        synchronized(this) { inspections += receipt }
+        receipt
+    }
+
     private val path = directory.resolve("greenfield-build-receipts.jsonl")
     private val records = loadRecoverableJsonl(path, "greenfield-build-receipts") { line, _ ->
         val record = Json.decodeFromString<GreenfieldBuildReceipt>(line)
@@ -61,13 +90,17 @@ class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptS
     @Synchronized
     override fun append(receipt: GreenfieldBuildReceipt) {
         require(records.none { it.commandId == receipt.commandId }) { "Build command already has a receipt." }
+        appendLine(path, Json.encodeToString(receipt))
+        records += receipt
+    }
+
+    private fun appendLine(path: Path, line: String) {
         Files.createDirectories(path.parent)
         FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE).use { channel ->
-            val bytes = ByteBuffer.wrap((Json.encodeToString(receipt) + "\n").encodeToByteArray())
+            val bytes = ByteBuffer.wrap((line + "\n").encodeToByteArray())
             while (bytes.hasRemaining()) channel.write(bytes)
             channel.force(true)
         }
-        records += receipt
     }
 }
 

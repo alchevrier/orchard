@@ -63,7 +63,7 @@ enum class ModelOutputContract {
             JSON_OBJECT -> "json-object-v1"
             GENESIS_PROPOSAL -> "genesis-proposal-v2"
             GREENFIELD_BUILD -> "greenfield-build-files-v1"
-            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v2"
+            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v3"
             REPOSITORY_ANALYSIS_CANDIDATE -> "repository-analysis-candidate-v4"
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH -> "bounded-coding-tool-batch-v1"
             BOUNDED_LITERAL_REPLACEMENTS -> "bounded-literal-replacements-v1"
@@ -73,7 +73,8 @@ enum class ModelOutputContract {
         get() = when (this) {
             REPOSITORY_ANALYSIS_CANDIDATE -> mapOf("evidence" to 3, "reuse" to 2, "preservedInvariants" to 2, "nonGoals" to 2, "sourcePaths" to 12)
             GREENFIELD_BUILD -> mapOf("files" to com.orchard.backend.conversation.MAX_GREENFIELD_BUILD_FILES)
-            GREENFIELD_FILE_PLAN -> mapOf("files" to com.orchard.backend.workspace.MAX_GREENFIELD_FILES)
+            GREENFIELD_FILE_PLAN -> mapOf("files" to com.orchard.backend.workspace.MAX_GREENFIELD_FILES,
+                "compilePackages" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES)
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH, BOUNDED_LITERAL_REPLACEMENTS -> mapOf("operations" to 12)
             JSON_OBJECT, GENESIS_PROPOSAL -> emptyMap()
         }
@@ -118,6 +119,24 @@ enum class ModelOutputContract {
         val evidence = properties.getValue("evidence").jsonObject
         properties["evidence"] = pinnedEvidenceArraySchema(evidence, outputDomain.evidenceHashes)
         return JsonObject(schema + ("properties" to JsonObject(properties)))
+    }
+
+    internal fun filePlanSchema(packages: List<String>?): JsonObject {
+        require(this == GREENFIELD_FILE_PLAN)
+        val schema = requireNotNull(structuredSchema)
+        if (packages == null) return schema
+        val properties = schema.getValue("properties").jsonObject
+        val files = properties.getValue("files").jsonObject
+        val item = files.getValue("items").jsonObject
+        val fields = item.getValue("properties").jsonObject
+        val available = fields.getValue("compilePackages").jsonObject
+        val constrained = if (packages.isEmpty()) JsonObject(available + ("maxItems" to JsonPrimitive(0))) else {
+            val names = available.getValue("items").jsonObject
+            JsonObject(available + ("items" to JsonObject(names + ("enum" to JsonArray(packages.map(::JsonPrimitive))))))
+        }
+        val file = JsonObject(item + ("properties" to JsonObject(fields + ("compilePackages" to constrained))) +
+            ("required" to JsonArray(fields.keys.map(::JsonPrimitive))))
+        return JsonObject(schema + ("properties" to JsonObject(properties + ("files" to JsonObject(files + ("items" to file))))))
     }
 
     internal fun greenfieldBuildSchema(
@@ -267,12 +286,13 @@ private fun serializedOutputSchema(descriptor: SerialDescriptor, arrayLimits: Ma
             put("properties", buildJsonObject {
                 for (index in 0 until descriptor.elementsCount) {
                     val name = descriptor.getElementName(index)
-                    val property = serializedOutputSchema(descriptor.getElementDescriptor(index))
+                    val nestedLimits = if (name == "files" && "compilePackages" in arrayLimits) arrayLimits else emptyMap()
+                    val property = serializedOutputSchema(descriptor.getElementDescriptor(index), nestedLimits)
                     put(name, arrayLimits[name]?.let { JsonObject(property + ("maxItems" to JsonPrimitive(it))) } ?: property)
                 }
             })
         }
-        StructureKind.LIST -> put("items", serializedOutputSchema(descriptor.getElementDescriptor(0)))
+        StructureKind.LIST -> put("items", serializedOutputSchema(descriptor.getElementDescriptor(0), arrayLimits))
         else -> Unit
     }
 }

@@ -11,6 +11,8 @@ import com.orchard.backend.agent.CodingWorkerResult
 import com.orchard.backend.agent.CodingWorkerService
 import com.orchard.backend.agent.CodingWorkerTickStatus
 import com.orchard.backend.agent.CodingWorkspaceGateway
+import com.orchard.backend.agent.CompileInspectionRequest
+import com.orchard.backend.pilot.PilotTraceLevel
 import com.orchard.backend.agent.DefinitionIntelligenceService
 import com.orchard.backend.agent.GenesisIntelligenceService
 import com.orchard.backend.agent.GenesisProposalOutput
@@ -24,6 +26,7 @@ import com.orchard.backend.agent.VerificationCommand
 import com.orchard.backend.agent.VerificationObservation
 import com.orchard.backend.agent.codingWorkerClaimHash
 import com.orchard.backend.agent.codingWorkerResultHash
+import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.analysis.FileRepositoryIntelligenceGraphStore
 import com.orchard.backend.analysis.FileRepositoryIntelligenceLifecycleStore
 import com.orchard.backend.analysis.RepositoryAnalysisService
@@ -233,8 +236,43 @@ class ProjectSetupWorkflowTest {
 
     @Test
     fun `ordinary greenfield retry replaces failed check attention and reads the rejected revision`() = runTest {
-        Fixture(graphAdmission = true).use { fixture ->
-            repeat(8) { fixture.advance() }
+        ordinaryRetry(null)
+    }
+
+    @Test
+    fun `ordinary greenfield retry stops on the same unavailable package across revisions`() = runTest {
+        ordinaryRetry("example.persistence")
+    }
+
+    @Test
+    fun `ordinary greenfield retry does not merge different missing packages`() = runTest {
+        ordinaryRetry("example.other")
+    }
+
+    @Test
+    fun `ordinary greenfield retry on a legacy scaffold can inspect once without a coding dispatch`() = runTest {
+        ordinaryRetry("example.persistence", legacy = true)
+    }
+
+    @Test
+    fun `ordinary greenfield retry refuses an unsupported planner alternative without another dispatch`() = runTest {
+        ordinaryRetry("example.persistence", legacy = true, invalidAlternative = true)
+    }
+
+    private suspend fun ordinaryRetry(secondPackage: String?, legacy: Boolean = false, invalidAlternative: Boolean = false) {
+        Fixture(graphAdmission = true, buildReadiness = legacy).use { fixture ->
+            repeat(7) { fixture.advance() }
+            if (legacy) {
+                val prepared = fixture.admit(fixture.proposeBuild("plugins { java }\n"))
+                assertEquals(ConversationOperationStatus.RECORDED, prepared.status, prepared.diagnostic)
+                fixture.model.initialFiles = fixture.model.initialFiles.filterNot { it.path == "build.gradle.kts" }
+            }
+            fixture.advance()
+            if (legacy) {
+                // Recreate a pre-inspection workspace: the original scaffold receipt and plan remain intact.
+                Files.delete(fixture.directory.resolve("gradle-capabilities.jsonl"))
+                fixture.reload()
+            }
             val run = fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.single()
             val intelligence = RepositoryIntelligenceService(fixture.workspace, fixture.importer)
             assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.ensure(run.runId).status)
@@ -245,8 +283,15 @@ class ProjectSetupWorkflowTest {
             val prompts = mutableListOf<String>()
             val source = "src/main/java/example/Service.java"
             val gateway = object : CodingWorkspaceGateway by LocalCodingWorkspaceGateway() {
-                override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String) =
-                    VerificationObservation(evidenceCommand, 1, "a".repeat(64), "$source:1: error: missing dependency")
+                override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String): VerificationObservation {
+                    if ("--init-script" in command.arguments) {
+                        return LocalCodingWorkspaceGateway().executeVerification(workspacePath, command, evidenceCommand)
+                    }
+                    val pkg = if (prompts.size == 1) "example.persistence" else secondPackage
+                    val message = if (secondPackage == null) "missing dependency" else "package $pkg does not exist"
+                    return VerificationObservation(evidenceCommand, 1, prompts.size.toString().repeat(64),
+                        "$workspacePath/$source:${prompts.size}: error: $message")
+                }
             }
             val coder = object : ModelProvider by fixture.model {
                 override fun bindingProfile() = fixture.model.bindingProfile().copy(model = "gpt-oss:120b", configuration = mapOf(
@@ -256,12 +301,14 @@ class ProjectSetupWorkflowTest {
                     prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>,
                 ): ModelGeneration {
                     prompts += prompt
-                    if (prompts.size > 1) return ModelGeneration("{}", 100, 50)
+                    if (legacy && prompts.size == 3) return ModelGeneration("{}", 100, 50)
+                    if (prompts.size > 1 && secondPackage == null) return ModelGeneration("{}", 100, 50)
                     val files = fixture.model.initialFiles.map {
                         BoundedCodingToolOperation(if (it.action == GreenfieldFileAction.MODIFY) "REWRITE_FILE" else "CREATE_FILE",
-                            it.path, content = if (it.path == "build.gradle.kts") "plugins { java }\n" else "// rejected source at ${it.path}\n")
+                            it.path, content = if (it.path == "build.gradle.kts") "plugins { java }\n" else "// rejected source at ${it.path} ${prompts.size}\n")
                     }
-                    return ModelGeneration(Json.encodeToString(BoundedCodingToolBatch("Implement slice", plan.baseRevision, files)), 100, 50)
+                    val current = codingEnvelope(prompt).getValue("currentRevision").jsonPrimitive.content
+                    return ModelGeneration(Json.encodeToString(BoundedCodingToolBatch("Implement slice", current, files)), 100, 50)
                 }
             }
             val worker = CodingWorkerService(fixture.workspace, listOf(coder), workerStore = executions,
@@ -271,6 +318,130 @@ class ProjectSetupWorkflowTest {
             val revision = requireNotNull(failed.execution?.result?.revision)
             assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.ensure(run.runId).status)
             val retry = worker.tick(run.runId)
+            if (secondPackage != null) {
+                assertEquals(CodingWorkerTickStatus.VERIFICATION_FAILED, retry.status, retry.diagnostic)
+                assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.ensure(run.runId).status)
+                val pilot = PilotService(fixture.workspace, analysis, operationMode = OrchardOperationMode.PILOTED, codingWorker = worker)
+                val status = pilot.status()
+                if (secondPackage == "example.other") {
+                    assertNull(status.compileReview)
+                    assertEquals("retry-coding-worker", status.authorizedActions.single().id)
+                    return
+                }
+                val review = assertNotNull(status.compileReview)
+                assertEquals(plan.hash, review.executionPlanHash)
+                assertEquals(source, review.path)
+                assertEquals(listOf(revision, retry.execution?.result?.revision), review.failedChecks.map { it.revision })
+                assertNull(status.compileTrace)
+                val decision = pilot.status(trace = PilotTraceLevel.DECISION)
+                val detailed = pilot.status(trace = PilotTraceLevel.DIAGNOSTIC)
+                assertEquals(status.scorecard, detailed.scorecard)
+                assertEquals(status.authorizedActions, detailed.authorizedActions)
+                assertEquals(status.disallowedActions, decision.disallowedActions)
+                assertTrue(assertNotNull(decision.compileTrace).attempts.all { it.promptHash == null })
+                val traces = assertNotNull(detailed.compileTrace).attempts
+                assertEquals(review.failedChecks.map { it.evidenceId }, traces.map { it.evidenceId })
+                assertTrue(traces.all { it.promptHash != null && it.inputTokens != null })
+                assertTrue(Json.encodeToString(status).length < Json.encodeToString(decision).length)
+                assertTrue(Json.encodeToString(decision).length < Json.encodeToString(detailed).length)
+                if (legacy) {
+                    assertEquals("ACTION_REQUIRED", status.state)
+                    assertEquals("inspect-compile-classpath", status.authorizedActions.single().id)
+                    assertNull(worker.inspectCompileCapability(run.runId, CompileInspectionRequest("stale")))
+                    val request = CompileInspectionRequest(assertNotNull(review.inspectionBasis))
+                    val inspected = assertNotNull(worker.inspectCompileCapability(run.runId, request))
+                    assertEquals("CONTRADICTED", inspected.packageDecision)
+                    assertEquals(inspected, worker.inspectCompileCapability(run.runId, request))
+                    val reservation = assertNotNull(run.context.workspaceReservation)
+                    val failedRevision = inspected.failedChecks.last().revision
+                    gateway.restoreTree(reservation.path, failedRevision, reservation.baseRevision, run.runId)
+                    assertTrue(fixture.workspace.compileSourceCurrent(run.runId, reservation, failedRevision))
+                    assertTrue(!fixture.workspace.compileSourceCurrent(run.runId, reservation, revision))
+                    assertEquals("REPLAN", pilot.status().scorecard?.recovery)
+                    val propose = pilot.status().authorizedActions.single()
+                    assertEquals("propose-compile-successor", propose.id)
+                    val basis = propose.requestBody.getValue("basis").jsonPrimitive.content
+                    fixture.model.initialFiles = fixture.model.initialFiles.filter { it.path == source }.map {
+                        it.copy(purpose = "Use the supported storage interface for content lookup.",
+                            compilePackages = if (invalidAlternative) listOf("example.other") else emptyList())
+                    }
+                    val planner = DefinitionIntelligenceService(fixture.workspace, fixture.model)
+                    assertNull(worker.proposeCompileSuccessor(run.runId, "stale", planner))
+                    val result = assertNotNull(worker.proposeCompileSuccessor(run.runId, basis, planner))
+                    if (invalidAlternative) {
+                        assertEquals("INVALID_OUTPUT", result.status.name)
+                        val blocked = pilot.status()
+                        assertEquals("UNAVAILABLE_PACKAGE", blocked.compileReview?.plannerRejection)
+                        assertEquals("OWNER_REVIEW", blocked.scorecard?.recovery)
+                        assertTrue(blocked.authorizedActions.isEmpty())
+                        assertNull(worker.proposeCompileSuccessor(run.runId, basis, planner))
+                        assertEquals(2, prompts.size)
+                        return
+                    }
+                    assertEquals("CREATED", result.status.name, result.diagnostic)
+                    assertNull(worker.proposeCompileSuccessor(run.runId, basis, planner))
+                    val proposal = result.snapshot.definitionProposals.single { it.proposal.content.successorOfRunId == run.runId }.proposal
+                    val revised = proposal.content.definition
+                    assertEquals(run.workDefinition?.definition?.acceptanceCriteria, revised.acceptanceCriteria)
+                    val link = assertNotNull(revised.greenfieldDelivery?.successor)
+                    val context = assertNotNull(fixture.workspace.compileSuccessorContext(proposal.workItemId, link))
+                    val test = GreenfieldFileOperation("src/integrationTest/java/example/ContentIT.java",
+                        GreenfieldFileAction.CREATE, "Verify the lookup end to end.")
+                    val prior = assertNotNull(context.definition.greenfieldDelivery)
+                    val unwired = context.copy(definition = context.definition.copy(greenfieldDelivery = prior.copy(files = prior.files + test)))
+                    val moved = unwired.successorFiles(fixture.model.initialFiles)
+                    assertEquals(test.copy(path = "src/test/java/example/ContentIT.java"), moved.last())
+                    val corrected = assertNotNull(unwired.definitionFor(moved).greenfieldDelivery)
+                    assertNull(unwired.diagnostic(corrected))
+                    assertNotNull(unwired.diagnostic(corrected.copy(files = moved.dropLast(1))))
+                    assertNotNull(unwired.diagnostic(corrected.copy(files = moved.dropLast(1) + moved.last().copy(purpose = "Skip integration."))))
+                    assertNotNull(unwired.diagnostic(corrected.copy(files = moved.dropLast(1) + moved.last().copy(path = "src/test/java/example/Other.java"))))
+                    assertEquals("accept-compile-successor", pilot.status().authorizedActions.single().id)
+                    assertEquals("INVALID_DEFINITION", fixture.workspace.acceptDefinitionProposal(proposal.proposalId,
+                        expectedProposalHash = "stale").status.name)
+                    val accepted = fixture.workspace.acceptDefinitionProposal(proposal.proposalId, expectedProposalHash = proposal.hash)
+                    assertEquals("RECORDED", accepted.status.name)
+                    val designAction = pilot.status().authorizedActions.single()
+                    assertEquals("prepare-compile-design", designAction.id)
+                    val design = fixture.workspace.recordDesignCandidate(Json.decodeFromString<com.orchard.backend.workspace.DesignSubmission>(
+                        designAction.requestBody.toString(),
+                    ))
+                    assertEquals("admit-compile-design", pilot.status().authorizedActions.single().id)
+                    fixture.workspace.admitDesign(assertNotNull(design.design).designId)
+                    assertEquals("start-compile-successor", pilot.status().authorizedActions.single().id)
+                    val started = fixture.workspace.startWorkflow(proposal.workItemId)
+                    val successor = started.snapshot.workflowRuns.singleOrNull { it.runId != run.runId }
+                    assertNotNull(successor, started.status.name)
+                    assertEquals("ISOLATED", successor.context.workspaceReservation?.mode)
+                    assertEquals(RepositoryIntelligenceRunEnsureStatus.READY, intelligence.ensure(successor.runId).status)
+                    val compiled = analysis.tick(successor.runId)
+                    assertEquals(RepositoryAnalysisTickStatus.PLAN_CREATED, compiled.status, compiled.diagnostic)
+                    assertEquals(fixture.model.initialFiles.single().purpose, compiled.plan?.content?.operations?.single { it.path == source }?.instruction)
+                    assertEquals(successor.runId, pilot.status().currentRun?.runId)
+                    assertTrue(run.runId !in worker.eligibleRunIds())
+                    assertEquals(2, prompts.size)
+                    val next = worker.tick(successor.runId)
+                    assertEquals(CodingWorkerTickStatus.INVALID_PROPOSAL, next.status, next.diagnostic)
+                    val refreshed = codingEnvelope(prompts.last())
+                    assertEquals("2", refreshed.getValue("persistence").jsonObject.getValue("attemptsUsed").jsonPrimitive.content)
+                    assertTrue("compileCapabilities" in refreshed.getValue("attention").jsonObject.getValue("frame").jsonObject)
+                    assertTrue(fixture.model.initialFiles.single().purpose in prompts.last())
+                    assertTrue("Implement the content lookup." !in prompts.last())
+                    return
+                }
+                val after = pilot.status()
+                assertEquals("BLOCKED", after.state)
+                assertTrue(after.authorizedActions.isEmpty())
+                assertTrue(run.runId !in worker.eligibleRunIds())
+                val before = worker.attempts()
+                val stopped = worker.tick(run.runId)
+                assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, stopped.status)
+                assertEquals(after.currentOperation?.diagnostic, stopped.diagnostic)
+                assertEquals(before, worker.attempts())
+                assertEquals(after.compileReview, pilot.status().compileReview)
+                assertEquals(2, prompts.size)
+                return
+            }
             assertEquals(CodingWorkerTickStatus.INVALID_PROPOSAL, retry.status, retry.diagnostic)
             val refreshed = codingEnvelope(prompts.last())
             val diagnostic = refreshed.getValue("priorRejectedCodingDiagnostic").jsonPrimitive.content
@@ -756,6 +927,7 @@ class ProjectSetupWorkflowTest {
 
             val pending = fixture.proposeBuild("""
                 plugins { java }
+                dependencies { implementation(files("gradle/wrapper/gradle-wrapper.jar")) }
                 tasks.compileJava { options.release.set(17) }
             """.trimIndent())
             val build = assertNotNull(fixture.model.lastBuildInstructions?.frame?.activeBuild)
@@ -775,6 +947,26 @@ class ProjectSetupWorkflowTest {
             assertEquals(listOf(":test"), testDiscovery.observedTaskPaths)
             assertTrue(testDiscovery.command.startsWith("./gradlew test --no-daemon "))
             assertTrue("--dry-run" in testDiscovery.command)
+            val inspection = fixture.workspace.inspectGradle(receipt, gateway)
+            assertEquals(17, inspection.observed.release)
+            assertEquals(approvedJavaLtsMajor, inspection.observed.compilerMajor)
+            assertEquals(CapabilityDecision.SUPPORTED, inspection.packageDecision("org.gradle.wrapper"))
+            assertEquals(CapabilityDecision.CONTRADICTED, inspection.packageDecision("example.persistence"))
+            assertNull(inspection.sourceDiagnostic("src/test/java/example/ServiceTest.java"))
+            assertNotNull(inspection.sourceDiagnostic("src/integrationTest/java/example/ServiceIT.java"))
+            fixture.reload()
+            val noProbe = object : CodingWorkspaceGateway by gateway {
+                override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String) =
+                    error("Applicable inspection must survive restart.")
+            }
+            assertEquals(inspection, fixture.workspace.inspectGradle(receipt, noProbe))
+            val planning = assertNotNull(fixture.workspace.greenfieldPlanningContext(assertNotNull(fixture.state().workItemId)))
+            val file = GreenfieldFileOperation("src/main/java/example/Service.java", GreenfieldFileAction.CREATE, "Implement service")
+            fun validate(pkg: String) = planning.diagnostic(assertNotNull(planning.definitionFor(
+                listOf(file.copy(compilePackages = listOf(pkg))),
+            ).greenfieldDelivery))
+            assertNull(validate("org.gradle.wrapper"))
+            assertTrue("lacks example.persistence" in assertNotNull(validate("example.persistence")))
             assertTrue(receipt.checkoutVerified)
             assertEquals(receipt.candidateRevision, gateway.currentRevision(path))
             assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
@@ -1954,7 +2146,7 @@ class ProjectSetupWorkflowTest {
             }
             filePlanCalls++
             return ModelGeneration(Json.encodeToString(GreenfieldFilePlanOutput(initialFiles.map {
-                GreenfieldFileIntent(it.path, it.purpose)
+                GreenfieldFileIntent(it.path, it.purpose, it.compilePackages)
             })), 64, 64)
         }
         override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {

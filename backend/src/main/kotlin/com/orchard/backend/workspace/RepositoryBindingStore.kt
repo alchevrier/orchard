@@ -199,6 +199,19 @@ class FileRepositoryBindingStore(private val directory: Path) : RepositoryBindin
         return head.exitCode == 0 && head.output == revision && status.exitCode == 0 && status.output.isBlank()
     }
 
+    internal fun matchesFailedOrRestoredCheckout(reservation: DispatchWorkspaceReservation, failed: String, runId: Long): Boolean {
+        val root = Path.of(reservation.path)
+        val head = runGit(root, "log", "-1", "--format=%H%n%P%n%s")
+        if (head.exitCode != 0) return false
+        val parts = head.output.lines()
+        val revision = parts.first()
+        if (revision != failed) {
+            if (parts.getOrNull(1) != failed || parts.getOrNull(2) != "Restore failed candidate chain for run $runId") return false
+            if (runGit(root, "diff", "--quiet", reservation.baseRevision, revision, "--").exitCode != 0) return false
+        }
+        return checkoutMatches(reservation.path, revision)
+    }
+
     private fun reserveNamedWorkspace(
         projectId: Int,
         owner: String,

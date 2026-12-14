@@ -5,8 +5,13 @@ import com.orchard.backend.agent.gradleApiLinkageFailure
 import com.orchard.backend.agent.isUnresolvedFileTreeIsNotEmpty
 import com.orchard.backend.agent.kotlinScriptSyntaxError
 import com.orchard.backend.agent.locateGradleScriptErrors
+import com.orchard.backend.attention.CapabilityDecision
+import com.orchard.backend.attention.CapabilityObservation
+import com.orchard.backend.attention.CapabilityQuestion
 import com.orchard.backend.attention.GreenfieldBuildAttentionFrame
+import com.orchard.backend.attention.ProbeProposal
 import com.orchard.backend.attention.activeJavaCompilerMajor
+import com.orchard.backend.attention.evaluate
 import com.orchard.backend.workspace.stagedPlanHash
 import com.orchard.backend.workspace.GreenfieldBuildReceipt
 import com.orchard.backend.workspace.GreenfieldBuildBasis
@@ -26,6 +31,12 @@ internal enum class GreenfieldBuildFeedbackKind(val priorAttempts: Int, val appr
 }
 
 enum class GreenfieldBuildHypothesisOutcome { SUPPORTED, REFUTED, UNKNOWN }
+
+private fun CapabilityDecision.toBuildOutcome() = when (this) {
+    CapabilityDecision.SUPPORTED -> GreenfieldBuildHypothesisOutcome.SUPPORTED
+    CapabilityDecision.CONTRADICTED -> GreenfieldBuildHypothesisOutcome.REFUTED
+    CapabilityDecision.UNRESOLVED -> GreenfieldBuildHypothesisOutcome.UNKNOWN
+}
 
 @Serializable
 sealed class GreenfieldBuildHypothesisObservation {
@@ -80,13 +91,15 @@ internal fun testGreenfieldBuildHypothesis(
     require(request.check in frame.activeBuild.hypothesisChecks && request.validationError() == null)
     return when (request) {
         is GreenfieldBuildResponse.TestHypothesis -> {
+            val probe = ProbeProposal(
+                CapabilityQuestion(frame.activeBuild.claimId, "compiler-major", "orchard-jvm", request.activeCompilerMajor),
+                "system-java-compiler-v1", mapOf("runtime" to Runtime.version().toString()),
+            )
             val observed = activeJavaCompilerMajor()
-            val outcome = when (observed) {
-                null -> GreenfieldBuildHypothesisOutcome.UNKNOWN
-                request.activeCompilerMajor -> GreenfieldBuildHypothesisOutcome.SUPPORTED
-                else -> GreenfieldBuildHypothesisOutcome.REFUTED
-            }
-            GreenfieldBuildHypothesisObservation.ActiveCompiler(frame.hash, request.activeCompilerMajor, observed, outcome)
+            val evidence = CapabilityObservation(probe, "ToolProvider.getSystemJavaCompiler", observed)
+            GreenfieldBuildHypothesisObservation.ActiveCompiler(
+                frame.hash, request.activeCompilerMajor, observed, probe.evaluate(evidence).toBuildOutcome(),
+            )
         }
         is GreenfieldBuildResponse.CheckGradlePluginCompatibility -> checkGradlePluginCompatibility(frame, request)
     }
@@ -99,6 +112,11 @@ private fun checkGradlePluginCompatibility(
     val build = frame.activeBuild
     val gradleVersion = requireNotNull(build.failedEvidence?.gradleCompileEvidence).gradleVersion
     val approvedJdk = requireNotNull(build.javaPrerequisite).approvedLtsMajor
+    val probe = ProbeProposal(
+        CapabilityQuestion(build.claimId, "plugin-compatible", request.pluginId, expected = true),
+        "gradle-plugin-conflicts-v1",
+        mapOf("gradle" to gradleVersion, "jdk" to approvedJdk.toString(), "plugin" to request.pluginVersion),
+    )
     val documentedConflict = if (GRADLE_9_RELEASE.matches(gradleVersion)) {
         when (request.pluginId to request.pluginVersion) {
             "io.spring.dependency-management" to "1.1.4" ->
@@ -112,9 +130,10 @@ private fun checkGradlePluginCompatibility(
             else -> null
         }
     } else null
+    val evidence = documentedConflict?.let { CapabilityObservation(probe, it.second, measured = false) }
     return GreenfieldBuildHypothesisObservation.GradlePluginCompatibility(
         frame.hash, request.pluginId, request.pluginVersion, gradleVersion, approvedJdk,
-        if (documentedConflict == null) GreenfieldBuildHypothesisOutcome.UNKNOWN else GreenfieldBuildHypothesisOutcome.REFUTED,
+        probe.evaluate(evidence).toBuildOutcome(),
         documentedConflict?.first ?: "No checked compatibility rule covers this exact plugin and Gradle release. No build was run.",
         documentedConflict?.second,
     )

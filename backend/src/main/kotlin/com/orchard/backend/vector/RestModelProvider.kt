@@ -165,6 +165,11 @@ class CatalogModelProvider(
     override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_FILE_PLAN)
 
+    override suspend fun executeGreenfieldFilePlan(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, compilePackages: List<String>?,
+    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_FILE_PLAN,
+        nativeSchema = ModelOutputContract.GREENFIELD_FILE_PLAN.filePlanSchema(compilePackages))
+
     override suspend fun executeGreenfieldBuild(
         prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
         availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
@@ -656,6 +661,10 @@ class ModelProviderRegistry(
 
     override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         primary().executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens)
+
+    override suspend fun executeGreenfieldFilePlan(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, compilePackages: List<String>?,
+    ): ModelGeneration = primary().executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens, compilePackages)
 
     override suspend fun executeGreenfieldBuild(
         prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,

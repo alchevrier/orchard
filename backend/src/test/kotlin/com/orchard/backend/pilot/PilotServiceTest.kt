@@ -701,6 +701,9 @@ class PilotServiceTest {
         assertEquals(3, Json.decodeFromString<PilotStatus>(scoped.bodyAsText()).projectScopeId)
         assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/status?projectId=0").status)
         assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/status?projectId=3&projectId=4").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/status?trace=RAW").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/api/pilot/status?trace=COMPACT&trace=DECISION").status)
+        assertEquals(HttpStatusCode.OK, client.get("/api/pilot/status?projectId=3&trace=DIAGNOSTIC").status)
 
         assertEquals(HttpStatusCode.OK, atlasResponse.status)
         val atlas = Json.decodeFromString<List<PilotStateDomain>>(atlasResponse.bodyAsText())

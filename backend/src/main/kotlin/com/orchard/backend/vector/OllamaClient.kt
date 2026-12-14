@@ -41,6 +41,10 @@ interface ModelProvider : AutoCloseable {
     }
     suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens)
+    suspend fun executeGreenfieldFilePlan(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, compilePackages: List<String>?,
+    ): ModelGeneration = executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens)
+
     suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
     suspend fun executeGreenfieldBuild(

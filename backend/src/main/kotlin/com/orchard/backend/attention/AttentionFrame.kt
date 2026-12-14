@@ -93,6 +93,8 @@ data class AttentionFrame(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val failedCheck: AttentionAuthorityReference? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val compileCapabilities: AttentionAuthorityReference? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     val hash: String = "",
 )
 
@@ -228,6 +230,7 @@ fun compileCodingAttentionFrame(
     scopeKinds: Map<Int, AttentionScopeKind>,
     projectPurpose: ProjectGenesisRevision? = null,
     failedCheck: EvidenceRecord? = null,
+    compileCapabilities: AttentionAuthorityReference? = null,
 ): AttentionFrame {
     require(projectPurpose == null || projectPurpose.admitted) { "Attention project purpose must be admitted." }
     val activeOrders = workPackage.operations.operations.map { it.order }.distinct().sorted()
@@ -331,6 +334,7 @@ fun compileCodingAttentionFrame(
         checks = workPackage.checks.distinctBy { it.checkId },
         escalationConditions = workPackage.escalationConditions.distinct().sorted(),
         failedCheck = failedCheck?.toAttentionReference(),
+        compileCapabilities = compileCapabilities,
     )
     return draft.copy(hash = attentionFrameHash(draft))
 }
@@ -346,8 +350,10 @@ fun verifyCodingAttentionFrame(
     workPackage: ExecutableWorkPackage,
     projectPurpose: ProjectGenesisRevision? = null,
     failedCheck: EvidenceRecord? = null,
+    compileCapabilities: AttentionAuthorityReference? = null,
 ): AttentionAdequacyReport {
     val diagnostics = buildList {
+        if (frame.compileCapabilities != compileCapabilities) add("Attention does not match the current compile capabilities.")
         if (frame.failedCheck != failedCheck?.toAttentionReference()) add("Attention does not match the current failed check.")
         if (frame.formatVersion != ATTENTION_FRAME_VERSION) add("Unsupported attention-frame version ${frame.formatVersion}.")
         if (frame.executionPlanId != plan.planId || frame.executionPlanHash != plan.hash) {

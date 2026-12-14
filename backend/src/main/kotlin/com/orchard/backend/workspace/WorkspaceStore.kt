@@ -1,6 +1,10 @@
 package com.orchard.backend.workspace
 
 import com.orchard.backend.api.DocumentIntent
+import com.orchard.backend.agent.CodingWorkspaceGateway
+import com.orchard.backend.agent.GradleCapabilityReceipt
+import com.orchard.backend.agent.inspectRootGradle
+import com.orchard.backend.agent.supportsRootInspection
 import java.io.IOException
 import java.nio.file.FileSystems
 import kotlinx.serialization.Serializable
@@ -799,6 +803,28 @@ class WorkspaceStore(
 
     internal val requiresGreenfieldBuild: Boolean get() = greenfieldBuildReceipts != null
 
+    internal fun rootInspectionBuild(projectId: Int, basis: GreenfieldDeliveryBasis): GreenfieldBuildReceipt? =
+        greenfieldBuildReceipts?.load()?.lastOrNull {
+            it.projectId == projectId && it.dispatchId == basis.dispatchId && it.genesisHash == basis.genesisHash
+        }?.takeIf {
+            it.candidateRevision == basis.repositoryRevision && it.hash == basis.buildReceiptHash && it.supportsRootInspection()
+        }
+
+    internal fun gradleInspection(buildHash: String) =
+        (greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)?.inspection(buildHash)
+
+    internal fun inspectGradle(build: GreenfieldBuildReceipt, gateway: CodingWorkspaceGateway): GradleCapabilityReceipt {
+        val store = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
+        val checkout = requireNotNull(verifiedGreenfieldBuildWorkspace(build)) { "The verified scaffold checkout is unavailable." }
+        fun current(): Boolean {
+            val head = repositoryBindings.resolveHead(build.projectId)
+            return head?.clean == true && head.commitHash == build.candidateRevision &&
+                verifiedGreenfieldBuildWorkspace(build) == checkout
+        }
+        require(current()) { "The promoted scaffold changed before inspection." }
+        return store.inspect(build.hash) { gateway.inspectRootGradle(checkout, build, ::current) }
+    }
+
     private fun greenfieldScaffoldBasis(workItemId: Int, priorHash: String? = null): GreenfieldBuildBasis? {
         val project = committedEntity(workItemId)?.let(::projectFor) ?: return null
         if (project.id in projectArchives) return null
@@ -817,16 +843,89 @@ class WorkspaceStore(
         return GreenfieldBuildBasis(GreenfieldPlanningContext(
             GreenfieldDeliveryBasis(dispatch.dispatchId, genesis.hash, definition.hash, head.commitHash, verified?.hash),
             definition.definition, genesis, head, tracked,
+            inspection = verified?.let { gradleInspection(it.hash) },
         ), receipts)
     }
 
     private fun greenfieldPlanDiagnostic(workItemId: Int, definition: WorkDefinitionSubmission): String? {
         val plan = definition.greenfieldDelivery ?: return null
-        val context = greenfieldPlanningContext(workItemId)
+        val context = (if (plan.successor != null) compileSuccessorContext(workItemId, plan.successor)
+            else greenfieldPlanningContext(workItemId))
             ?: return "Initial file planning requires the pending first slice and its clean, bound scaffold."
         return context.diagnostic(plan) ?: if (definition != context.definitionFor(plan.files)) {
             "The initial file plan may not change admitted behavior, checks, scope, or scaffold evidence."
         } else null
+    }
+
+    private fun CompileSuccessor.marker() = "compileSuccessor=$sourceRunId:${stagedPlanHash(Json.encodeToString(this))}\n"
+
+    internal fun compileSourceCurrent(runId: Long, reservation: DispatchWorkspaceReservation, failed: String): Boolean =
+        (repositoryBindings as? FileRepositoryBindingStore)?.matchesFailedOrRestoredCheckout(reservation, failed, runId) == true
+
+    @Synchronized
+    internal fun compilePlanningExecution(link: CompileSuccessor): ModelExecutionObservation? {
+        val item = entities.take(committedEntityCount).firstOrNull { it.content.startsWith(link.marker()) } ?: return null
+        return modelExecutions(item.id).firstOrNull()
+    }
+
+    @Synchronized
+    internal fun compileSuccessorContext(workItemId: Int, link: CompileSuccessor): GreenfieldPlanningContext? {
+        val run = workflowRuns.singleOrNull { it.runId == link.sourceRunId } ?: return null
+        val item = committedEntity(workItemId, ENTITY_BUG) ?: return null
+        if (!item.content.startsWith(link.marker()) || item.parentId != run.context.storyId ||
+            runState(run.runId) != RUN_STATE_EVIDENCE_BLOCKED || run.context.projectId in projectArchives
+        ) return null
+        val source = run.workDefinition?.takeIf { it.hash == link.sourceDefinitionHash }?.definition ?: return null
+        val delivery = source.greenfieldDelivery?.takeIf { it.successor == null } ?: return null
+        val checks = eventsFor(run.runId).mapNotNull { it.evidence }.filter { it.kind == "BUILD" }.takeLast(2)
+        if (checks.size != 2 || checks.map { it.evidenceId } != link.failedChecks || checks.any { it.passed }) return null
+        val retained = run.context.workspaceReservation ?: return null
+        if (eventsFor(run.runId).lastOrNull()?.evidence != checks.last() ||
+            !compileSourceCurrent(run.runId, retained, checks.last().revision)
+        ) return null
+        val genesis = currentProjectGenesis(run.context.projectId)?.takeIf { it.admitted && it.hash == delivery.basis.genesisHash }
+            ?: return null
+        val build = rootInspectionBuild(run.context.projectId, delivery.basis) ?: return null
+        val inspection = gradleInspection(build.hash)?.takeIf { it.hash == link.inspectionHash } ?: return null
+        val head = repositoryBindings.resolveHead(run.context.projectId)?.takeIf {
+            it.clean && it.remote.isEmpty() && it.commitHash == delivery.basis.repositoryRevision
+        } ?: return null
+        return GreenfieldPlanningContext(delivery.basis, source.copy(
+            reproduction = source.reproduction.ifBlank { "Build checks ${link.failedChecks} on run ${run.runId} failed to resolve ${link.missingPackage}." },
+            regressionCriterion = source.regressionCriterion.ifBlank { source.requiredBehavior },
+        ), genesis, head, repositoryBindings.trackedPaths(head) ?: return null, inspection, link)
+    }
+
+    @Synchronized
+    internal fun prepareCompileSuccessor(link: CompileSuccessor): Int? {
+        val run = workflowRuns.singleOrNull { it.runId == link.sourceRunId } ?: return null
+        val item = committedEntity(run.context.workItemId, ENTITY_TASK) ?: return null
+        val story = committedEntity(item.parentId, ENTITY_STORY) ?: return null
+        if (collaborationEvents.any { it.proposal?.content?.successorOfRunId == run.runId }) return null
+        val id = successorItem(run, item, story, ENTITY_BUG, link.marker()) ?: return null
+        return id.takeIf { compileSuccessorContext(it, link) != null && modelExecutions(it).isEmpty() }
+    }
+
+    private fun successorItem(
+        run: WorkflowRun, workItem: WorkspaceEntity, story: WorkspaceEntity, type: Int, marker: String,
+    ): Int? {
+        entities.take(committedEntityCount).firstOrNull {
+            it.parentId == story.id && it.type == type && it.content.startsWith(marker)
+        }?.let { return it.id }
+        if (batchActive) return null
+        beginBatch()
+        try {
+            if (!applyIntent(DocumentIntent(
+                    actionTypeId = ACTION_CREATE, entityTypeId = type, boundWorkflowId = workItem.workflowId,
+                    projectId = run.context.projectId, epicId = story.parentId, storyId = story.id,
+                    title = workItem.title, content = marker + workItem.content,
+                ))) return null
+            val id = lastCreatedId
+            commitBatch()
+            return id
+        } finally {
+            if (batchActive) rollbackBatch()
+        }
     }
 
     @Synchronized
@@ -857,37 +956,16 @@ class WorkspaceStore(
         val frozenPlan = activeStagedPlan(story.id)?.stages?.flatMap { it.nodes }?.any { planNodeStarted(it.workItemId) } == true
         val successorType = if (workItem.type == ENTITY_TASK && frozenPlan) ENTITY_BUG else workItem.type
         val marker = "coordinateSuccessorOfRunId=$runId\n"
-        var successor = entities.take(committedEntityCount).singleOrNull { it.content.startsWith(marker) }
-        if (successor == null) {
-            if (batchActive) return collaborationFailure(DefinitionCollaborationStatus.INVALID_RECORD, "Finish the current workspace batch before preparing a successor.")
-            beginBatch()
-            try {
-                if (!applyIntent(DocumentIntent(
-                        actionTypeId = ACTION_CREATE,
-                        entityTypeId = successorType,
-                        boundWorkflowId = workItem.workflowId,
-                        projectId = run.context.projectId,
-                        epicId = story.parentId,
-                        storyId = story.id,
-                        title = workItem.title,
-                        content = marker + workItem.content,
-                    ))) {
-                    rollbackBatch()
-                    return collaborationFailure(DefinitionCollaborationStatus.INVALID_RECORD, "The successor work item could not be admitted.")
-                }
-                val successorId = lastCreatedId
-                commitBatch()
-                successor = committedEntity(successorId)
-            } catch (_: Exception) {
-                if (batchActive) rollbackBatch()
-                return collaborationFailure(DefinitionCollaborationStatus.STORAGE_UNAVAILABLE, "The successor work item could not be saved.")
-            }
-        }
+        val successorId = try {
+            successorItem(run, workItem, story, successorType, marker)
+        } catch (_: IOException) {
+            return collaborationFailure(DefinitionCollaborationStatus.STORAGE_UNAVAILABLE, "The successor work item could not be saved.")
+        } ?: return collaborationFailure(DefinitionCollaborationStatus.INVALID_RECORD, "The successor work item could not be admitted.")
         return recordDefinitionProposal(
-            requireNotNull(successor).id,
+            successorId,
             COLLABORATOR_HUMAN,
             DefinitionProposalContent(
-                definition = if (successor?.type == ENTITY_BUG && workItem.type == ENTITY_TASK) repairedDefinition.copy(
+                definition = if (successorType == ENTITY_BUG && workItem.type == ENTITY_TASK) repairedDefinition.copy(
                     reproduction = repairedDefinition.reproduction.ifBlank { "Attempt coordinate recovery of blocked workflow run $runId against its pinned work definition." },
                     regressionCriterion = repairedDefinition.regressionCriterion.ifBlank { repairedDefinition.requiredBehavior },
                 ) else repairedDefinition,
@@ -1012,6 +1090,10 @@ class WorkspaceStore(
             "Definition collaboration is closed after delivery starts.",
         )
         val originalDefinition = normalizeDefinition(content.definition)
+        val successor = originalDefinition.greenfieldDelivery?.successor
+        if (workItem.content.startsWith("compileSuccessor=") && (successor == null ||
+            content.successorOfRunId != successor.sourceRunId || actor != COLLABORATOR_LOCAL_LLM)
+        ) return collaborationFailure(DefinitionCollaborationStatus.INVALID_RECORD, "The compile correction requires its linked planner proposal.")
         if (originalDefinition.greenfieldDelivery != null && actor != COLLABORATOR_LOCAL_LLM) return collaborationFailure(
             DefinitionCollaborationStatus.INVALID_RECORD, "Admit the exact model-generated initial file plan without edits.",
         )
@@ -1185,6 +1267,7 @@ class WorkspaceStore(
             resourceAdmission = draft.resourceAdmission,
             inputAccounting = draft.inputAccounting,
             qualityReport = draft.qualityReport,
+            compileRejection = draft.compileRejection,
         )
         val event = ModelExperienceEvent(nextModelExperienceEventId, execution = observation)
         return if (appendModelExperienceEvent(event)) observation else null
@@ -1523,7 +1606,21 @@ class WorkspaceStore(
             return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY,
                 "Start a new greenfield project's first delivery through the build-prepared setup workflow.")
         }
-        if (firstDispatch != null || initialPlan != null) {
+        if (initialPlan?.successor != null) {
+            val originalDesign = workflowRuns.singleOrNull { it.runId == initialPlan.successor.sourceRunId }
+                ?.context?.acceptanceContract?.design
+            val preserved = designRevisions().singleOrNull { it.hash == originalDesign?.hash }?.content
+                ?.copy(workItemId = workItemId, baseHash = null, baseRevision = 0)
+            if (originalDesign != null && (preserved == null || latestAdmittedDesign(workItemId)?.content != preserved)) {
+                return workflowFailure(WorkflowStartStatus.DESIGN_NOT_ADMITTED, "The successor must preserve the original design and acceptance criteria.")
+            }
+            if (!allowIsolatedCorrection || circuitDispatchId != null ||
+                acceptedProposal.content.successorOfRunId != initialPlan.successor.sourceRunId
+            ) return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY, "A compile successor requires isolated correction authority.")
+            greenfieldPlanDiagnostic(workItemId, workDefinition.definition)?.let {
+                return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY, it)
+            }
+        } else if (firstDispatch != null || initialPlan != null) {
             if (requiresGreenfieldBuild && greenfieldScaffoldBasis(workItemId, initialPlan?.basis?.definitionHash)?.ready != true) {
                 return workflowFailure(WorkflowStartStatus.WORK_DEFINITION_NOT_READY,
                     "Greenfield application coding requires a successful BUILD receipt for its exact scaffold revision.")

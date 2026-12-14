@@ -1,0 +1,63 @@
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+import java.util.jar.JarFile
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.api.tasks.testing.Test
+
+gradle.projectsEvaluated { build ->
+    if (build.parent != null) return
+    build.taskGraph.whenReady { graph ->
+        def project = build.rootProject
+        def main = project.tasks.getByName("compileJava")
+        def tests = project.tasks.getByName("test")
+        if (!(main instanceof JavaCompile) || !(tests instanceof Test) || !tests.enabled || !graph.hasTask(tests)) {
+            throw new GradleException("The root Java test entry point is unavailable.")
+        }
+        def roots = { dirs ->
+            dirs.collect { project.relativePath(it) }.sort()
+        }
+        def testRoots = project.sourceSets.findAll { source ->
+            def compile = project.tasks.findByName(source.compileJavaTaskName)
+            compile instanceof JavaCompile && compile.enabled && graph.hasTask(compile) &&
+                tests.testClassesDirs.files.contains(compile.destinationDirectory.get().asFile)
+        }.collectMany { roots(it.java.srcDirs) }.unique().sort()
+        def compiler = main.javaCompiler.get().metadata
+        def packages = new TreeSet()
+        def artifacts = []
+        def complete = true
+        def classpath = main.classpath.files
+        if (classpath.size() > 512) throw new GradleException("Compile classpath exceeds inspection limit.")
+        def entries = 0
+        classpath.each { file ->
+            if (!file.isFile() || !file.name.endsWith(".jar")) {
+                complete = false
+                return
+            }
+            def digest = MessageDigest.getInstance("SHA-256")
+            file.withInputStream { input ->
+                byte[] buffer = new byte[65536]
+                for (int n; (n = input.read(buffer)) != -1;) digest.update(buffer, 0, n)
+            }
+            artifacts.add([name: file.name, hash: digest.digest().encodeHex().toString()])
+            new JarFile(file, false, JarFile.OPEN_READ, Runtime.Version.parse(compiler.languageVersion.toString())).withCloseable { jar ->
+                jar.versionedStream().forEach { entry ->
+                    if (++entries > 500000) throw new GradleException("Compile archive inspection limit exceeded.")
+                    def name = entry.name
+                    int slash = name.lastIndexOf('/')
+                    if (slash > 0 && name.endsWith(".class") && !name.startsWith("META-INF/")) {
+                        packages.add(name.substring(0, slash).replace('/', '.'))
+                    }
+                }
+            }
+        }
+        def report = [
+            gradleVersion: build.gradleVersion, daemonJava: System.getProperty("java.runtime.version"),
+            compilerJava: compiler.javaRuntimeVersion, compilerMajor: compiler.languageVersion.asInt(),
+            release: main.options.release.orNull, target: main.targetCompatibility,
+            testJava: tests.javaLauncher.get().metadata.javaRuntimeVersion,
+            mainRoots: roots(project.sourceSets.main.java.srcDirs), testRoots: testRoots,
+            artifacts: artifacts, packages: packages, complete: complete,
+        ]
+        new File(System.getProperty("orchard.capabilities.report")).setText(JsonOutput.toJson(report), "UTF-8")
+    }
+}

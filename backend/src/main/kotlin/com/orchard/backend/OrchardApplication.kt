@@ -2003,6 +2003,44 @@ fun Application.workspaceApi(
             }
             call.respond(status, result)
         }
+        post("/api/coding-worker/runs/{runId}/compile-successor") {
+            val runId = call.parameters["runId"]?.toLongOrNull()?.takeIf { it > 0 }
+            if (codingWorker == null || definitionIntelligence == null || runId == null) {
+                call.respond(if (runId == null) HttpStatusCode.BadRequest else HttpStatusCode.ServiceUnavailable)
+                return@post
+            }
+            val request = call.receive<com.orchard.backend.agent.CompileInspectionRequest>()
+            val result = codingWorker.proposeCompileSuccessor(runId, request.basis, definitionIntelligence)
+            if (result == null) {
+                call.respond(HttpStatusCode.Conflict, mapOf("message" to "No current compile successor matches this basis."))
+                return@post
+            }
+            val proposal = result.snapshot.definitionProposals.lastOrNull { it.proposal.content.successorOfRunId == runId }
+            if (result.status == ProposalGenerationStatus.CREATED && proposal != null) {
+                call.respond(HttpStatusCode.Created, proposal.proposal)
+            } else {
+                call.respond(HttpStatusCode.UnprocessableEntity, mapOf("status" to result.status.name, "message" to result.diagnostic))
+            }
+        }
+        post("/api/coding-worker/runs/{runId}/compile-inspection") {
+            val runId = call.parameters["runId"]?.toLongOrNull()?.takeIf { it > 0 }
+            if (codingWorker == null || runId == null) {
+                call.respond(if (runId == null) HttpStatusCode.BadRequest else HttpStatusCode.ServiceUnavailable)
+                return@post
+            }
+            val request = call.receive<com.orchard.backend.agent.CompileInspectionRequest>()
+            val review = try {
+                codingWorker.inspectCompileCapability(runId, request)
+            } catch (error: IllegalArgumentException) {
+                call.respond(HttpStatusCode.UnprocessableEntity, mapOf("message" to error.message.orEmpty()))
+                return@post
+            } catch (error: java.io.IOException) {
+                call.respond(HttpStatusCode.ServiceUnavailable, mapOf("message" to "Gradle inspection unavailable: ${error.message}"))
+                return@post
+            }
+            if (review == null) call.respond(HttpStatusCode.Conflict, mapOf("message" to "No current compile review matches this basis."))
+            else call.respond(review)
+        }
         post("/api/coding-worker/runs/{runId}/feedback-continuation") {
             val runId = call.parameters["runId"]?.toLongOrNull()?.takeIf { it > 0 }
             if (codingWorker == null || runId == null) {
