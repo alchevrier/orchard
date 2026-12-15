@@ -13,6 +13,7 @@ import com.orchard.backend.analysis.TransientExecutableWorkPackageStore
 import com.orchard.backend.analysis.compileExecutableWorkPackage
 import com.orchard.backend.analysis.compactRepositoryContextToBudget
 import com.orchard.backend.attention.AttentionFrame
+import com.orchard.backend.attention.AttentionDecision
 import com.orchard.backend.attention.AttentionProposedOperation
 import com.orchard.backend.attention.AttemptBasis
 import com.orchard.backend.attention.PERSISTENCE_BUDGET_EXHAUSTED
@@ -61,6 +62,8 @@ import com.orchard.backend.vector.withGptOssFinalChannel
 import com.orchard.backend.workspace.CRITERION_HUMAN
 import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.CompileSuccessor
+import com.orchard.backend.attention.PrerequisiteFinding
+import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.EvidenceSubmission
 import com.orchard.backend.workspace.GRADLE_SETTINGS_PATH
@@ -140,7 +143,19 @@ data class CompileCapabilityReview(
     val successor: CompileSuccessor? = null,
     val plannerExecutionId: Long? = null,
     val plannerRejection: String? = null,
+    val blockedPrerequisite: PrerequisiteFinding? = null,
+    val reconciliationBasis: String? = null,
+    val reconciliationHash: String? = null,
+    val compiledAlternative: String? = null,
+    val discoveryStop: String? = null,
+    val suspendedOrders: List<Int> = emptyList(),
+    val dependencyDecision: AttentionDecision? = null,
 ) {
+    val proposalBasis: String? get() = successor?.let {
+        val original = Json.encodeToString(it)
+        sha256Content(if (plannerExecutionId == null) original else "$original:$plannerExecutionId:${reconciliationHash.orEmpty()}")
+    }
+
     val diagnostic: String get() = "Build evidence ${failedChecks.joinToString { it.evidenceId.toString() }}: " +
         "javac repeatedly could not resolve $missingPackage in $path. " + when (packageDecision) {
             "CONTRADICTED" -> "The inspected scaffold lacks this package. Review the file instruction with the definition owner; a successor requires admission."
@@ -148,7 +163,15 @@ data class CompileCapabilityReview(
             "UNRESOLVED" -> "Classpath inspection was incomplete. Resolve uncovered entries before retrying."
             else -> "Inspect the resolved compile classpath and review the admitted file instruction before another coding attempt."
         } + (if (unwiredSources.isEmpty()) "" else " Review ${unwiredSources.size} unwired Java source(s).") +
-            (plannerRejection?.let { " Planner execution $plannerExecutionId stopped: $it. A new planning basis requires owner review." } ?: "")
+            (plannerRejection?.let { " Planner execution $plannerExecutionId stopped: $it." +
+                when {
+                    reconciliationBasis != null -> " Discover and verify alternatives before revising the plan."
+                    reconciliationHash != null && compiledAlternative == null -> " No further verified correction available. Owner review required."
+                    successor == null -> " Owner review required."
+                    else -> " Verified alternative available for replanning."
+                } } ?: "") +
+            (blockedPrerequisite?.let { " ${it.nextObjective}" } ?: "") +
+            (discoveryStop?.let { " $it" } ?: "")
 }
 
 @Serializable
@@ -369,32 +392,63 @@ class CodingWorkerService(
                 path to pkg
             }.toSet()
         }
-        val (path, pkg) = failures.first().intersect(failures.last()).firstOrNull() ?: return null
+        val reported = failures.first().intersect(failures.last())
+        val (path, pkg) = reported.firstOrNull() ?: return null
         val review = CompileCapabilityReview(plan.hash, path, pkg, checks.map {
             PostRunFailedCheck(it.evidenceId, it.revision, it.exitCode, it.outputHash)
         })
         val delivery = run.workDefinition?.definition?.greenfieldDelivery ?: return review
         val build = workspace.rootInspectionBuild(run.context.projectId, delivery.basis)
-            ?.takeIf { it.candidateRevision == plan.baseRevision && path.startsWith("src/main/java/") } ?: return review
+            ?.takeIf { it.candidateRevision == plan.baseRevision } ?: return review
         val inspection = workspace.gradleInspection(build.hash)
-        val affected = failures.first().intersect(failures.last()).filter { (source, name) ->
-            source.startsWith("src/main/java/") && inspection?.packageDecision(name)?.name == "CONTRADICTED"
-        }.map { it.first }.distinct().sorted()
         val source = requireNotNull(run.workDefinition)
+        val intent = workspace.admittedProductIntent(run.context.projectId, delivery.basis) ?: return review
+        val evaluation = compilePrerequisites(plan, source.definition, intent, inspection, reported = reported)
+        val operations = plan.content.operations.associateBy { it.order }
+        val dependencies = evaluation.project(operations.keys)
+        val suspended = dependencies.filter { it.decision != AttentionDecision.RETAIN }
+        val affected = suspended.filter { node ->
+            node.prerequisites.any { it.decision == AttentionDecision.REPLAN }
+        }.map { operations.getValue(it.order).path }.distinct().sorted()
+        val decision = evaluation.decision
         val successor = if (inspection != null && path in affected && delivery.successor == null &&
             latestPersistenceStop(plan) == null && retry.feedbackContinuation == null &&
             workspace.compileSourceCurrent(run.runId, reservation, checks.last().revision) &&
-            !Json.encodeToString(source.definition.copy(greenfieldDelivery = null)).contains(pkg, ignoreCase = true)
+            decision == AttentionDecision.REPLAN &&
+            inspection.packageDecision(pkg) == CapabilityDecision.CONTRADICTED
         ) CompileSuccessor(run.runId, plan.hash, source.hash, checks.map { it.evidenceId }, inspection.hash, pkg, affected)
         else null
-        val planning = successor?.let(workspace::compilePlanningExecution)
+        val history = successor?.let(workspace::compilePlanningHistory).orEmpty()
+        val planning = history.lastOrNull()
+        val context = if (successor != null && planning != null) {
+            workspace.compileSuccessorContext(planning.workItemId, successor)
+        } else null
+        val correction = context?.correctionBasis(history)
+        val reconciliation = context?.reconciliation
+        val discovery = when {
+            successor == null || reconciliation != null -> null
+            planning == null -> sha256Content("discover:${Json.encodeToString(successor)}:$apiMethodHash")
+            else -> context?.discoveryBasis(history)
+        }
         return review.copy(
             inspectionBasis = sha256Content("${run.runId}:${retry.attemptId}:${build.hash}:$capabilityMethodHash:$capabilityRuntime:${Json.encodeToString(review)}"),
             inspectionHash = inspection?.hash,
+            suspendedOrders = suspended.map { it.order },
+            dependencyDecision = decision,
+            reconciliationBasis = discovery,
+            reconciliationHash = reconciliation?.hash,
+            compiledAlternative = reconciliation?.candidateType?.takeIf { correction != null },
+            discoveryStop = if (reconciliation?.checks?.isNotEmpty() == true &&
+                planning?.executionId == reconciliation.executionId && correction == null
+            ) "No applicable verified API and remaining budget for revision. Review compiler evidence ${reconciliation.hash}."
+            else null,
             packageDecision = inspection?.packageDecision(pkg)?.name,
-            successor = successor?.takeIf { planning == null },
+            successor = successor?.takeIf { discovery != null || correction != null },
             plannerExecutionId = planning?.executionId,
             plannerRejection = planning?.takeUnless { it.schemaValid }?.let { it.compileRejection ?: "INVALID_OUTPUT" },
+            blockedPrerequisite = planning?.prerequisites?.firstOrNull {
+                it.evidenceHash == inspection?.hash && it.path in affected && it.decision != CapabilityDecision.SUPPORTED
+            },
             unwiredSources = inspection?.let { evidence ->
                 delivery.files.map { it.path }.filter { evidence.sourceDiagnostic(it) != null }
             }.orEmpty(),
@@ -410,8 +464,9 @@ class CodingWorkerService(
             val run = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId } ?: return null
             val plan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == runId } ?: return null
             val retry = attemptStore.latestAttempt(runId, plan.planId, plan.hash) ?: return null
-            val link = compileCapabilityReview(run, plan, retry)?.successor ?: return null
-            if (sha256Content(Json.encodeToString(link)) != expectedHash) return null
+            val review = compileCapabilityReview(run, plan, retry) ?: return null
+            val link = review.successor ?: return null
+            if ((review.reconciliationBasis ?: review.proposalBasis) != expectedHash) return null
             val item = workspace.prepareCompileSuccessor(link) ?: return null
             val context = workspace.compileSuccessorContext(item, link) ?: return null
             return planner.propose(item, originalRequirement = context.genesis.productIntent, successor = link)
@@ -427,7 +482,8 @@ class CodingWorkerService(
             val run = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId } ?: return null
             val plan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == runId } ?: return null
             val retry = attemptStore.latestAttempt(runId, plan.planId, plan.hash) ?: return null
-            val review = compileCapabilityReview(run, plan, retry)?.takeIf { it.inspectionBasis == request.basis } ?: return null
+            val review = compileCapabilityReview(run, plan, retry) ?: return null
+            if (review.inspectionBasis != request.basis) return null
             if (review.inspectionHash != null) return review
             val basis = run.workDefinition?.definition?.greenfieldDelivery?.basis ?: return null
             val build = workspace.rootInspectionBuild(run.context.projectId, basis) ?: return null
@@ -815,18 +871,21 @@ class CodingWorkerService(
                 }
             }
         }
+        val delivery = run.workDefinition?.definition?.greenfieldDelivery
+        val inspection = delivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)
+        val successorContext = delivery?.successor?.let {
+            workspace.compileSuccessorContext(run.context.workItemId, it)
+                ?: return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "Compile successor authority changed.")
+        }
         val attention = workPackage?.let { packageAuthority ->
             val plan = requireNotNull(executionPlan)
-            val compileFacts = run.workDefinition?.definition?.greenfieldDelivery?.let { delivery ->
-                val evidence = delivery.basis.buildReceiptHash?.let(workspace::gradleInspection)
-                if (evidence == null && delivery.files.any { it.compilePackages.isNotEmpty() }) {
-                    return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED,
-                        diagnostic = "The admitted compile prerequisites require a current scaffold inspection.")
-                }
-                evidence?.let {
-                    val facts = it.planningFacts()
-                    AttentionAuthorityReference("GRADLE_COMPILE", it.buildHash, facts.receiptHash, Json.encodeToString(facts))
-                }
+            val evaluation = delivery?.let {
+                compilePrerequisites(plan, requireNotNull(run.workDefinition).definition, projectPurpose?.productIntent.orEmpty(),
+                    inspection, successorContext?.reconciliation)
+            }
+            val compileFacts = inspection?.let {
+                val facts = it.planningFacts()
+                AttentionAuthorityReference("GRADLE_COMPILE", it.buildHash, facts.receiptHash, Json.encodeToString(facts))
             }
             val frame = runCatching {
                 compileCodingAttentionFrame(
@@ -838,6 +897,7 @@ class CodingWorkerService(
                     projectPurpose,
                     correction,
                     compileFacts,
+                    evaluation,
                 )
             }.getOrElse { error ->
                 return CodingWorkerTickResult(
@@ -845,7 +905,7 @@ class CodingWorkerService(
                     diagnostic = "Attention compilation failed: ${error.message.orEmpty()}",
                 )
             }
-            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose, correction, compileFacts)
+            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose, correction, compileFacts, evaluation)
             if (!adequacy.adequate) {
                 return CodingWorkerTickResult(
                     CodingWorkerTickStatus.PLAN_BLOCKED,
@@ -860,8 +920,7 @@ class CodingWorkerService(
                 val source = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == prior.sourceRunId }
                 val sourcePlan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == prior.sourceRunId }
                 if (source == null || sourcePlan == null || sourcePlan.hash != prior.sourcePlanHash ||
-                    latestPersistenceStop(sourcePlan) != null ||
-                    workspace.compileSuccessorContext(run.context.workItemId, prior) == null
+                    latestPersistenceStop(sourcePlan) != null
                 ) return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "Compile successor authority changed.")
                 source
             }
@@ -1114,6 +1173,10 @@ class CodingWorkerService(
         val requiredGreenfieldPaths = if (greenfieldCoding) requireNotNull(attention).ownershipPaths.toSet() else null
         val generation = try {
             lease.use {
+                if (delivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)?.hash != inspection?.hash) {
+                    return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED,
+                        "Attention evidence changed before inference; recompile the affected operations.")
+                }
                 if (requiredGreenfieldPaths != null) modelProvider.executeGreenfieldCodingPatch(
                     prompt, profile.outputBudgetTokens, profile.inputBudgetTokens + profile.outputBudgetTokens, requiredGreenfieldPaths,
                 ) else modelProvider.executeCodingPatch(

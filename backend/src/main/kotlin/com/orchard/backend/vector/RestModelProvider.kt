@@ -162,6 +162,9 @@ class CatalogModelProvider(
     override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens)
 
+    override suspend fun executeApiDiscovery(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
+        generate(prompt, maxOutputTokens, contextWindowTokens, nativeSchema = apiDiscoverySchema())
+
     override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_FILE_PLAN)
 
@@ -272,7 +275,7 @@ class CatalogModelProvider(
         require(contextWindowTokens <= binding.contextWindowTokens) { "Requested context exceeds binding capacity" }
         if (endpoint.protocol == PROVIDER_PROTOCOL_OLLAMA_NATIVE) {
             val structured = generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = true, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain, requiredCodingPaths = requiredCodingPaths, nativeSchema = nativeSchema)
-            val completed = if (contract != ModelOutputContract.GENESIS_PROPOSAL && contract !in GREENFIELD_FINAL_CONTRACTS &&
+            val completed = if (nativeSchema == null && contract != ModelOutputContract.GENESIS_PROPOSAL && contract !in GREENFIELD_FINAL_CONTRACTS &&
                 (structured.done != true || !isJsonObject(structured.response))) {
                 generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = false, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain)
             } else {
@@ -658,6 +661,9 @@ class ModelProviderRegistry(
 
     override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         primary().executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
+
+    override suspend fun executeApiDiscovery(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
+        primary().executeApiDiscovery(prompt, maxOutputTokens, contextWindowTokens)
 
     override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         primary().executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens)

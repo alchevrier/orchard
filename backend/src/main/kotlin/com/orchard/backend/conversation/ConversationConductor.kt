@@ -967,9 +967,13 @@ class ConversationConductorService(
                     } else checked
                     appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, observation.summary(),
                         "GREENFIELD_BUILD_HYPOTHESIS", frame.hash, observation.hash)
-                    if (observation is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility &&
-                        observation.publicResearch?.supportedVersion == null && researchTarget != null) {
-                        return fail(ConversationOperationStatus.REJECTED, requireNotNull(observation.publicResearch).diagnostic)
+                    if (observation is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility && researchTarget != null) {
+                        val research = requireNotNull(observation.publicResearch)
+                        val decision = research.decisionFor(observation.gradleVersion, observation.approvedJdkMajor)
+                        if (decision != com.orchard.backend.attention.AttentionDecision.RETAIN) {
+                            return fail(ConversationOperationStatus.REJECTED,
+                                "$decision: No applicable publication and compatibility evidence. ${research.diagnostic}")
+                        }
                     }
                     instructions = instructions.copy(hypothesisObservation = observation)
                 }

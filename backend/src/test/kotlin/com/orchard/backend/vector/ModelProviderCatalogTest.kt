@@ -133,13 +133,37 @@ class ModelProviderCatalogTest {
     }
 
     @Test
+    fun `greenfield API discovery bounds typed checks and does not repeat malformed output`() = runTest {
+        var calls = 0
+        val engine = MockEngine { request ->
+            calls++
+            val payload = Json.parseToJsonElement((request.body as TextContent).text).jsonObject
+            val candidates = payload.getValue("format").jsonObject.getValue("properties").jsonObject.getValue("candidates").jsonObject
+            assertEquals("3", candidates.getValue("maxItems").jsonPrimitive.content)
+            val fields = candidates.getValue("items").jsonObject.getValue("properties").jsonObject
+            assertEquals(setOf("owner", "member", "operation", "parameters", "result", "path"), fields.keys)
+            assertEquals("6", fields.getValue("parameters").jsonObject.getValue("maxItems").jsonPrimitive.content)
+            respond("""{"response":"not JSON","done":true}""", headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val catalog = defaultLocalModelProviderCatalog()
+        val provider = CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single(), engine = engine)
+        try {
+            assertEquals("not JSON", provider.executeApiDiscovery("Discover alternatives.", 512, 4_096).text)
+            assertEquals(1, calls)
+        } finally {
+            provider.close()
+        }
+    }
+
+    @Test
     fun `greenfield planning sends a bounded native schema and the final-channel prompt`() = runTest {
         val engine = MockEngine { request ->
             val payload = Json.parseToJsonElement((request.body as TextContent).text).jsonObject
             val files = payload.getValue("format").jsonObject.getValue("properties").jsonObject.getValue("files").jsonObject
             assertEquals("12", files.getValue("maxItems").jsonPrimitive.content)
             val fields = files.getValue("items").jsonObject.getValue("properties").jsonObject
-            assertEquals(setOf("path", "purpose", "compilePackages"), fields.keys)
+            assertEquals(setOf("path", "purpose", "compilePackages", "alternatives", "criterionIndexes"), fields.keys)
+            assertEquals("12", fields.getValue("alternatives").jsonObject.getValue("maxItems").jsonPrimitive.content)
             assertEquals("12", fields.getValue("compilePackages").jsonObject.getValue("maxItems").jsonPrimitive.content)
             if ("Plan against verified packages." in payload.getValue("prompt").jsonPrimitive.content) {
                 val choices = fields.getValue("compilePackages").jsonObject.getValue("items").jsonObject.getValue("enum").jsonArray

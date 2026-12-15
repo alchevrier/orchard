@@ -1,5 +1,6 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.attention.AttentionDecision
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -43,6 +44,11 @@ class SpringBootBuildResearchTest {
                 val supported = researchSpringBootBuild(client, "9.3.0", 25)
                 assertEquals("7.23.4", supported.supportedVersion, supported.diagnostic)
                 assertEquals(requests, supported.sources.map { it.url })
+                assertEquals(AttentionDecision.RETAIN, supported.decisionFor("9.3.0", 25))
+                assertEquals(AttentionDecision.INVESTIGATE, supported.decisionFor("9.3.0", 28))
+                assertEquals(AttentionDecision.INVESTIGATE, supported.decisionFor("8.13", 25))
+                assertEquals(AttentionDecision.INVESTIGATE, supported.copy(sources = supported.sources.take(1)).decisionFor("9.3.0", 25))
+                assertEquals(AttentionDecision.INVESTIGATE, supported.copy(supportedVersion = "7.23.5").decisionFor("9.3.0", 25))
                 assertNull(researchSpringBootBuild(client, "8.13", 25).supportedVersion)
                 assertNull(researchSpringBootBuild(client, "9.3.0", 28).supportedVersion)
             }

@@ -26,6 +26,55 @@ import kotlin.test.assertTrue
 
 class AttentionFrameTest {
     @Test
+    fun `new evidence invalidates only dependent attention and cannot silently rewrite admitted scope`() {
+        val original = plan()
+        val plan = original.copy(content = original.content.copy(operations = original.content.operations +
+            ExecutionPlanOperation(3, PLAN_OPERATION_MODIFY, "src/Docs.kt", instruction = "Document usage.",
+                acceptanceCriteria = listOf("Example is present."))))
+        val claim = AttentionClaim("isolated service", AttentionCondition.NECESSARY, "verification", "isolation-v1", "local")
+        val graph = AttentionDependencyGraph(plan, listOf(AttentionRequirement(1, claim, false, listOf(0))))
+        val first = AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.RESEARCH, "guide-1", CapabilityDecision.SUPPORTED))
+        val before = graph.evaluate(listOf(first))
+        val frame = compileCodingAttentionFrame("CODING", 9, plan, workPackage(), scopeKinds(), evaluation = before)
+        assertTrue(verifyCodingAttentionFrame(frame, plan, workPackage(), evaluation = before).adequate)
+        val orders = listOf(1, 2, 3)
+        assertTrue(graph.evaluate(listOf(first, first)).changesSince(before.project(orders), orders).isEmpty())
+        val observation = AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, "experiment-1", CapabilityDecision.CONTRADICTED))
+        val after = graph.evaluate(listOf(observation))
+        assertEquals(listOf(1, 2), after.changesSince(before.project(orders), orders))
+        assertEquals(listOf(1, 2), after.project(listOf(2)).map { it.order })
+        assertEquals(AttentionDecision.REPLAN, after.project(listOf(2)).last().decision)
+        assertEquals(before.project(listOf(3)), after.project(listOf(3)))
+        assertEquals(AttentionDecision.INVESTIGATE, graph.evaluate(listOf(first, observation)).project(listOf(1)).single().decision)
+        val stale = verifyCodingAttentionFrame(frame, plan, workPackage(), evaluation = after)
+        assertFalse(stale.adequate)
+        val refreshed = compileCodingAttentionFrame("CODING", 9, plan, workPackage(), scopeKinds(), evaluation = after)
+        assertFalse(verifyCodingAttentionFrame(refreshed, plan, workPackage(), evaluation = after).adequate)
+        assertEquals(frame.objective, refreshed.objective)
+        assertEquals(frame.checks, refreshed.checks)
+        assertEquals(frame.ownershipPaths, refreshed.ownershipPaths)
+        assertTrue(frame.hash != refreshed.hash)
+        val repaired = graph.evaluate(listOf(AttentionEvidence(claim,
+            AttentionFact(AttentionEvidenceKind.VERIFIED_DISCOVERY, "experiment-2", CapabilityDecision.SUPPORTED))))
+        assertFalse(verifyCodingAttentionFrame(frame, plan, workPackage(), evaluation = repaired).adequate)
+        val admitted = compileCodingAttentionFrame("CODING", 9, plan, workPackage(), scopeKinds(), evaluation = repaired)
+        assertTrue(verifyCodingAttentionFrame(admitted, plan, workPackage(), evaluation = repaired).adequate)
+    }
+
+    @Test
+    fun `mandatory conflicts require owner review and stale evidence is not a contradiction`() {
+        val claim = AttentionClaim("isolated service", AttentionCondition.APPLICABLE, "verification", "probe-v1", "local")
+        val graph = AttentionDependencyGraph(plan(), listOf(AttentionRequirement(1, claim, true, listOf(0))))
+        val unavailable = AttentionFact(AttentionEvidenceKind.LOCAL, "measurement", CapabilityDecision.CONTRADICTED)
+        fun decision(observed: AttentionClaim) =
+            graph.evaluate(listOf(AttentionEvidence(observed, unavailable))).project(listOf(2)).last().decision
+        assertEquals(AttentionDecision.OWNER_REVIEW, decision(claim))
+        assertEquals(AttentionDecision.INVESTIGATE, decision(claim.copy(environment = "shared")))
+        assertEquals(AttentionDecision.INVESTIGATE, decision(claim.copy(method = "probe-v2")))
+        assertEquals(AttentionDecision.INVESTIGATE, decision(claim.copy(condition = AttentionCondition.AVAILABLE)))
+    }
+
+    @Test
     fun `quality dimensions and failed compilation reports are independent and reproducible without inference`() {
         val context = com.orchard.backend.agent.CodingRepositoryContext(listOf(com.orchard.backend.agent.CodingContextFile("src/Main.kt", "fun answer() = 42\n")), 0)
         val frame = bindRepositoryAnalysisAttentionContext(analysisFrame(), emptyMap(), setOf("src/Main.kt"))

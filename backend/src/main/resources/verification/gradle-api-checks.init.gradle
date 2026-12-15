@@ -1,0 +1,24 @@
+gradle.projectsEvaluated { build ->
+    if (build.parent != null) return
+    build.taskGraph.whenReady {
+        def main = build.rootProject.tasks.getByName("compileJava")
+        def directory = new File(System.getProperty("orchard.capabilities.report")).parentFile
+        def compiler = main.javaCompiler.get().executablePath.asFile
+        def release = main.options.release.orNull
+        def target = release == null ? ["-source", main.sourceCompatibility, "-target", main.targetCompatibility] :
+            ["--release", release.toString()]
+        def outcomes = []
+        for (int i = 0; i < 3; i++) {
+            def source = new File(directory, "ApiCheck${i}.java")
+            if (!source.exists()) break
+            def result = build.rootProject.providers.exec {
+                executable compiler
+                args target + ["-proc:none", "-encoding", "UTF-8", "-classpath", main.classpath.asPath,
+                    "-sourcepath", directory.path, "-d", directory.path, source.path]
+                ignoreExitValue = true
+            }.result.get()
+            outcomes.add(result.exitValue == 0 ? "SUPPORTED" : result.exitValue == 1 ? "CONTRADICTED" : "UNRESOLVED")
+        }
+        new File(directory, "checks.txt").setText(outcomes.join("\n"), "UTF-8")
+    }
+}

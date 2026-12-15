@@ -4,6 +4,9 @@ import com.orchard.backend.agent.GradleScaffoldCompileEvidence
 import com.orchard.backend.agent.GradleCapabilityReceipt
 import com.orchard.backend.agent.capabilityMethodHash
 import com.orchard.backend.agent.capabilityRuntime
+import com.orchard.backend.agent.apiMethodHash
+import com.orchard.backend.agent.JavaApiCheck
+import com.orchard.backend.attention.CapabilityDecision
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -48,30 +51,70 @@ interface GreenfieldBuildReceiptStore {
     fun append(receipt: GreenfieldBuildReceipt)
 }
 
+@Serializable
+internal data class PlanningReconciliation(
+    val basis: String,
+    val executionId: Long,
+    val inspectionHash: String,
+    val candidateType: String,
+    val probe: GradleCapabilityReceipt,
+    val checks: List<JavaApiCheck> = emptyList(),
+    val outcomes: List<CapabilityDecision> = emptyList(),
+) {
+    val hash: String get() = stagedPlanHash(Json.encodeToString(this))
+    val verified: JavaApiCheck? get() = checks.getOrNull(outcomes.indexOf(CapabilityDecision.SUPPORTED))
+    fun supportedBy(receipt: GradleCapabilityReceipt): Boolean =
+        inspectionHash == receipt.hash && probe.methodHash == apiMethodHash &&
+            probe.buildHash == receipt.buildHash && probe.runtime == receipt.runtime &&
+            probe.observed == receipt.observed && checks.size == outcomes.size &&
+            verified != null && verified?.owner == candidateType
+}
+
 class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptStore {
     private val inspectionPath = directory.resolve("gradle-capabilities.jsonl")
     private val inspections = loadRecoverableJsonl(inspectionPath, "gradle-capabilities") { line, _ ->
         val record = Json.decodeFromString<InspectionRecord>(line)
-        require(record.hash == record.receipt.hash) { "Invalid Gradle inspection hash." }
-        record.receipt
+        require(record.hash == (record.reconciliation?.hash ?: record.receipt?.hash) &&
+            (record.receipt == null) != (record.reconciliation == null)) { "Invalid Gradle inspection hash." }
+        record
     }.toMutableList()
 
     @Serializable
-    private data class InspectionRecord(val receipt: GradleCapabilityReceipt, val hash: String)
+    private data class InspectionRecord(
+        val receipt: GradleCapabilityReceipt? = null,
+        val hash: String,
+        val reconciliation: PlanningReconciliation? = null,
+    )
 
     @Synchronized
-    internal fun inspection(buildHash: String): GradleCapabilityReceipt? = inspections.lastOrNull {
+    internal fun inspection(buildHash: String): GradleCapabilityReceipt? = inspections.mapNotNull { it.receipt }.lastOrNull {
         it.buildHash == buildHash && it.methodHash == capabilityMethodHash && it.runtime == capabilityRuntime
     }
 
     private val inspectionLock = Any()
 
+    @Synchronized
+    internal fun reconciliation(executionId: Long): PlanningReconciliation? =
+        inspections.firstNotNullOfOrNull { it.reconciliation?.takeIf { value -> value.executionId == executionId } }
+
+    internal fun reconcile(executionId: Long, probe: () -> PlanningReconciliation) = synchronized(inspectionLock) {
+        if (reconciliation(executionId) == null) {
+            val observation = probe()
+            require(observation.executionId == executionId)
+            record(InspectionRecord(hash = observation.hash, reconciliation = observation))
+        }
+    }
+
+    private fun record(entry: InspectionRecord) {
+        appendLine(inspectionPath, Json.encodeToString(entry))
+        synchronized(this) { inspections += entry }
+    }
+
     internal fun inspect(buildHash: String, probe: () -> GradleCapabilityReceipt): GradleCapabilityReceipt = synchronized(inspectionLock) {
         inspection(buildHash)?.let { return it }
         val receipt = probe()
         require(receipt.buildHash == buildHash)
-        appendLine(inspectionPath, Json.encodeToString(InspectionRecord(receipt, receipt.hash)))
-        synchronized(this) { inspections += receipt }
+        record(InspectionRecord(receipt, receipt.hash))
         receipt
     }
 

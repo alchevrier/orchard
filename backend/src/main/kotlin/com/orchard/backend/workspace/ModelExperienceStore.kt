@@ -48,6 +48,8 @@ data class ModelExecutionObservation(
     val qualityReport: com.orchard.backend.attention.ContextQualityReport? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val compileRejection: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val prerequisites: List<com.orchard.backend.attention.PrerequisiteFinding> = emptyList(),
 )
 
 data class ModelExecutionObservationDraft(
@@ -67,6 +69,7 @@ data class ModelExecutionObservationDraft(
     val inputAccounting: ModelTokenAccounting? = null,
     val qualityReport: com.orchard.backend.attention.ContextQualityReport? = null,
     val compileRejection: String? = null,
+    val prerequisites: List<com.orchard.backend.attention.PrerequisiteFinding> = emptyList(),
 )
 
 @Serializable

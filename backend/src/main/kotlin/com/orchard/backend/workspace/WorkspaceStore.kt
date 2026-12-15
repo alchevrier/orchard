@@ -813,8 +813,20 @@ class WorkspaceStore(
     internal fun gradleInspection(buildHash: String) =
         (greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)?.inspection(buildHash)
 
+    @Synchronized
+    internal fun admittedProductIntent(projectId: Int, basis: GreenfieldDeliveryBasis): String? =
+        currentProjectGenesis(projectId)?.takeIf { it.admitted && it.hash == basis.genesisHash }?.productIntent
+
     internal fun inspectGradle(build: GreenfieldBuildReceipt, gateway: CodingWorkspaceGateway): GradleCapabilityReceipt {
         val store = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
+        return probeGradle(build, gateway, store)
+    }
+
+    private fun probeGradle(
+        build: GreenfieldBuildReceipt, gateway: CodingWorkspaceGateway, store: FileGreenfieldBuildReceiptStore,
+        checks: List<com.orchard.backend.agent.JavaApiCheck> = emptyList(),
+        reportChecks: (List<com.orchard.backend.attention.CapabilityDecision>) -> Unit = {},
+    ): com.orchard.backend.agent.GradleCapabilityReceipt {
         val checkout = requireNotNull(verifiedGreenfieldBuildWorkspace(build)) { "The verified scaffold checkout is unavailable." }
         fun current(): Boolean {
             val head = repositoryBindings.resolveHead(build.projectId)
@@ -822,7 +834,29 @@ class WorkspaceStore(
                 verifiedGreenfieldBuildWorkspace(build) == checkout
         }
         require(current()) { "The promoted scaffold changed before inspection." }
-        return store.inspect(build.hash) { gateway.inspectRootGradle(checkout, build, ::current) }
+        return if (checks.isNotEmpty()) gateway.inspectRootGradle(checkout, build, ::current, checks, reportChecks)
+        else store.inspect(build.hash) { gateway.inspectRootGradle(checkout, build, ::current) }
+    }
+
+    internal fun reconcilePlanning(
+        link: CompileSuccessor, basis: String, execution: ModelExecutionObservation,
+        checks: List<com.orchard.backend.agent.JavaApiCheck>, gateway: CodingWorkspaceGateway,
+    ): PlanningReconciliation {
+        val history = compilePlanningHistory(link)
+        require(history.lastOrNull() == execution && execution.schemaValid)
+        val context = requireNotNull(compileSuccessorContext(execution.workItemId, link))
+        val build = requireNotNull(rootInspectionBuild(context.genesis.projectId, context.basis))
+        require(context.discoveryBasis(history.dropLast(1)) == basis && context.reconciliation == null)
+        require(checks.size in 1..3 && checks.all { it.validFor(link.affectedPaths) })
+        val store = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
+        store.reconcile(execution.executionId) {
+            var outcomes = emptyList<com.orchard.backend.attention.CapabilityDecision>()
+            val probe = probeGradle(build, gateway, store, checks) { outcomes = it }
+            val selected = checks.getOrNull(outcomes.indexOf(com.orchard.backend.attention.CapabilityDecision.SUPPORTED))
+            PlanningReconciliation(basis, execution.executionId, link.inspectionHash, selected?.owner ?: "UNRESOLVED",
+                probe, checks, outcomes)
+        }
+        return requireNotNull(store.reconciliation(execution.executionId))
     }
 
     private fun greenfieldScaffoldBasis(workItemId: Int, priorHash: String? = null): GreenfieldBuildBasis? {
@@ -863,9 +897,11 @@ class WorkspaceStore(
         (repositoryBindings as? FileRepositoryBindingStore)?.matchesFailedOrRestoredCheckout(reservation, failed, runId) == true
 
     @Synchronized
-    internal fun compilePlanningExecution(link: CompileSuccessor): ModelExecutionObservation? {
-        val item = entities.take(committedEntityCount).firstOrNull { it.content.startsWith(link.marker()) } ?: return null
-        return modelExecutions(item.id).firstOrNull()
+    internal fun compilePlanningHistory(link: CompileSuccessor): List<ModelExecutionObservation> {
+        val items = entities.take(committedEntityCount).filter {
+            it.type == ENTITY_BUG && it.content.startsWith("compileSuccessor=${link.sourceRunId}:")
+        }.mapTo(hashSetOf()) { it.id }
+        return modelExecutions().filter { it.workItemId in items }
     }
 
     @Synchronized
@@ -893,7 +929,10 @@ class WorkspaceStore(
         return GreenfieldPlanningContext(delivery.basis, source.copy(
             reproduction = source.reproduction.ifBlank { "Build checks ${link.failedChecks} on run ${run.runId} failed to resolve ${link.missingPackage}." },
             regressionCriterion = source.regressionCriterion.ifBlank { source.requiredBehavior },
-        ), genesis, head, repositoryBindings.trackedPaths(head) ?: return null, inspection, link)
+        ), genesis, head, repositoryBindings.trackedPaths(head) ?: return null, inspection, link,
+            modelExecutions(workItemId).firstNotNullOfOrNull {
+                (greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)?.reconciliation(it.executionId)
+            })
     }
 
     @Synchronized
@@ -903,7 +942,10 @@ class WorkspaceStore(
         val story = committedEntity(item.parentId, ENTITY_STORY) ?: return null
         if (collaborationEvents.any { it.proposal?.content?.successorOfRunId == run.runId }) return null
         val id = successorItem(run, item, story, ENTITY_BUG, link.marker()) ?: return null
-        return id.takeIf { compileSuccessorContext(it, link) != null && modelExecutions(it).isEmpty() }
+        val context = compileSuccessorContext(id, link) ?: return null
+        val history = compilePlanningHistory(link)
+        return id.takeIf { context.correctionBasis(history)?.workItemId == id ||
+            (context.reconciliation == null && context.discoveryBasis(history) != null && history.all { it.workItemId == id }) }
     }
 
     private fun successorItem(
@@ -1268,6 +1310,7 @@ class WorkspaceStore(
             inputAccounting = draft.inputAccounting,
             qualityReport = draft.qualityReport,
             compileRejection = draft.compileRejection,
+            prerequisites = draft.prerequisites,
         )
         val event = ModelExperienceEvent(nextModelExperienceEventId, execution = observation)
         return if (appendModelExperienceEvent(event)) observation else null

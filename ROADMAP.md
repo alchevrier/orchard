@@ -510,6 +510,21 @@ Non-goals:
 
 Goal: research consequential uncertainties before planning, verify assumptions before coding, and revise only the affected parts of the plan when new evidence contradicts them.
 
+#### Frozen delivery sequence (2026-12-15)
+
+Scope is fixed to [ADR 057 acceptance evidence](docs/adrs/057-evidence-driven-replanning-and-research.md#acceptance-evidence). The slices below order the work; passing a fixture does not close a live criterion.
+
+| Slice | Scope | Evidence gate |
+| --- | --- | --- |
+| 1. Close the feedback loop (in progress) | [Attention dependency graph](docs/adrs/057-evidence-driven-replanning-and-research.md#propose-and-challenge-the-dependency-graph), versioned adapters, requirement versus choice and bounded planner recovery. | Replay local, research and verified discovery evidence. Challenge necessity separately from availability. Suspend affected dependents, preserve unrelated Attention and checks, reject stale dispatch, and reconcile historical gaps without rewriting history or renewing authority. |
+| 2. Procedural knowledge and research | Gradle/JDK API and release checks, local memory and retrieval coverage, policy-bound external research. | Real toolchain probes, changed inputs, obsolete sources and denied research. |
+| 3. Attention and authority | Scoped objectives, stale instruction removal, successor admission and cumulative budgets across roles and modes. | Trace the actual worker input and prove stale work cannot dispatch or weaken acceptance. |
+| 4. Diagnostics and measurement | Decision summaries, scorecards, trace levels, intervention attribution, deterministic/LLM/human decision shares, avoided inference, time and token costs. | Matched runs and pilot sessions with explicit denominators; unknown attribution is not zero. |
+| 5. Deployment-aware delivery | Audience, trust boundaries, defensive tests, local Podman and operational handoff. | Compare local and shared intent, verify allow/deny/failure paths and require separate release authority. |
+| 6. Live acceptance | Project 53 successor from run 36 and independent fresh-plan prevention. | All 15 ADR criteria, including same-revision checks and artifact-linked runtime evidence. |
+
+Collect live evidence per slice where authorized. Label read-only replay, controlled fixtures and live delivery separately. Do not spend a Project 53 coding retry as a substitute for missing prerequisites.
+
 Deliverables:
 
 1. Define the ecosystem-neutral capability contract before implementing adapters: question, probe proposal, observation, and decision. Keep evidence reuse, planning, Attention, and retry authority in Orchard.

@@ -1,11 +1,23 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.analysis.RepositoryExecutionPlan
+import com.orchard.backend.attention.AttentionClaim
+import com.orchard.backend.attention.AttentionCondition
+import com.orchard.backend.attention.AttentionDependencyGraph
+import com.orchard.backend.attention.AttentionEvaluation
+import com.orchard.backend.attention.AttentionEvidence
+import com.orchard.backend.attention.AttentionEvidenceKind
+import com.orchard.backend.attention.AttentionFact
+import com.orchard.backend.attention.AttentionRequirement
 import com.orchard.backend.attention.CapabilityDecision
-import com.orchard.backend.attention.CapabilityObservation
+import com.orchard.backend.attention.CapabilityInventory
 import com.orchard.backend.attention.CapabilityQuestion
 import com.orchard.backend.attention.ProbeProposal
 import com.orchard.backend.attention.evaluate
 import com.orchard.backend.workspace.GreenfieldBuildReceipt
+import com.orchard.backend.workspace.PlanningReconciliation
+import com.orchard.backend.workspace.WorkDefinitionSubmission
+import com.orchard.backend.workspace.requiresPackage
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.time.Instant
@@ -51,8 +63,15 @@ internal data class GradleCapabilityReceipt(
     val outputHash: String,
     val observed: GradleCapabilities,
     val observedAt: String = Instant.now().toString(),
-) {
-    val hash: String get() = sha256Content(Json.encodeToString(this))
+) : CapabilityInventory {
+    val hash: String by lazy { sha256Content(Json.encodeToString(this)) }
+    override val source: String get() = hash
+    override val method: String get() = methodHash
+    override val environment: Map<String, String> by lazy {
+        mapOf("compiler" to observed.compilerJava, "classpath" to sha256Content(Json.encodeToString(observed.artifacts)),
+            "gradle" to observed.gradleVersion, "runtime" to runtime, "release" to observed.release.toString(),
+            "target" to observed.target)
+    }
 
     fun planningFacts(missingPackage: String? = null): GradlePlanningFacts {
         val namespace = missingPackage?.split('.')?.take(2)?.joinToString(".")
@@ -64,13 +83,16 @@ internal data class GradleCapabilityReceipt(
             observed.mainRoots, observed.testRoots, observed.artifacts.map { it.name }, examples)
     }
 
+    override fun measure(operation: String, scope: String): Boolean? {
+        if (scope != ":compileJava" || !operation.startsWith("package:")) return null
+        val present = operation.removePrefix("package:") in observed.packages
+        return present.takeIf { it || observed.complete }
+    }
+
     fun packageDecision(name: String): CapabilityDecision {
-        val probe = ProbeProposal(
-            CapabilityQuestion(buildHash, "package:$name", ":compileJava", true),
-            methodHash, mapOf("compiler" to observed.compilerJava, "classpath" to sha256Content(Json.encodeToString(observed.artifacts))),
-        )
-        val present = name in observed.packages
-        return probe.evaluate(CapabilityObservation(probe, hash, present.takeIf { it || observed.complete }))
+        val question = CapabilityQuestion(buildHash, "package:$name", ":compileJava", true)
+        val probe = ProbeProposal(question, capabilityMethodHash, environment + ("runtime" to capabilityRuntime))
+        return probe.evaluate(observe(question))
     }
 
     fun sourceDiagnostic(path: String): String? {
@@ -84,6 +106,44 @@ internal data class GradleCapabilityReceipt(
     }
 }
 
+internal fun compilePrerequisites(
+    plan: RepositoryExecutionPlan,
+    definition: WorkDefinitionSubmission,
+    productIntent: String,
+    inspection: GradleCapabilityReceipt?,
+    discovered: PlanningReconciliation? = null,
+    reported: Set<Pair<String, String>> = emptySet(),
+): AttentionEvaluation {
+    val delivery = requireNotNull(definition.greenfieldDelivery)
+    val receipt = inspection?.takeIf { it.buildHash == delivery.basis.buildReceiptHash }
+    val requirements = mutableListOf<AttentionRequirement>()
+    val observations = mutableListOf<AttentionEvidence>()
+    val environment = receipt?.let { sha256Content(Json.encodeToString(it.environment)) } ?: plan.baseRevision
+    val files = delivery.files.associateBy { it.path }
+    for (operation in plan.content.operations) {
+        val file = files[operation.path] ?: continue
+        val criteria = file.criterionIndexes.ifEmpty { definition.acceptanceCriteria.indices.toList() }
+        val names = file.compilePackages + reported.filter { it.first == file.path }.map { it.second }
+        for (name in names.distinct().sorted()) {
+            val claim = AttentionClaim("package:$name", AttentionCondition.AVAILABLE, ":compileJava", capabilityMethodHash, environment)
+            requirements += AttentionRequirement(operation.order, claim,
+                definition.requiresPackage(name) || productIntent.contains(name, ignoreCase = true), criteria)
+            if (receipt != null && receipt.observed.mainRoots.any { file.path.startsWith("$it/") }) {
+                observations += AttentionEvidence(claim,
+                    AttentionFact(AttentionEvidenceKind.LOCAL, receipt.hash, receipt.packageDecision(name)))
+            }
+        }
+        val check = discovered?.verified?.takeIf { it.path == file.path } ?: continue
+        val claim = AttentionClaim(Json.encodeToString(check), AttentionCondition.APPLICABLE, ":compileJava", apiMethodHash, environment)
+        requirements += AttentionRequirement(operation.order, claim, false, criteria)
+        if (receipt != null && discovered.supportedBy(receipt)) {
+            observations += AttentionEvidence(claim,
+                AttentionFact(AttentionEvidenceKind.VERIFIED_DISCOVERY, discovered.hash, CapabilityDecision.SUPPORTED))
+        }
+    }
+    return AttentionDependencyGraph(plan, requirements).evaluate(observations)
+}
+
 private val script by lazy {
     checkNotNull(GradleCapabilities::class.java.getResourceAsStream("/verification/gradle-capabilities.init.gradle"))
         .bufferedReader().use { it.readText() }
@@ -93,12 +153,59 @@ private val flags = listOf("--offline", "--no-daemon", "--dry-run", "--no-build-
 internal val capabilityMethodHash by lazy { sha256Content("$script\n${flags.joinToString(" ")}") }
 internal val capabilityRuntime get() = Runtime.version().toString()
 
+private val apiScript by lazy {
+    checkNotNull(GradleCapabilities::class.java.getResourceAsStream("/verification/gradle-api-checks.init.gradle"))
+        .bufferedReader().use { it.readText() }
+}
+internal val apiMethodHash by lazy { sha256Content("java-invocation-v1\n$capabilityMethodHash\n$apiScript") }
+
+@Serializable
+internal data class ApiDiscovery(val candidates: List<JavaApiCheck>)
+
+@Serializable
+internal data class JavaApiCheck(
+    val path: String, val owner: String, val operation: String, val member: String,
+    val parameters: List<String>, val result: String,
+) {
+    val packageName: String get() = owner.substringBeforeLast('.')
+
+    fun validFor(paths: List<String>): Boolean {
+        fun qualified(type: String) = type.length <= 200 && '.' in type &&
+            javax.lang.model.SourceVersion.isName(type) && type.all { it.isLetterOrDigit() || it in "_." }
+        fun type(value: String) = qualified(value) || value in setOf("boolean", "byte", "short", "int", "long", "float", "double", "char")
+        return path in paths && qualified(owner) && parameters.size <= 6 && parameters.all(::type) &&
+            when (operation) {
+                "CONSTRUCTOR" -> member.isEmpty() && result == owner
+                "STATIC", "INSTANCE" -> member.length in 1..100 && '.' !in member &&
+                    member.all { it.isLetterOrDigit() || it == '_' } && javax.lang.model.SourceVersion.isName(member) &&
+                    (result == "void" || type(result))
+                else -> false
+            }
+    }
+
+    fun source(index: Int): String {
+        require(validFor(listOf(path)) && index in 0..2)
+        val args = parameters.indices.joinToString { "p$it" }
+        val inputs = listOfNotNull(if (operation == "INSTANCE") "$owner receiver" else null) +
+            parameters.mapIndexed { i, type -> "$type p$i" }
+        val call = when (operation) {
+            "CONSTRUCTOR" -> "new $owner"
+            "STATIC" -> "$owner.$member"
+            else -> "receiver.$member"
+        }
+        val prefix = if (result == "void") "" else "return "
+        return "class ApiCheck$index { static $result check(${inputs.joinToString()}) throws Throwable { $prefix$call($args); } }"
+    }
+}
+
 internal fun GreenfieldBuildReceipt.supportsRootInspection(): Boolean =
     passed && gradleCompileEvidence?.requirement?.projectPaths == listOf(":") &&
         gradleCompileEvidence.testDiscovery?.observedTaskPaths == listOf(":test")
 
 internal fun CodingWorkspaceGateway.inspectRootGradle(
     path: String, receipt: GreenfieldBuildReceipt, checkoutCurrent: () -> Boolean,
+    checks: List<JavaApiCheck> = emptyList(),
+    reportChecks: (List<CapabilityDecision>) -> Unit = {},
 ): GradleCapabilityReceipt {
     require(receipt.supportsRootInspection() && checkoutCurrent()) { "A verified root Gradle scaffold is required." }
     val evidence = requireNotNull(receipt.gradleCompileEvidence)
@@ -109,7 +216,9 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
     val init = directory.resolve("probe.init.gradle")
     val report = directory.resolve("report.json")
     try {
-        Files.writeString(init, script)
+        require(checks.size <= 3)
+        checks.forEachIndexed { i, check -> Files.writeString(directory.resolve("ApiCheck$i.java"), check.source(i)) }
+        Files.writeString(init, if (checks.isEmpty()) script else "$script\n$apiScript")
         val command = test.copy(arguments = (test.arguments + flags).distinct() +
             listOf("--init-script", init.toString(), "-Dorchard.capabilities.report=$report"))
         val result = executeVerification(path, command)
@@ -127,8 +236,20 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
                 root.split('/').all { it.matches(Regex("""[\w-]+""")) }
             }
         ) { "Gradle inspection did not match the pinned toolchain or returned invalid paths." }
-        return GradleCapabilityReceipt(receipt.hash, capabilityMethodHash, capabilityRuntime, result.outputHash, observed)
+        if (checks.isNotEmpty()) {
+            val measurement = directory.resolve("checks.txt")
+            require(Files.isRegularFile(measurement, LinkOption.NOFOLLOW_LINKS) && Files.size(measurement) <= 128)
+            val decisions = Files.readAllLines(measurement).map(CapabilityDecision::valueOf)
+            require(decisions.size == checks.size)
+            reportChecks(decisions)
+        }
+        return GradleCapabilityReceipt(receipt.hash, if (checks.isEmpty()) capabilityMethodHash else apiMethodHash,
+            capabilityRuntime, result.outputHash, observed)
     } finally {
-        listOf(report, init, directory).forEach(Files::deleteIfExists)
+        checks.indices.forEach { i ->
+            Files.deleteIfExists(directory.resolve("ApiCheck$i.java"))
+            Files.deleteIfExists(directory.resolve("ApiCheck$i.class"))
+        }
+        listOf(directory.resolve("checks.txt"), report, init, directory).forEach(Files::deleteIfExists)
     }
 }

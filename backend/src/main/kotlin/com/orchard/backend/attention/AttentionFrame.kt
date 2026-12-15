@@ -95,6 +95,8 @@ data class AttentionFrame(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val compileCapabilities: AttentionAuthorityReference? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val dependencies: List<AttentionOperation> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     val hash: String = "",
 )
 
@@ -231,6 +233,7 @@ fun compileCodingAttentionFrame(
     projectPurpose: ProjectGenesisRevision? = null,
     failedCheck: EvidenceRecord? = null,
     compileCapabilities: AttentionAuthorityReference? = null,
+    evaluation: AttentionEvaluation? = null,
 ): AttentionFrame {
     require(projectPurpose == null || projectPurpose.admitted) { "Attention project purpose must be admitted." }
     val activeOrders = workPackage.operations.operations.map { it.order }.distinct().sorted()
@@ -335,6 +338,7 @@ fun compileCodingAttentionFrame(
         escalationConditions = workPackage.escalationConditions.distinct().sorted(),
         failedCheck = failedCheck?.toAttentionReference(),
         compileCapabilities = compileCapabilities,
+        dependencies = evaluation?.project(activeOrders).orEmpty(),
     )
     return draft.copy(hash = attentionFrameHash(draft))
 }
@@ -351,6 +355,7 @@ fun verifyCodingAttentionFrame(
     projectPurpose: ProjectGenesisRevision? = null,
     failedCheck: EvidenceRecord? = null,
     compileCapabilities: AttentionAuthorityReference? = null,
+    evaluation: AttentionEvaluation? = null,
 ): AttentionAdequacyReport {
     val diagnostics = buildList {
         if (frame.compileCapabilities != compileCapabilities) add("Attention does not match the current compile capabilities.")
@@ -381,6 +386,14 @@ fun verifyCodingAttentionFrame(
         }
         if (frame.checks != workPackage.checks.distinctBy { it.checkId }) add("Attention frame changes verification authority.")
         val activeOrders = workPackage.operations.operations.mapTo(linkedSetOf()) { it.order }
+        val current = evaluation?.project(activeOrders).orEmpty()
+        if (frame.dependencies != current) {
+            val affected = evaluation?.changesSince(frame.dependencies, activeOrders) ?: frame.dependencies.map { it.order }
+            add("Attention dependency evidence or scope changed for operations $affected.")
+        }
+        current.filter { it.order in activeOrders && it.decision != AttentionDecision.RETAIN }.forEach {
+            add("Operation ${it.order} is suspended: ${it.decision}.")
+        }
         if (frame.slice.activeOperationOrders.toSet() != activeOrders) add("Attention frame active slice does not match package operations.")
         val deferredOrders = plan.content.operations.filter { it.action != "VERIFY" && it.order !in activeOrders }.mapTo(linkedSetOf()) { it.order }
         if (frame.slice.deferredOperationOrders.toSet() != deferredOrders) add("Attention frame does not identify every deferred operation.")

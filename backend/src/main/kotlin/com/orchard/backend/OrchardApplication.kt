@@ -1720,6 +1720,7 @@ fun Application.workspaceApi(
                 ProposalGenerationStatus.WORK_ITEM_NOT_FOUND -> HttpStatusCode.NotFound
                 ProposalGenerationStatus.WORKFLOW_ALREADY_STARTED,
                 ProposalGenerationStatus.BUSY -> HttpStatusCode.Conflict
+                ProposalGenerationStatus.CHECKS_RECORDED -> HttpStatusCode.OK
                 ProposalGenerationStatus.RESOURCE_CAPACITY_UNAVAILABLE -> HttpStatusCode.TooManyRequests
                 ProposalGenerationStatus.RESOURCE_TELEMETRY_UNAVAILABLE -> HttpStatusCode.ServiceUnavailable
                 ProposalGenerationStatus.INVALID_OUTPUT -> HttpStatusCode.UnprocessableEntity
@@ -2016,7 +2017,9 @@ fun Application.workspaceApi(
                 return@post
             }
             val proposal = result.snapshot.definitionProposals.lastOrNull { it.proposal.content.successorOfRunId == runId }
-            if (result.status == ProposalGenerationStatus.CREATED && proposal != null) {
+            if (result.status == ProposalGenerationStatus.CHECKS_RECORDED) {
+                call.respond(HttpStatusCode.OK, mapOf("reconciliationHash" to result.diagnostic))
+            } else if (result.status == ProposalGenerationStatus.CREATED && proposal != null) {
                 call.respond(HttpStatusCode.Created, proposal.proposal)
             } else {
                 call.respond(HttpStatusCode.UnprocessableEntity, mapOf("status" to result.status.name, "message" to result.diagnostic))

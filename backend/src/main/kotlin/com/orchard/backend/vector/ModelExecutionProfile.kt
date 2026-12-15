@@ -63,7 +63,7 @@ enum class ModelOutputContract {
             JSON_OBJECT -> "json-object-v1"
             GENESIS_PROPOSAL -> "genesis-proposal-v2"
             GREENFIELD_BUILD -> "greenfield-build-files-v1"
-            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v3"
+            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v4"
             REPOSITORY_ANALYSIS_CANDIDATE -> "repository-analysis-candidate-v4"
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH -> "bounded-coding-tool-batch-v1"
             BOUNDED_LITERAL_REPLACEMENTS -> "bounded-literal-replacements-v1"
@@ -74,7 +74,8 @@ enum class ModelOutputContract {
             REPOSITORY_ANALYSIS_CANDIDATE -> mapOf("evidence" to 3, "reuse" to 2, "preservedInvariants" to 2, "nonGoals" to 2, "sourcePaths" to 12)
             GREENFIELD_BUILD -> mapOf("files" to com.orchard.backend.conversation.MAX_GREENFIELD_BUILD_FILES)
             GREENFIELD_FILE_PLAN -> mapOf("files" to com.orchard.backend.workspace.MAX_GREENFIELD_FILES,
-                "compilePackages" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES)
+                "compilePackages" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES,
+                "alternatives" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES)
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH, BOUNDED_LITERAL_REPLACEMENTS -> mapOf("operations" to 12)
             JSON_OBJECT, GENESIS_PROPOSAL -> emptyMap()
         }
@@ -266,6 +267,11 @@ private fun pinnedEvidenceArraySchema(schema: JsonObject, evidenceHashes: Map<St
 }
 
 @OptIn(ExperimentalSerializationApi::class)
+internal fun apiDiscoverySchema() = serializedOutputSchema(
+    com.orchard.backend.agent.ApiDiscovery.serializer().descriptor, mapOf("candidates" to 3, "parameters" to 6),
+)
+
+@OptIn(ExperimentalSerializationApi::class)
 private fun serializedOutputSchema(descriptor: SerialDescriptor, arrayLimits: Map<String, Int> = emptyMap()): JsonObject = buildJsonObject {
     val type = when (descriptor.kind) {
         PrimitiveKind.STRING -> "string"
@@ -286,7 +292,8 @@ private fun serializedOutputSchema(descriptor: SerialDescriptor, arrayLimits: Ma
             put("properties", buildJsonObject {
                 for (index in 0 until descriptor.elementsCount) {
                     val name = descriptor.getElementName(index)
-                    val nestedLimits = if (name == "files" && "compilePackages" in arrayLimits) arrayLimits else emptyMap()
+                    val nestedLimits = if ((name == "files" && "compilePackages" in arrayLimits) ||
+                        (name == "candidates" && "parameters" in arrayLimits)) arrayLimits else emptyMap()
                     val property = serializedOutputSchema(descriptor.getElementDescriptor(index), nestedLimits)
                     put(name, arrayLimits[name]?.let { JsonObject(property + ("maxItems" to JsonPrimitive(it))) } ?: property)
                 }

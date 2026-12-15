@@ -2,6 +2,15 @@ package com.orchard.backend.conversation
 
 import com.orchard.backend.agent.hasKotlinScriptCall
 import com.orchard.backend.agent.kotlinScriptLiteralStrings
+import com.orchard.backend.attention.AttentionClaim
+import com.orchard.backend.attention.AttentionCondition
+import com.orchard.backend.attention.AttentionDecision
+import com.orchard.backend.attention.AttentionDependencyGraph
+import com.orchard.backend.attention.AttentionEvidence
+import com.orchard.backend.attention.AttentionEvidenceKind
+import com.orchard.backend.attention.AttentionFact
+import com.orchard.backend.attention.AttentionRequirement
+import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.workspace.GRADLE_ROOT_BUILD_PATH
 import com.orchard.backend.workspace.stagedPlanHash
 import io.ktor.client.HttpClient
@@ -25,7 +34,33 @@ data class SpringBootBuildResearch(
     val diagnostic: String,
     val sources: List<BuildResearchSource>,
     val supportedVersion: String? = null,
-)
+    val checkedGradle: String? = null,
+    val checkedJdk: Int? = null,
+) {
+    internal fun decisionFor(gradle: String, jdk: Int): AttentionDecision {
+        val version = supportedVersion?.takeIf { it.isNotBlank() } ?: return AttentionDecision.INVESTIGATE
+        val publication = AttentionClaim("$SPRING_BOOT_GRADLE_PLUGIN:$version", AttentionCondition.AVAILABLE,
+            "plugin", "release-metadata-v1", SPRING_BOOT_PLUGIN_METADATA)
+        val support = publication.copy(condition = AttentionCondition.APPLICABLE,
+            method = "published-requirements-v1", environment = "$gradle:$jdk")
+        val graph = AttentionDependencyGraph(mapOf(1 to emptyList()), listOf(publication, support).map {
+            AttentionRequirement(1, it, mandatory = false, criterionIndexes = emptyList())
+        })
+        val evidence = sources.mapNotNull { source ->
+            val claim = when (source.url) {
+                SPRING_BOOT_PLUGIN_METADATA -> publication
+                requirementsSource(version) -> support.copy(environment = "$checkedGradle:$checkedJdk")
+                else -> return@mapNotNull null
+            }
+            AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.RESEARCH, source.contentHash, CapabilityDecision.SUPPORTED))
+        }
+        return graph.evaluate(evidence).decision
+    }
+}
+
+internal fun requirementsSource(version: String) =
+    "https://raw.githubusercontent.com/spring-projects/spring-boot/v$version/" +
+        "documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc"
 
 @Serializable
 data class BuildResearchSource(val url: String, val contentHash: String)
@@ -65,10 +100,7 @@ internal suspend fun researchSpringBootBuild(
         if ("<version>$version</version>" !in metadata) {
             return unknown("Maven Central did not list $version among the published Spring Boot plugin versions.")
         }
-        val docs = read(
-            "https://raw.githubusercontent.com/spring-projects/spring-boot/v$version/" +
-                "documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc",
-        )
+        val docs = read(requirementsSource(version))
         val javaSupport = JAVA_SUPPORT.find(docs)?.destructured
             ?: return unknown("The tagged Spring Boot $version documentation has no recognized Java support range.")
         val (minimumJava, maximumJava) = javaSupport
@@ -83,7 +115,7 @@ internal suspend fun researchSpringBootBuild(
         SpringBootBuildResearch(
             "Spring Boot $version is published and documents Gradle $gradleSupport and Java $minimumJava through $maximumJava. " +
                 "This is support documentation, not a passing build.",
-            sources.toList(), version,
+            sources.toList(), version, gradleVersion, jdkMajor,
         )
     } catch (error: IOException) {
         unknown(error.message ?: "An official public source could not be read.")

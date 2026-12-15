@@ -407,9 +407,13 @@ class PilotService(
                 model?.latencyMillis, model?.schemaValid)
         }
         val recovery = when {
-            review.plannerRejection != null -> "OWNER_REVIEW"
+            review.reconciliationBasis != null -> "DISCOVER"
+            review.discoveryStop != null -> "OWNER_REVIEW"
+            review.plannerRejection != null && review.successor == null -> "OWNER_REVIEW"
             review.inspectionBasis == null -> "OWNER_REVIEW"
             review.inspectionHash == null -> "INSPECT"
+            review.dependencyDecision == com.orchard.backend.attention.AttentionDecision.OWNER_REVIEW -> "OWNER_REVIEW"
+            review.dependencyDecision == com.orchard.backend.attention.AttentionDecision.INVESTIGATE -> "INVESTIGATE"
             review.packageDecision == "CONTRADICTED" || review.unwiredSources.isNotEmpty() -> "REPLAN"
             else -> "INVESTIGATE"
         }
@@ -540,6 +544,11 @@ internal fun compilePilotStatus(
         }
         val next = when {
             inspect != null -> inspect
+            coordinateSuccessor == null && review.reconciliationBasis != null -> PilotAction(
+                "discover-compile-alternatives", "POST", "/api/coding-worker/runs/${run.runId}/compile-successor",
+                "MODEL_DEFINITION", "Discover candidate API checks and verify them offline before requesting a revised plan.",
+                buildJsonObject { put("basis", review.reconciliationBasis) },
+            )
             successor != null && successor.acceptedDefinitionId == null -> PilotAction(
                 "accept-compile-successor", "POST", "/api/definition-proposals/${successor.proposal.proposalId}/accept",
                 "HUMAN_AUTHORITY", "Review the replacement file instructions and test locations before admitting the exact successor.",
@@ -562,7 +571,7 @@ internal fun compilePilotStatus(
             coordinateSuccessor == null && review.successor != null -> PilotAction(
                 "propose-compile-successor", "POST", "/api/coding-worker/runs/${run.runId}/compile-successor",
                 "MODEL_DEFINITION", "Ask the definition planner to revise only contradicted operations under the verified scaffold.",
-                buildJsonObject { put("basis", com.orchard.backend.workspace.stagedPlanHash(kotlinx.serialization.json.Json.encodeToString(review.successor))) },
+                buildJsonObject { put("basis", requireNotNull(review.proposalBasis)) },
             )
             else -> null
         }
