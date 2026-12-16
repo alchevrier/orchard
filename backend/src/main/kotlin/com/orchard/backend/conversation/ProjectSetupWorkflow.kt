@@ -221,7 +221,9 @@ class ProjectSetupWorkflow(
                             diagnostic = "Pending dispatch ${dispatch.dispatchId} cannot start: its clean scaffold or current initial definition is unavailable.")
                     val proposal = snapshot.definitionProposals.lastOrNull {
                         it.proposal.workItemId == dispatch.workItemId && it.acceptedDefinitionId == null &&
-                            it.proposal.content.definition.greenfieldDelivery?.let { plan -> context.diagnostic(plan) == null } == true
+                            it.proposal.content.definition.greenfieldDelivery?.let { plan ->
+                                context.diagnostic(plan, persistedProposal = true) == null
+                            } == true
                     }?.proposal
                     return ProjectSetupState(
                         ProjectSetupStatus.READY, projectId, genesis.phase,

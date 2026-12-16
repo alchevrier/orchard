@@ -7,6 +7,8 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Instant
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -67,12 +69,18 @@ data class ArchitectureDecision(
 )
 
 @Serializable
+data class AbsenceCheck(val capability: String, val verification: String)
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class RepositoryBlueprint(
     val rootName: String = "",
     val toolchain: String = "",
     val modules: List<String> = emptyList(),
     val verificationCommands: List<String> = emptyList(),
     val policyPackIds: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val absenceChecks: List<AbsenceCheck> = emptyList(),
 )
 
 @Serializable

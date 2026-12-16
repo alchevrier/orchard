@@ -4,6 +4,7 @@ import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.ExperienceContract
 import com.orchard.backend.workspace.GENESIS_READY
 import com.orchard.backend.workspace.ProjectGenesisRevision
+import com.orchard.backend.workspace.WorkflowEvent
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -11,6 +12,59 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PurposeCompletionTest {
+    @Test
+    fun `accepted outcome without a provider challenges the choice not the selected implementation`() {
+        val directory = createTempDirectory("orchard-absence-")
+        fun service() = ProjectCompletionAuthorityService(FileProjectCompletionAuthorityStore(directory))
+        val authority = service()
+        val control = PurposeDependencyControl("external service", "ISOLATION", "verify isolation")
+        val claim = contract().claims.single().copy(dependencyControl = control)
+        val contract = authority.recordContract(genesis(), listOf(claim))
+        val revision = "a".repeat(40)
+        val outcome = WorkflowEvent(1, 10, evidence(1, claim.verificationKind, claim.verificationMethod, revision, true))
+        val absence = WorkflowEvent(2, 10, evidence(2, control.absenceKind, control.absenceMethod, revision, true))
+        val observations = listOf(outcome, absence)
+        fun challenges(events: List<WorkflowEvent> = observations) =
+            service().dependencyChallenges(contract.projectId, contract.genesisHash, revision, events)
+        authority.linkEvidence(contract.hash, claim.claimId, 1, claim.observationBoundary, absenceEvidenceId = 2)
+        assertEquals(CapabilityDecision.UNRESOLVED, challenges().single().decision)
+        authority.recordAcceptance(contract.hash, claim.claimId, revision, true, "owner")
+        assertTrue(challenges(listOf(outcome)).isEmpty())
+        assertTrue(challenges(listOf(outcome, absence.copy(runId = 11))).isEmpty())
+        assertTrue(challenges(listOf(outcome, absence.copy(evidence = requireNotNull(absence.evidence)
+            .copy(revision = "b".repeat(40))))).isEmpty())
+        assertTrue(challenges(listOf(outcome, absence.copy(evidence = requireNotNull(absence.evidence)
+            .copy(command = claim.verificationMethod)))).isEmpty())
+        val challenge = challenges().single()
+        assertEquals(challenge, challenges().single())
+        assertEquals(3, authority.events().size)
+        authority.linkEvidence(contract.hash, claim.claimId, 1, claim.observationBoundary, absenceEvidenceId = 2)
+        assertEquals(challenge, challenges().single())
+        assertEquals(CapabilityDecision.UNRESOLVED, challenges(listOf(outcome,
+            absence.copy(evidence = requireNotNull(absence.evidence).copy(exitCode = 1, passed = false)))).single().decision)
+        val implementation = AttentionClaim(control.capability, AttentionCondition.NECESSARY, "worker", "trial", revision)
+        val choice = AttentionRequirement(1, implementation, false, listOf(0))
+        val supported = AttentionEvidence(implementation, AttentionFact(AttentionEvidenceKind.LOCAL, "trial", CapabilityDecision.SUPPORTED))
+        fun evaluate(required: Boolean): AttentionEvaluation {
+            val edges = listOf(challenge).outcomeEdges(choice.copy(mandatory = required), listOf(challenge.criterion))
+            return AttentionDependencyGraph(mapOf(1 to emptyList(), 2 to listOf(1), 3 to emptyList()),
+                listOf(choice) + edges.map { it.first }).evaluate(listOf(supported) + edges.mapNotNull { it.second })
+        }
+        val decision = evaluate(false)
+        val next = requireNotNull(decision.nextObjective())
+        assertEquals(AttentionDecision.REPLAN, next.decision)
+        assertEquals(listOf(1, 2), next.suspendedOrders)
+        assertEquals(claim.statement, next.requirement.purpose)
+        assertEquals(listOf("evidence:1:${"d".repeat(64)}", "evidence:2:${"d".repeat(64)}"), next.evidenceReferences)
+        assertEquals(AttentionDecision.RETAIN, decision.project(listOf(3)).single().decision)
+        assertEquals(AttentionDecision.OWNER_REVIEW, evaluate(true).decision)
+        assertTrue(listOf(challenge).outcomeEdges(choice, listOf(challenge.criterion.copy(verification = "other"))).isEmpty())
+        assertTrue(listOf(challenge).outcomeEdges(choice.copy(claim = implementation.copy(capability = "other")),
+            listOf(challenge.criterion)).isEmpty())
+        authority.recordAcceptance(contract.hash, claim.claimId, revision, false, "owner")
+        assertEquals(CapabilityDecision.UNRESOLVED, challenges().single().decision)
+    }
+
     @Test
     fun `project is done only when purpose claims have revision bound evidence and acceptance`() {
         val contract = contract()

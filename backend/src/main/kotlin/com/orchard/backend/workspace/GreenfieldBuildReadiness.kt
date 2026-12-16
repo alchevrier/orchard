@@ -5,8 +5,19 @@ import com.orchard.backend.agent.GradleCapabilityReceipt
 import com.orchard.backend.agent.capabilityMethodHash
 import com.orchard.backend.agent.capabilityRuntime
 import com.orchard.backend.agent.apiMethodHash
+import com.orchard.backend.agent.omissionMethodHash
 import com.orchard.backend.agent.JavaApiCheck
 import com.orchard.backend.attention.CapabilityDecision
+import com.orchard.backend.attention.DependencyTrial
+import com.orchard.backend.attention.AttentionTransition
+import com.orchard.backend.attention.AttentionClaim
+import com.orchard.backend.attention.AttentionCondition
+import com.orchard.backend.attention.AttentionDecision
+import com.orchard.backend.attention.AttentionDependencyGraph
+import com.orchard.backend.attention.AttentionEvidence
+import com.orchard.backend.attention.AttentionEvidenceKind
+import com.orchard.backend.attention.AttentionFact
+import com.orchard.backend.attention.AttentionRequirement
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -60,22 +71,62 @@ internal data class PlanningReconciliation(
     val probe: GradleCapabilityReceipt,
     val checks: List<JavaApiCheck> = emptyList(),
     val outcomes: List<CapabilityDecision> = emptyList(),
+    val transition: AttentionTransition? = null,
 ) {
     val hash: String get() = stagedPlanHash(Json.encodeToString(this))
     val verified: JavaApiCheck? get() = checks.getOrNull(outcomes.indexOf(CapabilityDecision.SUPPORTED))
     fun supportedBy(receipt: GradleCapabilityReceipt): Boolean =
+        (transition == null || transition.decision == AttentionDecision.RETAIN) &&
         inspectionHash == receipt.hash && probe.methodHash == apiMethodHash &&
             probe.buildHash == receipt.buildHash && probe.runtime == receipt.runtime &&
             probe.observed == receipt.observed && checks.size == outcomes.size &&
             verified != null && verified?.owner == candidateType
+
+    fun evaluated(context: GreenfieldPlanningContext): PlanningReconciliation {
+            val receipt = requireNotNull(context.inspection)
+            val files = requireNotNull(context.definition.greenfieldDelivery).files
+            val selected = verified ?: checks.first()
+            val order = files.indexOfFirst { it.path == selected.path } + 1
+            val file = files[order - 1]
+            val claim = AttentionClaim("alternative:${requireNotNull(context.successor).missingPackage}",
+                AttentionCondition.APPLICABLE, file.path, apiMethodHash, receipt.hash)
+            val requirement = AttentionRequirement(order, claim, false,
+                file.criterionIndexes.ifEmpty { context.definition.acceptanceCriteria.indices.toList() }, file.purpose)
+            val graph = AttentionDependencyGraph(files.indices.associate { it + 1 to emptyList<Int>() }, listOf(requirement))
+            val decision = when {
+                probe.observed != receipt.observed || probe.runtime != receipt.runtime || probe.buildHash != receipt.buildHash ||
+                    probe.methodHash != apiMethodHash -> CapabilityDecision.UNRESOLVED
+                verified != null -> CapabilityDecision.SUPPORTED
+                CapabilityDecision.UNRESOLVED in outcomes -> CapabilityDecision.UNRESOLVED
+                else -> CapabilityDecision.CONTRADICTED
+            }
+            val fact = AttentionFact(AttentionEvidenceKind.VERIFIED_DISCOVERY, probe.hash, decision)
+            return copy(transition = graph.transition(emptyList(), listOf(AttentionEvidence(claim, fact))))
+    }
+}
+
+@Serializable
+internal data class DependencyObservation(
+    val inspectionHash: String,
+    val methodHash: String,
+    val prerequisite: String,
+    val check: JavaApiCheck,
+    val outputHash: String,
+    val observedAt: String,
+    val trial: DependencyTrial,
+) {
+    val hash: String get() = stagedPlanHash(Json.encodeToString(this))
+    fun matches(receipt: GradleCapabilityReceipt, reason: DependencyJustification): Boolean =
+        methodHash == omissionMethodHash && inspectionHash == receipt.hash &&
+            prerequisite == reason.prerequisite && check == reason.check
 }
 
 class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptStore {
     private val inspectionPath = directory.resolve("gradle-capabilities.jsonl")
     private val inspections = loadRecoverableJsonl(inspectionPath, "gradle-capabilities") { line, _ ->
         val record = Json.decodeFromString<InspectionRecord>(line)
-        require(record.hash == (record.reconciliation?.hash ?: record.receipt?.hash) &&
-            (record.receipt == null) != (record.reconciliation == null)) { "Invalid Gradle inspection hash." }
+        require(listOfNotNull(record.receipt?.hash, record.reconciliation?.hash, record.dependency?.hash)
+            .singleOrNull() == record.hash) { "Invalid Gradle inspection hash." }
         record
     }.toMutableList()
 
@@ -84,6 +135,7 @@ class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptS
         val receipt: GradleCapabilityReceipt? = null,
         val hash: String,
         val reconciliation: PlanningReconciliation? = null,
+        val dependency: DependencyObservation? = null,
     )
 
     @Synchronized
@@ -92,6 +144,27 @@ class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptS
     }
 
     private val inspectionLock = Any()
+
+    @Synchronized
+    internal fun trials(receipt: GradleCapabilityReceipt?): List<DependencyObservation> =
+        if (receipt == null) emptyList() else inspections.mapNotNull { it.dependency }.filter { it.inspectionHash == receipt.hash }
+
+    internal fun challenge(
+        receipt: GradleCapabilityReceipt,
+        reasons: List<DependencyJustification>,
+        probe: (List<DependencyJustification>) -> List<DependencyObservation>,
+    ): List<DependencyObservation> = synchronized(inspectionLock) {
+        val known = trials(receipt)
+        val pending = reasons.distinctBy { it.prerequisite to it.check }.filterNot { reason ->
+            known.any { it.matches(receipt, reason) }
+        }
+        pending.chunked(3).forEach { batch ->
+            val measured = probe(batch)
+            require(measured.size == batch.size && measured.zip(batch).all { (fact, reason) -> fact.matches(receipt, reason) })
+            measured.forEach { record(InspectionRecord(hash = it.hash, dependency = it)) }
+        }
+        trials(receipt)
+    }
 
     @Synchronized
     internal fun reconciliation(executionId: Long): PlanningReconciliation? =

@@ -1,5 +1,10 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.attention.PurposeObservation
+import com.orchard.backend.attention.ProjectCompletionContract
+import com.orchard.backend.attention.PurposeClaimAcceptance
+import com.orchard.backend.attention.AttentionDecision
+import com.orchard.backend.attention.AttentionObjective
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -115,6 +120,8 @@ data class ContextManifest(
     val acceptanceContract: AcceptanceContract? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val repositoryCoordinateAdmission: RepositoryCoordinateAdmissionEvidence? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val purposeContractHash: String? = null,
 )
 
 @Serializable
@@ -188,6 +195,7 @@ data class TransitionDecision(
 )
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class WorkflowEvent(
     val eventId: Long,
     val runId: Long,
@@ -196,6 +204,8 @@ data class WorkflowEvent(
     val decision: TransitionDecision? = null,
     val producedEpisode: WorkEpisode? = null,
     val judgment: CriterionJudgment? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val purposeObservations: List<PurposeObservation> = emptyList(),
 )
 
 @Serializable
@@ -212,6 +222,7 @@ data class CriterionGateView(
 )
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class WorkflowRunView(
     val runId: Long,
     val createdAt: String,
@@ -225,7 +236,37 @@ data class WorkflowRunView(
     val judgments: List<CriterionJudgment> = emptyList(),
     val criterionGates: List<CriterionGateView> = emptyList(),
     val conversationCommand: ConversationCommandReference? = null,
-)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val purposeObservations: List<PurposeObservation> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val purposeContract: ProjectCompletionContract? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val purposeReviews: List<PurposeClaimAcceptance> = emptyList(),
+) {
+    fun currentPurposeObjective(planHash: String, active: Collection<Int>? = null): AttentionObjective? {
+        val current = purposeObservations.lastOrNull { it.planHash == planHash } ?: return null
+        val revision = evidence.singleOrNull { it.evidenceId == current.evidenceId }?.revision ?: return null
+        val applicable = purposeObservations.asReversed().filter { observation ->
+            observation.planHash == planHash && evidence.any {
+                it.evidenceId == observation.evidenceId && it.revision == revision
+            }
+        }.distinctBy { it.contractHash to it.claimId }
+        val reviews = purposeReviews.filter { review ->
+            review.targetRevision == revision && review.pair != null && applicable.any { it.pair == review.pair }
+        }
+        val pending = applicable.filter { observation ->
+            reviews.none { it.pair == observation.pair }
+        }.mapNotNull { it.objective }
+        // Each review already evaluates all dimensions of this capability in its contract.
+        val reviewed = reviews.asReversed().distinctBy { it.contractHash to it.objective?.requirement?.claim?.capability }
+            .mapNotNull { it.objective }
+        val objectives = (pending + reviewed).filter { objective ->
+            active == null || objective.suspendedOrders.any { it in active }
+        }
+        val decision = AttentionDecision.combine(objectives.map { it.decision })
+        return objectives.firstOrNull { it.decision == decision }
+    }
+}
 
 interface WorkflowMemoryStore {
     fun loadRuns(): List<WorkflowRun>

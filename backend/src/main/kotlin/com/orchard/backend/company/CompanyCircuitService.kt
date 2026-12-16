@@ -125,6 +125,7 @@ class CompanyCircuitService(
             )
         ) ?: return authorityFailure(projectId, "The first implementation task could not be created.")
         val verifications = preferredVerifications(genesis.blueprint, repository?.path)
+        val controls = genesis.blueprint?.absenceChecks.orEmpty().associateBy { it.verification }
         val definition = workspace.snapshot(MESSAGE_READY).workDefinitions.singleOrNull { it.workItemId == task.id }
         if (definition == null) {
             val result = workspace.submitWorkDefinition(
@@ -137,7 +138,8 @@ class CompanyCircuitService(
                     scope = genesis.components.flatMap { it.repositoryPaths }.distinct().ifEmpty { listOf("src") },
                     nonGoals = genesis.experience.mustNotFeelLike.ifEmpty { listOf("Implementing work outside the first admitted journey") },
                     constraints = genesis.decisions.map { it.decision }.ifEmpty { listOf("Preserve the admitted product genesis") },
-                    acceptanceCriteria = verifications.map { AcceptanceCriterion(genesis.experience.productPromise, it) },
+                    acceptanceCriteria = verifications.filterNot { it in controls }
+                        .map { AcceptanceCriterion(genesis.experience.productPromise, it) },
                 ),
             )
             if (result.status != WorkDefinitionStatus.RECORDED) return authorityFailure(
@@ -235,10 +237,16 @@ class CompanyCircuitService(
                         statement = level.statement.ifBlank { genesis.productIntent },
                         parentRequirementIds = level.parentRequirementIds,
                         criteria = verifications.map { verification ->
+                            val control = genesis.blueprint?.absenceChecks?.singleOrNull { it.verification == verification }
                             DesignCriterionSubmission(
-                                description = "The governed slice satisfies ${level.requirementId}.",
+                                description = when {
+                                    control != null -> "Verify absence of ${control.capability}."
+                                    !genesis.blueprint?.absenceChecks.isNullOrEmpty() -> genesis.experience.productPromise
+                                    else -> "The governed slice satisfies ${level.requirementId}."
+                                },
                                 verification = verification,
                                 gate = CRITERION_AUTOMATED,
+                                verifiesAbsenceOf = control?.capability,
                             )
                         },
                     )

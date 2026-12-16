@@ -4,7 +4,7 @@ import com.orchard.backend.agent.GradleScaffoldCompileEvidence
 import com.orchard.backend.agent.GradleScaffoldCompileRequirement
 import com.orchard.backend.agent.gradleScaffoldCompileRequirement
 import com.orchard.backend.conversation.ConversationObjectiveRevision
-import com.orchard.backend.conversation.requiresGradlePluginCompatibilityCheck
+import com.orchard.backend.agent.gradleApiLinkageFailure
 import com.orchard.backend.workspace.AcceptanceCriterion
 import com.orchard.backend.workspace.ArchitectureComponent
 import com.orchard.backend.workspace.ArchitectureDecision
@@ -95,9 +95,8 @@ internal fun compileGreenfieldBuildAttention(
     val blueprint = requireNotNull(genesis.blueprint)
     val definition = context.definition
     val failed = basis.latest?.takeUnless { it.passed }
-    val compatibilityRequired = failed?.takeIf { javaPrerequisite != null && it.exitCode != 0 }?.let { receipt ->
-        receipt.gradleCompileEvidence?.let { requiresGradlePluginCompatibilityCheck(it.gradleVersion, receipt.diagnostic) }
-    } == true
+    val compatibilityRequired = javaPrerequisite != null && failed?.gradleCompileEvidence != null &&
+        failed.exitCode != 0 && gradleApiLinkageFailure(failed.diagnostic) != null
     val gradleProbe = javaPrerequisite?.let {
         gradleScaffoldCompileRequirement(it.approvedLtsMajor, blueprint.gradleScaffoldProjects(), blueprint.verificationCommands)
     }

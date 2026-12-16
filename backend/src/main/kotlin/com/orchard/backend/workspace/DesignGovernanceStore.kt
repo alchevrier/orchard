@@ -20,10 +20,13 @@ const val CRITERION_AUTOMATED = "AUTOMATED"
 const val CRITERION_HUMAN = "HUMAN"
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class DesignCriterionSubmission(
     val description: String,
     val verification: String = "",
     val gate: String = CRITERION_AUTOMATED,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val verifiesAbsenceOf: String? = null,
 )
 
 @Serializable
@@ -94,12 +97,15 @@ data class DesignFinding(
 )
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class ContractCriterion(
     val criterionId: String,
     val requirementId: String,
     val description: String,
     val verification: String,
     val gate: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val verifiesAbsenceOf: String? = null,
 )
 
 @Serializable

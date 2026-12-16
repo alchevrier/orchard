@@ -41,6 +41,17 @@ class AttentionFrameTest {
         assertTrue(graph.evaluate(listOf(first, first)).changesSince(before.project(orders), orders).isEmpty())
         val observation = AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, "experiment-1", CapabilityDecision.CONTRADICTED))
         val after = graph.evaluate(listOf(observation))
+        val change = graph.transition(listOf(first), listOf(observation))
+        assertEquals(listOf(1, 2), change.changedOrders)
+        assertTrue(change.beforeHash != change.afterHash)
+        assertEquals(DependencyAction.SIMPLIFY, change.objective?.action)
+        val replay = graph.transition(listOf(observation), listOf(observation, observation))
+        assertTrue(replay.changedOrders.isEmpty())
+        assertEquals(change.afterHash, replay.afterHash)
+        val objective = requireNotNull(after.nextObjective())
+        assertEquals(1, objective.requirement.order)
+        assertEquals(listOf(1, 2), objective.suspendedOrders)
+        assertEquals(listOf("experiment-1"), objective.evidenceReferences)
         assertEquals(listOf(1, 2), after.changesSince(before.project(orders), orders))
         assertEquals(listOf(1, 2), after.project(listOf(2)).map { it.order })
         assertEquals(AttentionDecision.REPLAN, after.project(listOf(2)).last().decision)
@@ -59,6 +70,7 @@ class AttentionFrameTest {
         assertFalse(verifyCodingAttentionFrame(frame, plan, workPackage(), evaluation = repaired).adequate)
         val admitted = compileCodingAttentionFrame("CODING", 9, plan, workPackage(), scopeKinds(), evaluation = repaired)
         assertTrue(verifyCodingAttentionFrame(admitted, plan, workPackage(), evaluation = repaired).adequate)
+        assertEquals(null, repaired.nextObjective())
     }
 
     @Test

@@ -150,6 +150,9 @@ data class CompileCapabilityReview(
     val discoveryStop: String? = null,
     val suspendedOrders: List<Int> = emptyList(),
     val dependencyDecision: AttentionDecision? = null,
+    val dependencyObjective: com.orchard.backend.attention.AttentionObjective? = null,
+    val plannerObjective: com.orchard.backend.attention.AttentionObjective? = null,
+    val discoveryTransition: com.orchard.backend.attention.AttentionTransition? = null,
 ) {
     val proposalBasis: String? get() = successor?.let {
         val original = Json.encodeToString(it)
@@ -403,7 +406,9 @@ class CodingWorkerService(
         val inspection = workspace.gradleInspection(build.hash)
         val source = requireNotNull(run.workDefinition)
         val intent = workspace.admittedProductIntent(run.context.projectId, delivery.basis) ?: return review
-        val evaluation = compilePrerequisites(plan, source.definition, intent, inspection, reported = reported)
+        val evaluation = compilePrerequisites(plan, source.definition, intent, inspection, reported = reported,
+            trials = workspace.dependencyTrials(inspection),
+            challenges = workspace.outcomeChallenges(run.context.projectId, delivery.basis))
         val operations = plan.content.operations.associateBy { it.order }
         val dependencies = evaluation.project(operations.keys)
         val suspended = dependencies.filter { it.decision != AttentionDecision.RETAIN }
@@ -435,6 +440,9 @@ class CodingWorkerService(
             inspectionHash = inspection?.hash,
             suspendedOrders = suspended.map { it.order },
             dependencyDecision = decision,
+            dependencyObjective = evaluation.nextObjective(),
+            plannerObjective = planning?.dependencyObjective,
+            discoveryTransition = reconciliation?.transition,
             reconciliationBasis = discovery,
             reconciliationHash = reconciliation?.hash,
             compiledAlternative = reconciliation?.candidateType?.takeIf { correction != null },
@@ -672,6 +680,10 @@ class CodingWorkerService(
             } == true
         }
         if (repositoryAnalysis != null && executionPlan == null) {
+            newestPlan?.let { run.currentPurposeObjective(it.hash) }?.let {
+                return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED,
+                    diagnostic = "${it.action}: ${it.requirement.claim.capability} supersedes the prior assignment.")
+            }
             return CodingWorkerTickResult(CodingWorkerTickStatus.ANALYSIS_REQUIRED)
         }
         val latestStop = executionPlan?.let(::latestPersistenceStop)
@@ -877,12 +889,19 @@ class CodingWorkerService(
             workspace.compileSuccessorContext(run.context.workItemId, it)
                 ?: return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "Compile successor authority changed.")
         }
+        fun currentPrerequisites() = delivery?.let {
+            compilePrerequisites(requireNotNull(executionPlan), requireNotNull(run.workDefinition).definition,
+                projectPurpose?.productIntent.orEmpty(), inspection, successorContext?.reconciliation,
+                trials = workspace.dependencyTrials(inspection),
+                challenges = workspace.outcomeChallenges(run.context.projectId, it.basis))
+        }
         val attention = workPackage?.let { packageAuthority ->
             val plan = requireNotNull(executionPlan)
-            val evaluation = delivery?.let {
-                compilePrerequisites(plan, requireNotNull(run.workDefinition).definition, projectPurpose?.productIntent.orEmpty(),
-                    inspection, successorContext?.reconciliation)
+            run.currentPurposeObjective(plan.hash, packageAuthority.operations.operations.map { it.order })?.let {
+                return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED,
+                    diagnostic = "${it.action}: ${it.requirement.claim.capability} requires updated Attention before coding.")
             }
+            val evaluation = currentPrerequisites()
             val compileFacts = inspection?.let {
                 val facts = it.planningFacts()
                 AttentionAuthorityReference("GRADLE_COMPILE", it.buildHash, facts.receiptHash, Json.encodeToString(facts))
@@ -1173,7 +1192,12 @@ class CodingWorkerService(
         val requiredGreenfieldPaths = if (greenfieldCoding) requireNotNull(attention).ownershipPaths.toSet() else null
         val generation = try {
             lease.use {
-                if (delivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)?.hash != inspection?.hash) {
+                if (delivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)?.hash != inspection?.hash ||
+                    (attention != null && delivery != null && workspace.currentPurposeObjective(
+                        runId, requireNotNull(executionPlan).hash, attention.slice.activeOperationOrders) != null) ||
+                    (attention != null && delivery != null &&
+                        currentPrerequisites()?.project(attention.slice.activeOperationOrders) != attention.dependencies)
+                ) {
                     return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED,
                         "Attention evidence changed before inference; recompile the affected operations.")
                 }
@@ -1467,7 +1491,7 @@ class CodingWorkerService(
             }
             return failed
         }
-        val evidenceResult = submitEvidence(run, candidate, toolchainPolicy, requiredGradleProjects, gradleSuites)
+        val evidenceResult = submitEvidence(run, candidate, toolchainPolicy, requiredGradleProjects, gradleSuites, executionPlan)
         return if (evidenceResult == null) {
             if (workPackage != null) {
                 val pullRequest = runCatching {
@@ -1594,6 +1618,7 @@ class CodingWorkerService(
             .filter { run ->
                 if (requestedRunId != null) return@filter true
                 val plan = repositoryPlans.lastOrNull { it.runId == run.runId } ?: return@filter true
+                if (run.currentPurposeObjective(plan.hash) != null) return@filter false
                 val attempt = codingAttempts.lastOrNull { it.runId == run.runId && it.executionPlanHash == plan.hash }
                     ?: return@filter true
                 compileCapabilityReview(run, plan, attempt, executions) == null
@@ -1744,6 +1769,7 @@ class CodingWorkerService(
         toolchainPolicy: ResolvedToolchainPolicy,
         requiredGradleProjects: List<String>,
         requiredGradleSuites: Set<GradleTestSuite>,
+        executionPlan: RepositoryExecutionPlan?,
     ): String? {
         val requirements = run.workflow.evidenceContract.requirements
         val workspacePath = requireNotNull(run.context.workspaceReservation).path
@@ -1763,6 +1789,7 @@ class CodingWorkerService(
                 }
                 proof
             } else null
+            var singleVerification = false
             val observation = if (requirement.kind == "SOURCE_DIFF") {
                 VerificationObservation("", 0, sha256(candidate.changedPaths.joinToString("\n")), "Candidate source diff was committed.")
             } else if (moduleProof != null && moduleProof.exitCode != 0) {
@@ -1779,6 +1806,7 @@ class CodingWorkerService(
                         return "Evidence ${requirement.kind} has an invalid admitted verification command: ${it.message.orEmpty()}"
                     }
                 if (commands.isEmpty()) return "Evidence ${requirement.kind} has no admitted or repository verification command."
+                singleVerification = commands.size == 1 && moduleProof == null
                 val observations = commands.map { command ->
                         if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
                             return "Verification ${requirement.kind} is not running at candidate revision ${candidate.revision}."
@@ -1830,18 +1858,17 @@ class CodingWorkerService(
                         if (verifySuites) " Verified admitted suites: ${requiredGradleSuites.joinToString { "${it.taskPath} (${it.className})" }}." else "",
                 )
             }
-            val result = workspace.submitEvidence(
-                run.runId,
-                EvidenceSubmission(
-                    kind = requirement.kind,
-                    revision = candidate.revision,
-                    command = observation.command,
-                    exitCode = observation.exitCode,
-                    outputHash = observation.outputHash,
-                    summary = observation.summary,
-                    producer = CODING_EVIDENCE_PRODUCER,
-                ),
+            val submission = EvidenceSubmission(
+                kind = requirement.kind,
+                revision = candidate.revision,
+                command = observation.command,
+                exitCode = observation.exitCode,
+                outputHash = observation.outputHash,
+                summary = observation.summary,
+                producer = CODING_EVIDENCE_PRODUCER,
             )
+            val result = if (singleVerification) workspace.submitWorkerVerification(run.runId, submission, executionPlan)
+                else workspace.submitEvidence(run.runId, submission)
             if (result.status != WorkflowMutationStatus.RECORDED) {
                 return "Evidence ${requirement.kind} was rejected with ${result.status}."
             }

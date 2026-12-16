@@ -1,6 +1,10 @@
 package com.orchard.backend.attention
 
 import com.orchard.backend.analysis.RepositoryExecutionPlan
+import com.orchard.backend.workspace.stagedPlanHash
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -8,6 +12,20 @@ enum class AttentionCondition { AVAILABLE, APPLICABLE, NECESSARY }
 
 @Serializable
 enum class AttentionEvidenceKind { LOCAL, RESEARCH, VERIFIED_DISCOVERY }
+
+/** Compare the same obligation and check in one environment. An absent control is not a failed control. */
+@Serializable
+data class DependencyTrial(
+    val withDependency: CapabilityDecision,
+    val withoutDependency: CapabilityDecision,
+) {
+    val necessity: CapabilityDecision get() = when {
+        withDependency != CapabilityDecision.SUPPORTED -> CapabilityDecision.UNRESOLVED
+        withoutDependency == CapabilityDecision.SUPPORTED -> CapabilityDecision.CONTRADICTED
+        withoutDependency == CapabilityDecision.CONTRADICTED -> CapabilityDecision.SUPPORTED
+        else -> CapabilityDecision.UNRESOLVED
+    }
+}
 
 @Serializable
 enum class AttentionDecision {
@@ -45,11 +63,16 @@ data class AttentionFact(
 )
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class AttentionRequirement(
     val order: Int,
     val claim: AttentionClaim,
     val mandatory: Boolean,
     val criterionIndexes: List<Int>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val purpose: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val lossIfOmitted: String? = null,
 )
 
 @Serializable
@@ -65,6 +88,27 @@ data class AttentionOperation(
     val dependsOn: List<Int>,
     val prerequisites: List<AttentionDependency>,
     val decision: AttentionDecision,
+)
+
+@Serializable
+enum class DependencyAction { INVESTIGATE, RESTORE_CAPABILITY, REVISE_IMPLEMENTATION, SIMPLIFY, OWNER_REVIEW }
+
+@Serializable
+data class AttentionObjective(
+    val decision: AttentionDecision,
+    val requirement: AttentionRequirement,
+    val evidenceReferences: List<String>,
+    val suspendedOrders: List<Int>,
+    val action: DependencyAction = DependencyAction.INVESTIGATE,
+)
+
+@Serializable
+data class AttentionTransition(
+    val beforeHash: String,
+    val afterHash: String,
+    val changedOrders: List<Int>,
+    val decision: AttentionDecision,
+    val objective: AttentionObjective?,
 )
 
 /** A decision constrains existing authority. RETAIN never grants execution or satisfies a product check. */
@@ -95,6 +139,9 @@ internal class AttentionDependencyGraph(
         }) { "Incomplete Attention prerequisite." }
     }
 
+    fun transition(before: List<AttentionEvidence>, after: List<AttentionEvidence>): AttentionTransition =
+        evaluate(after).transitionFrom(evaluate(before))
+
     /** Inputs are the currently applicable observations, not an append-only history or model predictions. */
     fun evaluate(observations: List<AttentionEvidence>): AttentionEvaluation {
         val evidence = observations.filter { it.fact.reference.isNotBlank() }.distinct().groupBy({ it.claim }, { it.fact })
@@ -123,6 +170,34 @@ internal class AttentionDependencyGraph(
 
 class AttentionEvaluation internal constructor(private val operations: Map<Int, AttentionOperation>) {
     val decision: AttentionDecision = AttentionDecision.combine(operations.values.map { it.decision })
+
+    internal fun transitionFrom(previous: AttentionEvaluation): AttentionTransition {
+        val active = operations.keys
+        val prior = previous.project(active)
+        return AttentionTransition(stagedPlanHash(Json.encodeToString(prior)),
+            stagedPlanHash(Json.encodeToString(project(active))), changesSince(prior, active), decision, nextObjective())
+    }
+
+    /** Select a direct cause, never a downstream consumer as an additional edit target. */
+    fun nextObjective(): AttentionObjective? {
+        if (decision == AttentionDecision.RETAIN) return null
+        val cause = operations.values.asSequence().flatMap { it.prerequisites }.first { it.decision == decision }
+        val suspended = mutableSetOf(cause.requirement.order)
+        for (operation in operations.values) {
+            if (operation.dependsOn.any { it in suspended }) suspended.add(operation.order)
+        }
+        val action = when (decision) {
+            AttentionDecision.OWNER_REVIEW -> DependencyAction.OWNER_REVIEW
+            AttentionDecision.INVESTIGATE -> DependencyAction.INVESTIGATE
+            AttentionDecision.REPLAN -> when (cause.requirement.claim.condition) {
+                AttentionCondition.AVAILABLE -> DependencyAction.RESTORE_CAPABILITY
+                AttentionCondition.APPLICABLE -> DependencyAction.REVISE_IMPLEMENTATION
+                AttentionCondition.NECESSARY -> DependencyAction.SIMPLIFY
+            }
+            AttentionDecision.RETAIN -> error("Retained operations have no blocking objective.")
+        }
+        return AttentionObjective(decision, cause.requirement, cause.evidence.map { it.reference }.distinct(), suspended.toList(), action)
+    }
 
     fun project(active: Collection<Int>): List<AttentionOperation> {
         val relevant = active.toMutableSet()

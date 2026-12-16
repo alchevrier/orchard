@@ -162,7 +162,13 @@ class ModelProviderCatalogTest {
             val files = payload.getValue("format").jsonObject.getValue("properties").jsonObject.getValue("files").jsonObject
             assertEquals("12", files.getValue("maxItems").jsonPrimitive.content)
             val fields = files.getValue("items").jsonObject.getValue("properties").jsonObject
-            assertEquals(setOf("path", "purpose", "compilePackages", "alternatives", "criterionIndexes"), fields.keys)
+            assertEquals(setOf("path", "purpose", "compilePackages", "alternatives", "criterionIndexes", "justifications"), fields.keys)
+            val reasons = fields.getValue("justifications").jsonObject
+            assertEquals("12", reasons.getValue("maxItems").jsonPrimitive.content)
+            val reason = reasons.getValue("items").jsonObject.getValue("properties").jsonObject
+            assertEquals(setOf("prerequisite", "criterionIndex", "purpose", "lossIfOmitted", "check"), reason.keys)
+            val check = reason.getValue("check").jsonObject.getValue("properties").jsonObject
+            assertEquals("6", check.getValue("parameters").jsonObject.getValue("maxItems").jsonPrimitive.content)
             assertEquals("12", fields.getValue("alternatives").jsonObject.getValue("maxItems").jsonPrimitive.content)
             assertEquals("12", fields.getValue("compilePackages").jsonObject.getValue("maxItems").jsonPrimitive.content)
             if ("Plan against verified packages." in payload.getValue("prompt").jsonPrimitive.content) {

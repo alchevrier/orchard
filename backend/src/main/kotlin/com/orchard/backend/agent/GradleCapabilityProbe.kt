@@ -13,8 +13,11 @@ import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.CapabilityInventory
 import com.orchard.backend.attention.CapabilityQuestion
 import com.orchard.backend.attention.ProbeProposal
+import com.orchard.backend.attention.OutcomeChallenge
 import com.orchard.backend.attention.evaluate
 import com.orchard.backend.workspace.GreenfieldBuildReceipt
+import com.orchard.backend.workspace.DependencyObservation
+import com.orchard.backend.workspace.requirements
 import com.orchard.backend.workspace.PlanningReconciliation
 import com.orchard.backend.workspace.WorkDefinitionSubmission
 import com.orchard.backend.workspace.requiresPackage
@@ -113,6 +116,8 @@ internal fun compilePrerequisites(
     inspection: GradleCapabilityReceipt?,
     discovered: PlanningReconciliation? = null,
     reported: Set<Pair<String, String>> = emptySet(),
+    trials: List<DependencyObservation> = emptyList(),
+    challenges: List<OutcomeChallenge> = emptyList(),
 ): AttentionEvaluation {
     val delivery = requireNotNull(definition.greenfieldDelivery)
     val receipt = inspection?.takeIf { it.buildHash == delivery.basis.buildReceiptHash }
@@ -126,11 +131,18 @@ internal fun compilePrerequisites(
         val names = file.compilePackages + reported.filter { it.first == file.path }.map { it.second }
         for (name in names.distinct().sorted()) {
             val claim = AttentionClaim("package:$name", AttentionCondition.AVAILABLE, ":compileJava", capabilityMethodHash, environment)
-            requirements += AttentionRequirement(operation.order, claim,
-                definition.requiresPackage(name) || productIntent.contains(name, ignoreCase = true), criteria)
+            val mandatory = definition.requiresPackage(name) || productIntent.contains(name, ignoreCase = true)
+            requirements += AttentionRequirement(operation.order, claim, mandatory, criteria)
             if (receipt != null && receipt.observed.mainRoots.any { file.path.startsWith("$it/") }) {
                 observations += AttentionEvidence(claim,
                     AttentionFact(AttentionEvidenceKind.LOCAL, receipt.hash, receipt.packageDecision(name)))
+                if (receipt.packageDecision(name) != CapabilityDecision.SUPPORTED) continue
+                val reason = file.justifications.singleOrNull { it.prerequisite == name } ?: continue
+                reason.requirements(operation.order, mandatory, receipt, trials,
+                    criteria, definition.acceptanceCriteria, challenges).forEach { (edge, evidence) ->
+                    requirements += edge
+                    if (evidence != null) observations += evidence
+                }
             }
         }
         val check = discovered?.verified?.takeIf { it.path == file.path } ?: continue
@@ -158,12 +170,17 @@ private val apiScript by lazy {
         .bufferedReader().use { it.readText() }
 }
 internal val apiMethodHash by lazy { sha256Content("java-invocation-v1\n$capabilityMethodHash\n$apiScript") }
+private val omissionScript by lazy {
+    checkNotNull(GradleCapabilities::class.java.getResourceAsStream("/verification/gradle-omission.init.gradle"))
+        .bufferedReader().use { it.readText() }
+}
+internal val omissionMethodHash by lazy { sha256Content("$apiMethodHash\n$omissionScript") }
 
 @Serializable
 internal data class ApiDiscovery(val candidates: List<JavaApiCheck>)
 
 @Serializable
-internal data class JavaApiCheck(
+data class JavaApiCheck(
     val path: String, val owner: String, val operation: String, val member: String,
     val parameters: List<String>, val result: String,
 ) {
@@ -206,6 +223,8 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
     path: String, receipt: GreenfieldBuildReceipt, checkoutCurrent: () -> Boolean,
     checks: List<JavaApiCheck> = emptyList(),
     reportChecks: (List<CapabilityDecision>) -> Unit = {},
+    omit: List<String> = emptyList(),
+    reportControls: (List<CapabilityDecision>) -> Unit = {},
 ): GradleCapabilityReceipt {
     require(receipt.supportsRootInspection() && checkoutCurrent()) { "A verified root Gradle scaffold is required." }
     val evidence = requireNotNull(receipt.gradleCompileEvidence)
@@ -218,7 +237,15 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
     try {
         require(checks.size <= 3)
         checks.forEachIndexed { i, check -> Files.writeString(directory.resolve("ApiCheck$i.java"), check.source(i)) }
-        Files.writeString(init, if (checks.isEmpty()) script else "$script\n$apiScript")
+        if (omit.isNotEmpty()) {
+            require(omit.size == checks.size && omit.all { it.matches(Regex("""[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*""")) })
+            Files.write(directory.resolve("omit.txt"), omit)
+        }
+        Files.writeString(init, when {
+            omit.isNotEmpty() -> "$script\n$apiScript\n$omissionScript"
+            checks.isNotEmpty() -> "$script\n$apiScript"
+            else -> script
+        })
         val command = test.copy(arguments = (test.arguments + flags).distinct() +
             listOf("--init-script", init.toString(), "-Dorchard.capabilities.report=$report"))
         val result = executeVerification(path, command)
@@ -236,20 +263,27 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
                 root.split('/').all { it.matches(Regex("""[\w-]+""")) }
             }
         ) { "Gradle inspection did not match the pinned toolchain or returned invalid paths." }
-        if (checks.isNotEmpty()) {
-            val measurement = directory.resolve("checks.txt")
+        fun decisions(name: String): List<CapabilityDecision> {
+            val measurement = directory.resolve(name)
             require(Files.isRegularFile(measurement, LinkOption.NOFOLLOW_LINKS) && Files.size(measurement) <= 128)
             val decisions = Files.readAllLines(measurement).map(CapabilityDecision::valueOf)
             require(decisions.size == checks.size)
-            reportChecks(decisions)
+            return decisions
         }
-        return GradleCapabilityReceipt(receipt.hash, if (checks.isEmpty()) capabilityMethodHash else apiMethodHash,
-            capabilityRuntime, result.outputHash, observed)
+        if (checks.isNotEmpty()) reportChecks(decisions("checks.txt"))
+        if (omit.isNotEmpty()) reportControls(decisions("controls.txt"))
+        val method = when {
+            omit.isNotEmpty() -> omissionMethodHash
+            checks.isNotEmpty() -> apiMethodHash
+            else -> capabilityMethodHash
+        }
+        return GradleCapabilityReceipt(receipt.hash, method, capabilityRuntime, result.outputHash, observed)
     } finally {
         checks.indices.forEach { i ->
             Files.deleteIfExists(directory.resolve("ApiCheck$i.java"))
             Files.deleteIfExists(directory.resolve("ApiCheck$i.class"))
         }
-        listOf(directory.resolve("checks.txt"), report, init, directory).forEach(Files::deleteIfExists)
+        listOf(directory.resolve("checks.txt"), directory.resolve("controls.txt"), directory.resolve("omit.txt"),
+            report, init, directory).forEach(Files::deleteIfExists)
     }
 }

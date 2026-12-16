@@ -1,7 +1,5 @@
 package com.orchard.backend.conversation
 
-import com.orchard.backend.agent.hasKotlinScriptCall
-import com.orchard.backend.agent.kotlinScriptLiteralStrings
 import com.orchard.backend.attention.AttentionClaim
 import com.orchard.backend.attention.AttentionCondition
 import com.orchard.backend.attention.AttentionDecision
@@ -37,16 +35,19 @@ data class SpringBootBuildResearch(
     val checkedGradle: String? = null,
     val checkedJdk: Int? = null,
 ) {
-    internal fun decisionFor(gradle: String, jdk: Int): AttentionDecision {
-        val version = supportedVersion?.takeIf { it.isNotBlank() } ?: return AttentionDecision.INVESTIGATE
-        val publication = AttentionClaim("$SPRING_BOOT_GRADLE_PLUGIN:$version", AttentionCondition.AVAILABLE,
+    internal fun decisionFor(gradle: String, jdk: Int): AttentionDecision =
+        transitionFor(gradle, jdk).decision
+
+    internal fun transitionFor(gradle: String, jdk: Int): com.orchard.backend.attention.AttentionTransition {
+        val version = supportedVersion?.takeIf { it.isNotBlank() }
+        val publication = AttentionClaim("$SPRING_BOOT_GRADLE_PLUGIN:${version ?: "unresolved"}", AttentionCondition.AVAILABLE,
             "plugin", "release-metadata-v1", SPRING_BOOT_PLUGIN_METADATA)
         val support = publication.copy(condition = AttentionCondition.APPLICABLE,
             method = "published-requirements-v1", environment = "$gradle:$jdk")
         val graph = AttentionDependencyGraph(mapOf(1 to emptyList()), listOf(publication, support).map {
             AttentionRequirement(1, it, mandatory = false, criterionIndexes = emptyList())
         })
-        val evidence = sources.mapNotNull { source ->
+        val evidence = if (version == null) emptyList() else sources.mapNotNull { source ->
             val claim = when (source.url) {
                 SPRING_BOOT_PLUGIN_METADATA -> publication
                 requirementsSource(version) -> support.copy(environment = "$checkedGradle:$checkedJdk")
@@ -54,7 +55,7 @@ data class SpringBootBuildResearch(
             }
             AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.RESEARCH, source.contentHash, CapabilityDecision.SUPPORTED))
         }
-        return graph.evaluate(evidence).decision
+        return graph.transition(emptyList(), evidence)
     }
 }
 
@@ -129,38 +130,6 @@ internal fun declaredSpringBootVersion(files: List<GreenfieldBuildFile>): String
     return SPRING_BOOT_DECLARATION.findAll(plugins).singleOrNull()?.groupValues?.get(1)
 }
 
-internal fun springBootResearchWiringDiagnostic(files: List<GreenfieldBuildFile>, version: String): String? {
-    val content = files.singleOrNull { it.path == GRADLE_ROOT_BUILD_PATH }?.content ?: return null
-    val plugins = ROOT_PLUGINS.find(content)?.groupValues?.get(1) ?: return null
-    val literals = kotlinScriptLiteralStrings(content)
-    fun declares(coordinate: String): Boolean = literals.any { it == coordinate || it.startsWith("$coordinate:") }
-    return buildList {
-        if (!DEPENDENCY_MANAGEMENT_PLUGIN.containsMatchIn(plugins) &&
-            hasKotlinScriptCall(content, "dependencyManagement", requireBlock = true)) {
-            add("$GRADLE_ROOT_BUILD_PATH still uses dependencyManagement { ... }, but the plugins block does not apply " +
-                "io.spring.dependency-management. Remove that block. For Gradle's native BOM, put " +
-                """implementation(platform("org.springframework.boot:spring-boot-dependencies:$version")) inside dependencies { ... }.""")
-        }
-        if (declares("org.testcontainers:h2")) {
-            add("Remove org.testcontainers:h2: it is not published. Embedded H2 uses com.h2database:h2 without a container.")
-        }
-        if (version.substringBefore('.').toInt() >= 4 && declares("com.h2database:h2") && declares("org.liquibase:liquibase-core") &&
-            !declares("org.springframework.boot:spring-boot-starter-liquibase")) {
-            add("Use org.springframework.boot:spring-boot-starter-liquibase for Spring Boot-managed H2 migrations. " +
-                "Bare liquibase-core does not provide the Spring Boot and JDBC setup.")
-        }
-        if (hasKotlinScriptCall(content, "bootJar", requireBlock = true, topLevelOnly = true)) {
-            add("Configure bootJar through the Gradle task container (tasks.bootJar { ... }), not an unqualified root block. " +
-                "Keep packaging conditional on real main sources.")
-        }
-        if (declares("org.springframework.boot:spring-boot-starter-test") &&
-            !hasKotlinScriptCall(content, "useJUnitPlatform", "useJUnitJupiter")) {
-            add("The Spring Boot test starter brings JUnit Jupiter but does not select it for Gradle. " +
-                """Configure tasks.test { useJUnitPlatform() } and provide testRuntimeOnly("org.junit.platform:junit-platform-launcher").""")
-        }
-    }.takeIf { it.isNotEmpty() }?.joinToString("\n")
-}
-
 private fun gradleReleaseSupported(version: String, support: String): Boolean? {
     val release = GRADLE_RELEASE.matchEntire(version) ?: return null
     val (major, minor) = release.destructured
@@ -185,7 +154,4 @@ private val GRADLE_RANGE_SEPARATOR = Regex("""(?:, | (?:and|or) )(?=\d{1,3}\.x\b
 private val ROOT_PLUGINS = Regex("""\A(?:\s|//[^\r\n]*)*plugins[ \t]*\{([^{}]*)}""")
 private val SPRING_BOOT_DECLARATION = Regex(
     """(?m)^[ \t]*id\("org\.springframework\.boot"\)[ \t]+version[ \t]+"($STABLE_RELEASE)"[ \t]*(?://[^\r\n]*)?$""",
-)
-private val DEPENDENCY_MANAGEMENT_PLUGIN = Regex(
-    """(?m)^[ \t]*id\("io\.spring\.dependency-management"\)(?:[ \t]+version[ \t]+"[^"\r\n]+")?[ \t]*(?://[^\r\n]*)?$""",
 )

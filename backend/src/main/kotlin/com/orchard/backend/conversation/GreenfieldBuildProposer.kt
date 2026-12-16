@@ -85,8 +85,6 @@ class ModelGreenfieldBuildProposer(
                 """The failed build allows public release research. Before file edits, request exactly """ +
                     """{"${requiredCheck.actionId}":{"pluginId":"$SPRING_BOOT_GRADLE_PLUGIN","pluginVersion":"$researchTarget"}}. """ +
                     "Orchard will look up a published replacement for the pinned wrapper and JDK."
-            requiredCheck != null -> "The failed receipt identifies a removed Gradle API. Before proposing files, request " +
-                "${requiredCheck.actionId} for the exact plugin ID and version implicated by the failure and previousFiles."
             repair -> REPAIR_TASK
             else -> INITIAL_TASK
         }
@@ -101,29 +99,25 @@ class ModelGreenfieldBuildProposer(
                 "compiler. Configure the tasks only; do not generate or write any source files." +
                 if (it.admittedTestCommand == null) "" else
                     " Orchard then dry-runs ${it.admittedTestCommand} and resolves testRuntimeClasspath. Keep a real, " +
-                        "enabled test task configured for the chosen test framework. For JUnit Jupiter use " +
-                        """tasks.test { useJUnitPlatform() } and testRuntimeOnly("org.junit.platform:junit-platform-launcher")."""
+                        "enabled test task with discovery and runtime dependencies for the chosen test framework."
         } ?: "\n\nIf a build probe is needed, keep it minimal and return it only on an allowed path."
         val checks = instructions.availableChecks
         val hypothesisScope = when (instructions.hypothesisObservation) {
             is GreenfieldBuildHypothesisObservation.ActiveCompiler -> "\n\n$COMPILER_HYPOTHESIS_FOLLOW_UP"
+            is GreenfieldBuildHypothesisObservation.GradleLinkage ->
+                "\n\nThe receipt establishes the failed task and missing API, not the calling plugin. " +
+                    "Use previousFiles to propose a minimal repair for verification. Return edits, not another hypothesis."
             is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility -> {
                 val replacement = instructions.hypothesisObservation.publicResearch?.supportedVersion
                 "\n\n$PLUGIN_HYPOTHESIS_FOLLOW_UP" + replacement?.let {
-                    " Use the exact researched Spring Boot release $it in the root build plugins block. " +
-                        "Remove the old dependency-management plugin that calls the removed API; use Gradle's native BOM " +
-                        "with org.springframework.boot:spring-boot-dependencies:$it. With the Java plugin, assemble includes bootJar. " +
-                        "Use tasks.bootJar { ... } to make it conditional on real sources in the main source set so an empty scaffold can assemble " +
-                        "and the future app still gets an executable jar. Do not select a fake main class or disable packaging permanently. " +
-                        "If deferredDelivery requires Liquibase with embedded H2, use the Spring Boot Liquibase starter and the H2 driver, " +
-                        "not bare liquibase-core or Testcontainers."
+                    " Use the researched ${instructions.hypothesisObservation.pluginId} release $it in the root build plugins block. " +
+                        "Release support does not establish which dependencies or services are necessary. " +
+                        "Choose the simplest configuration satisfying deferredDelivery and the admitted checks. " +
+                        "Preserve application packaging without inventing a main class for the empty scaffold."
                 }.orEmpty()
             }
             null -> if (checks.isEmpty()) "" else "\n\n${hypothesisOptions(checks, requireNotNull(javaPrerequisite).approvedLtsMajor)}"
         }
-        val revisionScope = if (instructions.rejectedResearchDraftFiles.isEmpty()) "" else
-            "\n\nRevise rejectedResearchDraftFiles to fix rejectedDraftDiagnostic. Keep the same hypothesisObservation. " +
-                "Return only changed edits relative to the rejected draft; Orchard keeps the other draft edits."
         val lineCorrection = instructions.lineCorrection
         val feedbackWindow = instructions.feedbackWindow
         val apiGuidance = if (instructions.recoveryApiObservation != null) {
@@ -151,7 +145,7 @@ class ModelGreenfieldBuildProposer(
                 """ If the failure cannot be fixed on this line, return only {"blockedReason":"<why a wider edit is needed>"}.""" +
                 "\n\nBuild instructions:\n${Json.encodeToString(instructions.copy(previousFiles = emptyList(), rejectedResearchDraftFiles = emptyList()))}"
         } else {
-            "$BUILD_SCOPE$javaScope$compileScope\n\n$task$hypothesisScope$revisionScope\n\n${apiGuidance}Build instructions:\n${Json.encodeToString(instructions)}"
+            "$BUILD_SCOPE$javaScope$compileScope\n\n$task$hypothesisScope\n\n${apiGuidance}Build instructions:\n${Json.encodeToString(instructions)}"
         }
         val accounting = accountModelInput(prompt, provider.bindingProfile().withGptOssFinalChannel())
         val promptTokens = if (accounting.capacityEstablished) accounting.totalTokens else accounting.contentBytes
@@ -212,7 +206,7 @@ class ModelGreenfieldBuildProposer(
             "The failed build requires ${requiredCheck.actionId} before file edits.",
         )
         val edits = decodeBuildEdits(draft, repair)
-        val previous = instructions.rejectedResearchDraftFiles.ifEmpty { instructions.previousFiles }.associateBy { it.path }
+        val previous = instructions.previousFiles.associateBy { it.path }
         val revised = previous.toMutableMap()
         for ((path, content) in edits) {
             if (content == null) {
@@ -307,8 +301,8 @@ class ModelGreenfieldBuildProposer(
                                 "not other JDK installations or Gradle's selected toolchain. The default has already been checked."
                         GreenfieldBuildCheck.GRADLE_PLUGIN_COMPATIBILITY ->
                             """- {"${check.actionId}":{"pluginId":"exact plugin ID","pluginVersion":"exact version"}} checks """ +
-                                "documented conflicts against the pinned Gradle wrapper from the failed build receipt. " +
-                                "Use it when a plugin or removed Gradle API could explain the failure. It does not run Gradle."
+                                "the failed receipt for Gradle API linkage evidence. A missing API alone cannot identify " +
+                                "the responsible plugin. This check does not run Gradle."
                     }
                 }
 

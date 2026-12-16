@@ -63,7 +63,7 @@ enum class ModelOutputContract {
             JSON_OBJECT -> "json-object-v1"
             GENESIS_PROPOSAL -> "genesis-proposal-v2"
             GREENFIELD_BUILD -> "greenfield-build-files-v1"
-            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v4"
+            GREENFIELD_FILE_PLAN -> "greenfield-file-plan-v5"
             REPOSITORY_ANALYSIS_CANDIDATE -> "repository-analysis-candidate-v4"
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH -> "bounded-coding-tool-batch-v1"
             BOUNDED_LITERAL_REPLACEMENTS -> "bounded-literal-replacements-v1"
@@ -75,7 +75,8 @@ enum class ModelOutputContract {
             GREENFIELD_BUILD -> mapOf("files" to com.orchard.backend.conversation.MAX_GREENFIELD_BUILD_FILES)
             GREENFIELD_FILE_PLAN -> mapOf("files" to com.orchard.backend.workspace.MAX_GREENFIELD_FILES,
                 "compilePackages" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES,
-                "alternatives" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES)
+                "alternatives" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES,
+                "justifications" to com.orchard.backend.workspace.MAX_COMPILE_PACKAGES, "parameters" to 6)
             BOUNDED_CODING_TOOL_BATCH, GREENFIELD_CODING_TOOL_BATCH, BOUNDED_LITERAL_REPLACEMENTS -> mapOf("operations" to 12)
             JSON_OBJECT, GENESIS_PROPOSAL -> emptyMap()
         }
@@ -293,7 +294,7 @@ private fun serializedOutputSchema(descriptor: SerialDescriptor, arrayLimits: Ma
                 for (index in 0 until descriptor.elementsCount) {
                     val name = descriptor.getElementName(index)
                     val nestedLimits = if ((name == "files" && "compilePackages" in arrayLimits) ||
-                        (name == "candidates" && "parameters" in arrayLimits)) arrayLimits else emptyMap()
+                        (name in setOf("candidates", "justifications", "check") && "parameters" in arrayLimits)) arrayLimits else emptyMap()
                     val property = serializedOutputSchema(descriptor.getElementDescriptor(index), nestedLimits)
                     put(name, arrayLimits[name]?.let { JsonObject(property + ("maxItems" to JsonPrimitive(it))) } ?: property)
                 }

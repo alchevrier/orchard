@@ -212,6 +212,9 @@ fun main() {
         projectArchiveStore = FileProjectArchiveStore(OrchardPaths.WORKSPACE_DIR),
         requireRepositoryCoordinateAdmission = true,
         greenfieldBuildReceipts = greenfieldBuildReceipts,
+        completionAuthority = com.orchard.backend.attention.ProjectCompletionAuthorityService(
+            com.orchard.backend.attention.FileProjectCompletionAuthorityStore(OrchardPaths.WORKSPACE_DIR),
+        ),
     )
     val machineCapacityMonitor = SystemMachineCapacityMonitor()
     val modelProviderCatalogStore = FileModelProviderCatalogStore(OrchardPaths.WORKSPACE_DIR)
@@ -1787,6 +1790,17 @@ fun Application.workspaceApi(
             }
             val result = workspace.recordAttempt(runId, request)
             call.respond(workflowMutationStatus(result.status, HttpStatusCode.Created), result.snapshot)
+        }
+        post("/api/workflow-runs/{runId}/purpose-reviews") {
+            val runId = call.parameters["runId"]?.toLongOrNull()
+            val request = runCatching { call.receive<com.orchard.backend.attention.PurposeReview>() }.getOrNull()
+            if (runId == null || runId <= 0 || request == null) {
+                call.respond(HttpStatusCode.BadRequest)
+                return@post
+            }
+            val plan = repositoryAnalysis?.plans()?.lastOrNull { it.runId == runId }
+            val result = workspace.reviewPurpose(runId, request, plan)
+            call.respond(workflowMutationStatus(result.status, HttpStatusCode.OK), result.snapshot)
         }
         post("/api/workflow-runs/{runId}/criterion-judgments") {
             val runId = call.parameters["runId"]?.toLongOrNull()

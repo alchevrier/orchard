@@ -245,6 +245,17 @@ class ProjectGenesisTest {
             assertEquals(ProjectGenesisStatus.RECORDED, workspace.advanceProjectGenesis(1, architectureSubmission(current())).status)
             val basis = current()
             val submission = blueprintSubmission(basis)
+            if (classification == PROJECT_GREENFIELD_LOCAL) {
+                val blueprint = requireNotNull(submission.blueprint).copy(toolchain = "gradle",
+                    verificationCommands = listOf("outcome", "isolation"))
+                val control = com.orchard.backend.workspace.AbsenceCheck("optional.service", "isolation")
+                for (controls in listOf(listOf(control.copy(verification = "unlisted")),
+                    listOf(control, control.copy(capability = "other", verification = "outcome")))) {
+                    assertEquals(ProjectGenesisStatus.INVALID_TRANSITION, workspace.advanceProjectGenesis(1,
+                        submission.copy(blueprint = blueprint.copy(absenceChecks = controls))).status)
+                    assertEquals(basis, current())
+                }
+            }
             val result = workspace.advanceProjectGenesis(1,
                 submission.copy(blueprint = requireNotNull(submission.blueprint).copy(toolchain = "maven")))
             assertEquals(

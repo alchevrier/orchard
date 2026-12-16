@@ -221,10 +221,9 @@ class GreenfieldBuildCapability(
         }
         if (proposal.buildResearchObservationHash != null) {
             gradleDraftSyntaxIssue(proposal.files)?.let { throw IllegalArgumentException(it.diagnostic) }
-            val version = requireNotNull(declaredSpringBootVersion(proposal.files)) {
+            requireNotNull(declaredSpringBootVersion(proposal.files)) {
                 "The researched repair must declare Spring Boot in the root build plugins block."
             }
-            springBootResearchWiringDiagnostic(proposal.files, version)?.let { throw IllegalArgumentException(it) }
         }
         require(basis.receipts.none { it.patchHash == proposal.patchHash }) {
             "A build repair must change the previously failed build configuration."

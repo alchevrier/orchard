@@ -1,0 +1,45 @@
+gradle.projectsEvaluated { build ->
+    if (build.parent != null) return
+    build.taskGraph.whenReady {
+        def main = build.rootProject.tasks.getByName("compileJava")
+        def directory = new File(System.getProperty("orchard.capabilities.report")).parentFile
+        def metadata = main.javaCompiler.get().metadata
+        def compiler = main.javaCompiler.get().executablePath.asFile
+        def release = main.options.release.orNull
+        def target = release == null ? ["-source", main.sourceCompatibility, "-target", main.targetCompatibility] :
+            ["--release", release.toString()]
+        def packages = new File(directory, "omit.txt").readLines("UTF-8")
+        def providers = packages.collectEntries { [(it): new HashSet()] }
+        def classpath = main.classpath.files
+        classpath.each { file ->
+            if (!file.isFile() || !file.name.endsWith(".jar")) return
+            new JarFile(file, false, JarFile.OPEN_READ, Runtime.Version.parse(metadata.languageVersion.toString())).withCloseable { jar ->
+                jar.versionedStream().forEach { entry ->
+                    def name = entry.name
+                    int slash = name.lastIndexOf('/')
+                    if (slash > 0 && name.endsWith(".class")) {
+                        providers[name.substring(0, slash).replace('/', '.')]?.add(file)
+                    }
+                }
+            }
+        }
+        def outcomes = []
+        packages.eachWithIndex { pkg, i ->
+            def omitted = providers[pkg]
+            if (omitted.isEmpty()) {
+                outcomes.add("UNRESOLVED")
+                return
+            }
+            def filtered = classpath.findAll { !omitted.contains(it) }.collect { it.absolutePath }.join(File.pathSeparator)
+            def source = new File(directory, "ApiCheck${i}.java")
+            def result = build.rootProject.providers.exec {
+                executable compiler
+                args target + ["-proc:none", "-encoding", "UTF-8", "-classpath", filtered ?: directory.path,
+                    "-sourcepath", directory.path, "-d", directory.path, source.path]
+                ignoreExitValue = true
+            }.result.get()
+            outcomes.add(result.exitValue == 0 ? "SUPPORTED" : result.exitValue == 1 ? "CONTRADICTED" : "UNRESOLVED")
+        }
+        new File(directory, "controls.txt").setText(outcomes.join("\n"), "UTF-8")
+    }
+}

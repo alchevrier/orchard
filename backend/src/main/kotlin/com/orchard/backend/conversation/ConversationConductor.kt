@@ -1,10 +1,11 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.attention.GreenfieldBuildCheck
+
 import com.orchard.backend.agent.CandidatePullRequest
 import com.orchard.backend.agent.CandidatePullRequestCorrection
 import com.orchard.backend.agent.CandidatePullRequestReview
 import com.orchard.backend.agent.GradleScriptApiEvidence
-import com.orchard.backend.agent.GradleScriptLineIssue
 import com.orchard.backend.attention.GreenfieldBuildFailure
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
@@ -813,7 +814,6 @@ class ConversationConductorService(
         rejectedDraftDiagnostic: String? = null,
     ): ConversationOperationResult {
         var revisingResearchDraft = false
-        var reportedSyntaxIssue: GradleScriptLineIssue? = null
         val receiptLineRepair = proposal.instructions.lineCorrection?.fromGradle == true
         fun fail(status: ConversationOperationStatus, diagnostic: String): ConversationOperationResult {
             val message = if (status == ConversationOperationStatus.REJECTED && (receiptLineRepair || revisingResearchDraft)) {
@@ -840,6 +840,17 @@ class ConversationConductorService(
                 ?: return fail(ConversationOperationStatus.REJECTED, "The failed build receipt has no matching command and edits for Attention.")
         }.orEmpty()
         var instructions = proposal.instructions.copy(previousFiles = priorFiles, rejectedDraftDiagnostic = rejectedDraftDiagnostic)
+        if (instructions.requiredCheck == GreenfieldBuildCheck.GRADLE_PLUGIN_COMPATIBILITY &&
+            instructions.springBootResearchTarget == null) {
+            val linkage = frame.gradleLinkage()
+                ?: return fail(ConversationOperationStatus.REJECTED, "Missing Gradle linkage evidence for the required check.")
+            if (!buildFrameIsCurrent()) {
+                return fail(ConversationOperationStatus.REJECTED, "Build authority changed before checking Gradle linkage.")
+            }
+            appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, linkage.summary(),
+                "GREENFIELD_BUILD_HYPOTHESIS", frame.hash, linkage.hash)
+            instructions = instructions.copy(hypothesisObservation = linkage)
+        }
         if (proposal.feedbackKind == GreenfieldBuildFeedbackKind.API_RECOVERY) {
             val workflow = requireNotNull(projectSetup)
             val evidence = try {
@@ -918,12 +929,10 @@ class ConversationConductorService(
                             return fail(ConversationOperationStatus.REJECTED,
                                 "The repair must use the researched Spring Boot $replacement in the root build plugins block.")
                         }
-                        val wiringDiagnostic = springBootResearchWiringDiagnostic(draft.files, replacement)
-                        val diagnostic = listOfNotNull(syntaxIssue?.diagnostic, wiringDiagnostic).joinToString("\n")
-                        if (diagnostic.isNotEmpty()) {
-                            val canCorrectLine = frame.activeBuild.allowResearchSyntaxLineCorrection && wiringDiagnostic == null &&
-                                syntaxIssue != null && !syntaxIssue.repeats(reportedSyntaxIssue)
-                            if (lineCorrection != null || rejectedDraftDiagnostic != null || (revisingResearchDraft && !canCorrectLine)) {
+                        if (syntaxIssue != null) {
+                            val diagnostic = syntaxIssue.diagnostic
+                            if (lineCorrection != null || rejectedDraftDiagnostic != null || revisingResearchDraft ||
+                                !frame.activeBuild.allowResearchSyntaxLineCorrection) {
                                 return fail(ConversationOperationStatus.REJECTED, diagnostic)
                             }
                             if (!buildFrameIsCurrent()) {
@@ -932,11 +941,10 @@ class ConversationConductorService(
                             appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, diagnostic,
                                 "GREENFIELD_BUILD_DRAFT_REJECTION", frame.hash, research.hash)
                             revisingResearchDraft = true
-                            reportedSyntaxIssue = syntaxIssue
                             instructions = instructions.copy(
                                 rejectedDraftDiagnostic = diagnostic,
                                 rejectedResearchDraftFiles = draft.files,
-                                syntaxCorrection = syntaxIssue.takeIf { canCorrectLine },
+                                syntaxCorrection = syntaxIssue,
                             )
                             continue
                         }
@@ -965,11 +973,17 @@ class ConversationConductorService(
                     val observation = if (researchTarget != null && checked is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility) {
                         checked.copy(publicResearch = springBootBuildResearch(checked.gradleVersion, checked.approvedJdkMajor))
                     } else checked
-                    appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, observation.summary(),
+                    val transition = (observation as? GreenfieldBuildHypothesisObservation.GradlePluginCompatibility)?.let {
+                        it.publicResearch?.transitionFor(it.gradleVersion, it.approvedJdkMajor)
+                    }
+                    val summary = observation.summary() + transition?.let {
+                        " Attention ${it.beforeHash} -> ${it.afterHash}: ${it.decision}; changed ${it.changedOrders}."
+                    }.orEmpty()
+                    appendActivity(source.conversationId, objective.objectiveId, ACTIVITY_ATTENTION, summary,
                         "GREENFIELD_BUILD_HYPOTHESIS", frame.hash, observation.hash)
                     if (observation is GreenfieldBuildHypothesisObservation.GradlePluginCompatibility && researchTarget != null) {
                         val research = requireNotNull(observation.publicResearch)
-                        val decision = research.decisionFor(observation.gradleVersion, observation.approvedJdkMajor)
+                        val decision = requireNotNull(transition).decision
                         if (decision != com.orchard.backend.attention.AttentionDecision.RETAIN) {
                             return fail(ConversationOperationStatus.REJECTED,
                                 "$decision: No applicable publication and compatibility evidence. ${research.diagnostic}")

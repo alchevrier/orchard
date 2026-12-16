@@ -62,6 +62,21 @@ sealed class GreenfieldBuildHypothesisObservation {
     }
 
     @Serializable
+    @SerialName("gradleLinkage")
+    data class GradleLinkage(
+        override val frameHash: String,
+        val receiptHash: String,
+        val gradleVersion: String,
+        val task: String,
+        val missingApi: String,
+    ) : GreenfieldBuildHypothesisObservation() {
+        override val outcome: GreenfieldBuildHypothesisOutcome get() = GreenfieldBuildHypothesisOutcome.UNKNOWN
+        override fun summary(): String =
+            "Gradle $gradleVersion task $task reported a missing API: $missingApi. " +
+                "The calling plugin is unknown. Source: receipt:$receiptHash."
+    }
+
+    @Serializable
     @SerialName("gradlePluginCompatibility")
     data class GradlePluginCompatibility(
         override val frameHash: String,
@@ -105,49 +120,29 @@ internal fun testGreenfieldBuildHypothesis(
     }
 }
 
+internal fun GreenfieldBuildAttentionFrame.gradleLinkage(): GreenfieldBuildHypothesisObservation.GradleLinkage? {
+    val failure = activeBuild.failedEvidence ?: return null
+    val gradle = failure.gradleCompileEvidence ?: return null
+    val (task, method) = gradleApiLinkageFailure(failure.diagnostic) ?: return null
+    return GreenfieldBuildHypothesisObservation.GradleLinkage(hash, failure.receiptHash, gradle.gradleVersion, task, method)
+}
+
 private fun checkGradlePluginCompatibility(
     frame: GreenfieldBuildAttentionFrame,
     request: GreenfieldBuildResponse.CheckGradlePluginCompatibility,
 ): GreenfieldBuildHypothesisObservation.GradlePluginCompatibility {
     val build = frame.activeBuild
-    val gradleVersion = requireNotNull(build.failedEvidence?.gradleCompileEvidence).gradleVersion
+    val failure = requireNotNull(build.failedEvidence)
+    val gradleVersion = requireNotNull(failure.gradleCompileEvidence).gradleVersion
     val approvedJdk = requireNotNull(build.javaPrerequisite).approvedLtsMajor
-    val probe = ProbeProposal(
-        CapabilityQuestion(build.claimId, "plugin-compatible", request.pluginId, expected = true),
-        "gradle-plugin-conflicts-v1",
-        mapOf("gradle" to gradleVersion, "jdk" to approvedJdk.toString(), "plugin" to request.pluginVersion),
-    )
-    val documentedConflict = if (GRADLE_9_RELEASE.matches(gradleVersion)) {
-        when (request.pluginId to request.pluginVersion) {
-            "io.spring.dependency-management" to "1.1.4" ->
-                "This release calls LenientConfiguration.getArtifacts(Spec), removed in Gradle 9. " +
-                    "Version 1.1.5 removed that call; that fix alone does not establish compatibility. " +
-                    "Use a compatible plugin release or Gradle's native BOM support." to
-                    "https://github.com/spring-gradle-plugins/dependency-management-plugin/issues/381"
-            "org.springframework.boot" to "3.2.5" ->
-                "Spring Boot 3.2.5 requires Gradle 7.5 through 8.x, not Gradle 9." to
-                    "https://docs.spring.io/spring-boot/docs/3.2.5/gradle-plugin/reference/htmlsingle/#introduction"
-            else -> null
-        }
-    } else null
-    val evidence = documentedConflict?.let { CapabilityObservation(probe, it.second, measured = false) }
+    val linkage = frame.gradleLinkage()
     return GreenfieldBuildHypothesisObservation.GradlePluginCompatibility(
         frame.hash, request.pluginId, request.pluginVersion, gradleVersion, approvedJdk,
-        probe.evaluate(evidence).toBuildOutcome(),
-        documentedConflict?.first ?: "No checked compatibility rule covers this exact plugin and Gradle release. No build was run.",
-        documentedConflict?.second,
+        GreenfieldBuildHypothesisOutcome.UNKNOWN,
+        linkage?.summary() ?: "The failed build does not establish compatibility of the requested plugin release.",
+        "receipt:${failure.receiptHash}",
     )
 }
-
-private val GRADLE_9_RELEASE = Regex("9\\.\\d+(?:\\.\\d+)?")
-private const val REMOVED_LENIENT_ARTIFACTS =
-    "java.util.Set org.gradle.api.artifacts.LenientConfiguration.getArtifacts(org.gradle.api.specs.Spec)"
-
-internal fun requiresGradlePluginCompatibilityCheck(gradleVersion: String, diagnostic: String): Boolean =
-    GRADLE_9_RELEASE.matches(gradleVersion) && gradleApiLinkageFailure(diagnostic)?.second == REMOVED_LENIENT_ARTIFACTS
-
-internal fun GradleScriptLineIssue.repeats(other: GradleScriptLineIssue?): Boolean =
-    other?.path == path && other.error.sourceLine.trim() == error.sourceLine.trim() && other.error.message == error.message
 
 internal fun GradleScriptLineIssue.replaceLine(files: List<GreenfieldBuildFile>, replacement: String): List<GreenfieldBuildFile> = files.map { file ->
     if (file.path != path) file else {

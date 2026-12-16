@@ -1,6 +1,9 @@
 package com.orchard.backend.agent
 
 import com.orchard.backend.attention.CapabilityDecision
+import com.orchard.backend.attention.AttentionObjective
+import com.orchard.backend.attention.AttentionTransition
+import com.orchard.backend.workspace.DependencyJustification
 import com.orchard.backend.attention.PrerequisiteFinding
 import com.orchard.backend.workspace.PackageAlternative
 
@@ -313,7 +316,7 @@ class DefinitionIntelligenceService(
             $envelopeJson
         """.trimIndent() else if (greenfield == null) "$systemPrompt\n\nAuthoritative workflow step envelope:\n$envelopeJson" else """
             Plan one coherent first implementation of the original requirement using the admitted Genesis and verification commands below.
-            Return only {"files":[{"path":"exact/relative/name.ext","purpose":"what this file must implement or verify","criterionIndexes":[]${if (greenfield.inspection != null) ""","compilePackages":[],"alternatives":[]""" else ""}}]}.
+            Return only {"files":[{"path":"exact/relative/name.ext","purpose":"what this file must implement or verify","criterionIndexes":[]${if (greenfield.inspection != null) ""","compilePackages":[],"alternatives":[],"justifications":[]""" else ""}}]}.
             Connect each operation to the zero-based acceptanceCriteria indexes it serves. [] retains all checks. Never drop an existing obligation.
             Use 1 to $MAX_GREENFIELD_FILES exact files, enough for the runnable implementation and all requested tests in a single change.
             For an existing file, choose only one of editablePaths. Orchard decides whether to create or modify each file from the scaffold.
@@ -322,6 +325,9 @@ class DefinitionIntelligenceService(
             not just report success. Keep the admitted module layout, behavior, decisions, and verification commands.
             $moduleRequirement
             $revisionInstruction
+            ${if (greenfield.inspection != null) """For each compilePackages entry justify one capability against a zero-based admitted criterion:
+            {"prerequisite":"external.package","criterionIndex":0,"purpose":"required capability","lossIfOmitted":"what would break","check":{"path":"same file path","owner":"qualified.Type","operation":"INSTANCE","member":"method","parameters":[],"result":"qualified.Type"}}.
+            Use a concrete call the implementation needs, not an artificial use. Use STATIC, INSTANCE or CONSTRUCTOR (empty member, result = owner), qualified Java types or primitives, at most six parameters. Orchard tests the same call with and without the provider. Prefer existing capabilities. Do not invent product requirements.""" else ""}
             ${if (greenfield.inspection != null) """Challenge optional dependencies: for each interchangeable package in compilePackages, supply an alternatives entry {"prerequisite":"chosen.package","alternative":"other.package"} where possible. Do not change product requirements. Orchard verifies package presence independently; a package is not proof of API compatibility.""" else ""}
             ${if (greenfield.inspection != null) "Use observed main and test roots. List exact external Java package names needed by each main Java file in compilePackages (not JDK packages, test dependencies or artifact names). Use [] for none. Do not assume unlisted frameworks or APIs newer than the compiler release." else ""}
 
@@ -420,6 +426,9 @@ class DefinitionIntelligenceService(
             return result(ProposalGenerationStatus.CHECKS_RECORDED, evidence.hash)
         }
         var prerequisites = emptyList<PrerequisiteFinding>()
+        var objective: AttentionObjective? = null
+        var transition: AttentionTransition? = null
+        var inspectingDependencies = false
         val decoded = if (outputWithinBudget) {
             runCatching {
                 if (greenfield == null) strictOutputJson.decodeFromString<DefinitionProposalOutput>(generation.text)
@@ -432,11 +441,20 @@ class DefinitionIntelligenceService(
                             file.compilePackages,
                             file.alternatives,
                             file.criterionIndexes,
+                            file.justifications,
                         )
                     }
                     val files = if (successor == null) proposed else greenfield.successorFiles(proposed)
                     val definition = greenfield.definitionFor(files)
-                    val diagnostic = greenfield.diagnostic(requireNotNull(definition.greenfieldDelivery)) { prerequisites = it }
+                    val diagnostic = greenfield.diagnostic(requireNotNull(definition.greenfieldDelivery),
+                        verify = { reasons ->
+                            inspectingDependencies = true
+                            workspace.challengeDependencies(greenfield, reasons, LocalCodingWorkspaceGateway())
+                                .also { inspectingDependencies = false }
+                        },
+                        onObjective = { objective = it },
+                        onTransition = { transition = it },
+                    ) { prerequisites = it }
                     require(diagnostic == null) { requireNotNull(diagnostic) }
                     reconciliation?.verified?.let { check ->
                         val file = proposed.single { it.path == check.path }
@@ -463,14 +481,23 @@ class DefinitionIntelligenceService(
             output != null,
             admission.evidence,
             prerequisites = prerequisites,
+            dependencyObjective = objective,
+            dependencyTransition = transition,
             compileRejection = if (greenfield == null || output != null) null else when {
                 !outputWithinBudget -> "OUTPUT_BUDGET"
+                inspectingDependencies -> "DEPENDENCY_INSPECTION_FAILED"
+                objective != null -> "DEPENDENCY_${objective?.decision}"
                 prerequisites.any { it.decision == CapabilityDecision.CONTRADICTED } -> "UNAVAILABLE_PACKAGE"
                 prerequisites.any { it.decision == CapabilityDecision.UNRESOLVED } -> "UNRESOLVED_PACKAGE"
                 else -> "INVALID_PROPOSAL"
             },
         ) ?: return result(ProposalGenerationStatus.STORAGE_UNAVAILABLE)
         if (output == null) {
+            val failure = decoded?.exceptionOrNull()
+            if (inspectingDependencies && failure is java.io.IOException) {
+                return result(ProposalGenerationStatus.STORAGE_UNAVAILABLE, "Dependency inspection failed: ${failure.message}")
+            }
+            if (objective != null) return result(ProposalGenerationStatus.INVALID_OUTPUT, requireNotNull(failure?.message))
             val diagnostic = if (!outputWithinBudget) {
                 "Model output exceeded the execution profile budget."
             } else {
@@ -533,6 +560,8 @@ class DefinitionIntelligenceService(
         resourceAdmission: com.orchard.backend.resource.ResourceAdmissionEvidence,
         compileRejection: String? = null,
         prerequisites: List<PrerequisiteFinding> = emptyList(),
+        dependencyObjective: AttentionObjective? = null,
+        dependencyTransition: AttentionTransition? = null,
     ) = workspace.recordModelExecution(
         ModelExecutionObservationDraft(
             profile = profile,
@@ -549,6 +578,8 @@ class DefinitionIntelligenceService(
             resourceAdmission = resourceAdmission,
             compileRejection = compileRejection,
             prerequisites = prerequisites,
+            dependencyObjective = dependencyObjective,
+            dependencyTransition = dependencyTransition,
         )
     )
 
@@ -588,6 +619,7 @@ internal data class GreenfieldFileIntent(
     val compilePackages: List<String> = emptyList(),
     val alternatives: List<PackageAlternative> = emptyList(),
     val criterionIndexes: List<Int> = emptyList(),
+    val justifications: List<DependencyJustification> = emptyList(),
 )
 
 @Serializable

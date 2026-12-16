@@ -1,6 +1,20 @@
 package com.orchard.backend.workspace
 
 import com.orchard.backend.agent.GradleCapabilityReceipt
+import com.orchard.backend.agent.JavaApiCheck
+import com.orchard.backend.agent.omissionMethodHash
+import com.orchard.backend.analysis.RepositoryExecutionPlan
+import com.orchard.backend.attention.AttentionClaim
+import com.orchard.backend.attention.AttentionCondition
+import com.orchard.backend.attention.AttentionDependencyGraph
+import com.orchard.backend.attention.AttentionEvaluation
+import com.orchard.backend.attention.AttentionEvidence
+import com.orchard.backend.attention.AttentionEvidenceKind
+import com.orchard.backend.attention.AttentionFact
+import com.orchard.backend.attention.AttentionRequirement
+import com.orchard.backend.attention.AttentionObjective
+import com.orchard.backend.attention.OutcomeChallenge
+import com.orchard.backend.attention.outcomeEdges
 import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.PrerequisiteFinding
 
@@ -30,6 +44,83 @@ data class GreenfieldDeliveryBasis(
 data class PackageAlternative(val prerequisite: String, val alternative: String)
 
 @Serializable
+data class DependencyJustification(
+    val prerequisite: String,
+    val criterionIndex: Int,
+    val purpose: String,
+    val lossIfOmitted: String,
+    val check: JavaApiCheck,
+)
+
+internal fun DependencyJustification.requirements(
+    order: Int, mandatory: Boolean, receipt: GradleCapabilityReceipt,
+    observations: List<DependencyObservation>,
+    criteria: List<Int>, admitted: List<AcceptanceCriterion>, challenges: List<OutcomeChallenge>,
+): List<Pair<AttentionRequirement, AttentionEvidence?>> {
+    val observation = observations.singleOrNull { it.matches(receipt, this) }
+    val trial = observation?.trial
+    fun edge(condition: AttentionCondition, decision: CapabilityDecision?): Pair<AttentionRequirement, AttentionEvidence?> {
+        val claim = AttentionClaim(prerequisite, condition, check.path, omissionMethodHash,
+            stagedPlanHash("${receipt.hash}:${kotlinx.serialization.json.Json.encodeToString(check)}"))
+        val requirement = AttentionRequirement(order, claim, mandatory, listOf(criterionIndex), purpose, lossIfOmitted)
+        val evidence = if (observation == null || decision == null) null else
+            AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, observation.hash, decision))
+        return requirement to evidence
+    }
+    val implementation = edge(AttentionCondition.NECESSARY, null).first
+    val alternatives = challenges.outcomeEdges(implementation.copy(criterionIndexes = criteria), admitted)
+    if (alternatives.isNotEmpty() && trial == null) return alternatives
+    val applicable = edge(AttentionCondition.APPLICABLE, trial?.withDependency)
+    if (trial?.withDependency != CapabilityDecision.SUPPORTED) return listOf(applicable) + alternatives
+    // Removing a provider jar can also remove other packages. Only credit a direct type reference.
+    val referencesPackage = (check.parameters + check.owner + check.result).any { it.substringBeforeLast('.', "") == prerequisite }
+    val necessity = if (!referencesPackage && trial.necessity == CapabilityDecision.SUPPORTED)
+        CapabilityDecision.UNRESOLVED else trial.necessity
+    return listOf(applicable, edge(AttentionCondition.NECESSARY, necessity)) + alternatives
+}
+
+internal fun WorkDefinitionSubmission.observationEvaluation(
+    challenge: OutcomeChallenge, intent: String, plan: RepositoryExecutionPlan? = null,
+    related: List<OutcomeChallenge> = listOf(challenge),
+): AttentionEvaluation? {
+    val files = greenfieldDelivery?.files ?: return null
+    val capability = challenge.claim.capability
+    val mandatory = requiresPackage(capability) || intent.contains(capability, true)
+    val operations = plan?.content?.operations
+    val dependencies = operations?.associate { it.order to it.dependsOnOrders }
+        ?: files.indices.associate { it + 1 to emptyList<Int>() }
+    val orders = operations?.map { it.order to it.path } ?: files.mapIndexed { index, file -> index + 1 to file.path }
+    val edges = orders.flatMap { (order, path) ->
+        val file = files.singleOrNull { it.path == path } ?: return@flatMap emptyList()
+        val reason = file.justifications.singleOrNull { it.prerequisite == capability }
+            ?: return@flatMap emptyList()
+        val criteria = file.criterionIndexes.ifEmpty { acceptanceCriteria.indices.toList() }
+        val requirement = AttentionRequirement(order, challenge.claim, mandatory, criteria,
+            reason.purpose, reason.lossIfOmitted)
+        related.outcomeEdges(requirement, acceptanceCriteria)
+    }
+    if (edges.isEmpty()) return null
+    return AttentionDependencyGraph(dependencies, edges.map { it.first }).evaluate(edges.mapNotNull { it.second })
+}
+
+private fun evaluateJustifications(
+    files: List<GreenfieldFileOperation>, definition: WorkDefinitionSubmission, intent: String,
+    receipt: GradleCapabilityReceipt, observations: List<DependencyObservation>,
+    challenges: List<OutcomeChallenge>,
+): AttentionEvaluation {
+    val edges = files.flatMapIndexed { index, file ->
+        file.justifications.flatMap { reason ->
+            reason.requirements(index + 1, definition.requiresPackage(reason.prerequisite) ||
+                intent.contains(reason.prerequisite, true), receipt, observations,
+                file.criterionIndexes.ifEmpty { definition.acceptanceCriteria.indices.toList() },
+                definition.acceptanceCriteria, challenges)
+        }
+    }
+    return AttentionDependencyGraph(files.indices.associate { it + 1 to emptyList<Int>() }, edges.map { it.first })
+        .evaluate(edges.mapNotNull { it.second })
+}
+
+@Serializable
 @OptIn(ExperimentalSerializationApi::class)
 data class GreenfieldFileOperation(
     val path: String,
@@ -41,6 +132,8 @@ data class GreenfieldFileOperation(
     val alternatives: List<PackageAlternative> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val criterionIndexes: List<Int> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val justifications: List<DependencyJustification> = emptyList(),
 )
 
 @Serializable
@@ -130,6 +223,8 @@ internal data class GreenfieldPlanningContext(
     val inspection: GradleCapabilityReceipt? = null,
     val successor: CompileSuccessor? = null,
     val reconciliation: PlanningReconciliation? = null,
+    val trials: List<DependencyObservation> = emptyList(),
+    val challenges: List<OutcomeChallenge> = emptyList(),
 ) {
     val buildPrepared: Boolean get() = basis.buildReceiptHash != null
     val editablePaths: List<String> = trackedPaths.filter {
@@ -203,7 +298,14 @@ internal data class GreenfieldPlanningContext(
         }
     }
 
-    fun diagnostic(plan: GreenfieldDeliveryPlan, record: (List<PrerequisiteFinding>) -> Unit = {}): String? {
+    fun diagnostic(
+        plan: GreenfieldDeliveryPlan,
+        persistedProposal: Boolean = false,
+        verify: ((List<DependencyJustification>) -> List<DependencyObservation>)? = null,
+        onObjective: (AttentionObjective) -> Unit = {},
+        onTransition: ((com.orchard.backend.attention.AttentionTransition) -> Unit)? = null,
+        record: (List<PrerequisiteFinding>) -> Unit = {},
+    ): String? {
         if (plan.basis != basis) return "The admitted Genesis, definition, dispatch, or scaffold revision changed."
         if (plan.successor != successor) return "The compile successor authority changed."
         if (successor != null) {
@@ -300,10 +402,46 @@ internal data class GreenfieldPlanningContext(
         blueprint?.gradleSourceOwnershipDiagnostic(admittedPaths)?.let { return it }
         if (!buildPrepared) greenfieldGradleModules(projects, admittedPaths).buildWiringDiagnostic()?.let { return it }
         record(findings)
-        val blocked = findings.firstOrNull { it.decision != CapabilityDecision.SUPPORTED } ?: return null
-        return if (blocked.decision == CapabilityDecision.CONTRADICTED) {
+        val blocked = findings.firstOrNull { it.decision != CapabilityDecision.SUPPORTED }
+        if (blocked != null) return if (blocked.decision == CapabilityDecision.CONTRADICTED) {
             "The verified compile classpath lacks ${blocked.prerequisite} required by ${blocked.path}. ${blocked.nextObjective}"
         } else blocked.nextObjective
+        val proposed = plan.files.filter { successor == null || it.path in successor.affectedPaths }
+        // Pre-v5 proposals could declare packages but did not capture omission checks.
+        if (persistedProposal && plan.files.all { it.justifications.isEmpty() }) return null
+        for (file in proposed) {
+            if (file.justifications.map { it.prerequisite }.sorted() != file.compilePackages.sorted()) {
+                return "Justify each declared dependency exactly once for ${file.path}."
+            }
+            for (reason in file.justifications) {
+                if (reason.criterionIndex !in file.criteria() || !reason.check.validFor(listOf(file.path)) ||
+                    listOf(reason.purpose, reason.lossIfOmitted).any { text ->
+                        text.isBlank() || text.length > 240 || text.any(Char::isISOControl) || "<|" in text
+                    }
+                ) return "Invalid dependency purpose, omission challenge, criterion or check for ${file.path}."
+            }
+        }
+        val reasons = plan.files.flatMap { it.justifications }
+        if (reasons.isEmpty()) return null
+        val receipt = requireNotNull(inspection)
+        val observed = if (verify == null) trials else {
+            val pending = plan.files.flatMap { file ->
+                file.justifications.filterNot { reason ->
+                    file.criteria().any { index ->
+                        challenges.any { it.matches(reason.prerequisite, definition.acceptanceCriteria[index]) }
+                    }
+                }
+            }
+            if (pending.isEmpty()) trials else verify(pending)
+        }
+        val evaluation = evaluateJustifications(plan.files, definition, genesis.productIntent, receipt, observed, challenges)
+        onTransition?.invoke(evaluation.transitionFrom(
+            evaluateJustifications(plan.files, definition, genesis.productIntent, receipt, trials, challenges)))
+        val objective = evaluation.nextObjective() ?: return null
+        onObjective(objective)
+        val requirement = objective.requirement
+        return "${objective.decision}: ${requirement.claim.condition} challenged for ${requirement.claim.capability} " +
+            "at ${requirement.claim.scope}, criteria ${requirement.criterionIndexes.joinToString()}. ${requirement.purpose?.take(240)}"
     }
 
     private fun GreenfieldFileOperation.criteria(): List<Int> =

@@ -516,7 +516,7 @@ Scope is fixed to [ADR 057 acceptance evidence](docs/adrs/057-evidence-driven-re
 
 | Slice | Scope | Evidence gate |
 | --- | --- | --- |
-| 1. Close the feedback loop (in progress) | [Attention dependency graph](docs/adrs/057-evidence-driven-replanning-and-research.md#propose-and-challenge-the-dependency-graph), versioned adapters, requirement versus choice and bounded planner recovery. | Replay local, research and verified discovery evidence. Challenge necessity separately from availability. Suspend affected dependents, preserve unrelated Attention and checks, reject stale dispatch, and reconcile historical gaps without rewriting history or renewing authority. |
+| 1. Close the feedback loop (in progress) | [Attention dependency graph](docs/adrs/057-evidence-driven-replanning-and-research.md#propose-and-challenge-the-dependency-graph), versioned adapters, requirement versus choice and bounded planner recovery. Controlled tests cover automatic delivery contracts, paired checks, explicit review, simplification and stale dispatch rejection. | Replay local, research and verified discovery evidence. Demonstrate live collection and linking of real outcome controls. Suspend affected dependents, preserve unrelated Attention and checks, reject stale dispatch, and reconcile historical gaps without rewriting history or renewing authority. |
 | 2. Procedural knowledge and research | Gradle/JDK API and release checks, local memory and retrieval coverage, policy-bound external research. | Real toolchain probes, changed inputs, obsolete sources and denied research. |
 | 3. Attention and authority | Scoped objectives, stale instruction removal, successor admission and cumulative budgets across roles and modes. | Trace the actual worker input and prove stale work cannot dispatch or weaken acceptance. |
 | 4. Diagnostics and measurement | Decision summaries, scorecards, trace levels, intervention attribution, deterministic/LLM/human decision shares, avoided inference, time and token costs. | Matched runs and pilot sessions with explicit denominators; unknown attribution is not zero. |
@@ -524,6 +524,11 @@ Scope is fixed to [ADR 057 acceptance evidence](docs/adrs/057-evidence-driven-re
 | 6. Live acceptance | Project 53 successor from run 36 and independent fresh-plan prevention. | All 15 ADR criteria, including same-revision checks and artifact-linked runtime evidence. |
 
 Collect live evidence per slice where authorized. Label read-only replay, controlled fixtures and live delivery separately. Do not spend a Project 53 coding retry as a substitute for missing prerequisites.
+
+**[Live acceptance gates](docs/adrs/057-evidence-driven-replanning-and-research.md#live-acceptance-gates)** — attach persisted run and evidence references here before checking either box.
+
+- [ ] **Project 53 recovery:** run 36, failed evidence 414 and 416. Proposal 30 came from the earlier specialized approach. Successor delivery and same-revision application checks remain unverified.
+- [ ] **Independent prevention:** no qualifying run recorded. Demonstrate generic discovery, necessity across all projected criteria, selective invalidation and verified delivery without a supplied solution. Priority 1 remains live-unverified until that decision trace is available.
 
 Deliverables:
 

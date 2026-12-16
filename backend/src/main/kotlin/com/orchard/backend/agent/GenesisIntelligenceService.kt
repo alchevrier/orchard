@@ -789,6 +789,9 @@ class GenesisIntelligenceService(
         GENESIS_ARCHITECTURE -> "components, decisions, and firstEpicId only; IDs must correlate." +
             if (greenfield) " Default to one build target at the repository root. Add separate targets only for an explicit requirement or a concrete architectural need." else ""
         GENESIS_BLUEPRINT -> "blueprint only; include root name, toolchain, modules, verification commands, policy pack IDs." +
+            " Only if a distinct check independently verifies a capability is absent, identify it in optional absenceChecks" +
+            " [{\"capability\":\"exact identifier\",\"verification\":\"exact listed command\"}]." +
+            " Keep outcome commands separate. Never infer absence from ordinary build or test success." +
             if (greenfield) " Preserve the requirements in current.revision.productIntent. Use an empty modules array for a single root build target. List modules only when requested or required by admitted architecture; source and test directories are not modules." else ""
         else -> "no proposal"
     }

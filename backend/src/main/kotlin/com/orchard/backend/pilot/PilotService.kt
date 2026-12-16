@@ -240,6 +240,7 @@ data class PilotStatus(
     val compileReview: CompileCapabilityReview? = null,
     val scorecard: PilotCompileScorecard? = null,
     val compileTrace: PilotCompileTrace? = null,
+    val dependencyObjective: com.orchard.backend.attention.AttentionObjective? = null,
 )
 
 @Serializable
@@ -507,7 +508,8 @@ internal fun compilePilotStatus(
         }
     }
     val codingInProgress = run?.let { codingRunning(it.runId) } == true
-    val review = if (!codingInProgress && attempt?.state != ANALYSIS_ATTEMPT_RUNNING &&
+    val dependencyObjective = plan?.let { run.currentPurposeObjective(it.hash) }
+    val review = if (dependencyObjective == null && !codingInProgress && attempt?.state != ANALYSIS_ATTEMPT_RUNNING &&
         run != null && plan != null && codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED
     ) compileReview(run, plan, codingAttempt) else null
     val codingBlocked = codingAttempt?.state in setOf(CODING_ATTEMPT_BLOCKED, CODING_ATTEMPT_RETRY_CONSUMED)
@@ -517,6 +519,8 @@ internal fun compilePilotStatus(
     } else emptyList()
     val operation = when {
         codingInProgress -> PilotOperationStatus("CODING_ATTEMPT", CODING_EXECUTION_CLAIMED, diagnostic = "The coding worker owns this run.")
+        dependencyObjective != null -> PilotOperationStatus("DEPENDENCY_REVIEW", "BLOCKED",
+            diagnostic = "${dependencyObjective.action}: ${dependencyObjective.requirement.claim.capability} requires updated Attention.")
         review != null -> PilotOperationStatus("CODING_ATTEMPT", CODING_ATTEMPT_BLOCKED, codingAttempt?.attemptId, review.diagnostic)
         codingAttempt != null -> PilotOperationStatus(
             "CODING_ATTEMPT", codingAttempt.state, attemptId = codingAttempt.attemptId, diagnostic = codingAttempt.diagnostic,
@@ -525,7 +529,10 @@ internal fun compilePilotStatus(
     }
     val evidence = compileEvidence(run)
     val coordinateSuccessor = run?.let { selected -> snapshot.definitionProposals.lastOrNull { it.proposal.content.successorOfRunId == selected.runId } }
-    val actions = if (review != null && run != null) {
+    val actions = if (dependencyObjective != null) {
+        emptyList<PilotAction>() to listOf(PilotAction("retry-coding-worker", "POST",
+            "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", "The current assignment is superseded."))
+    } else if (review != null && run != null) {
         val inspect = review.inspectionBasis?.takeIf { review.inspectionHash == null }?.let { basis ->
             PilotAction("inspect-compile-classpath", "POST", "/api/coding-worker/runs/${run.runId}/compile-inspection",
                 "DETERMINISTIC", "Inspect the promoted Gradle scaffold offline without spending the coding retry.",
@@ -610,6 +617,7 @@ internal fun compilePilotStatus(
     val state = when {
         run == null -> "IDLE"
         codingInProgress || attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> "RUNNING"
+        dependencyObjective != null -> "BLOCKED"
         attempt?.state == ANALYSIS_ATTEMPT_BLOCKED -> "BLOCKED"
         review != null && actions.first.isNotEmpty() -> "ACTION_REQUIRED"
         codingBlocked || review != null -> "BLOCKED"
@@ -639,6 +647,7 @@ internal fun compilePilotStatus(
         },
         currentOperation = operation,
         compileReview = review,
+        dependencyObjective = dependencyObjective,
         model = compileModel(attempt, providerCycle),
         evidence = evidence,
         resources = resources?.toPilotStatus(),
