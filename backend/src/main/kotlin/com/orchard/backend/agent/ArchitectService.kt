@@ -89,7 +89,15 @@ class ArchitectService(
         val planAdmission = resourceController.acquire(modelProvider.architectResourceDemand(), ModelWorkPriority.INTERACTIVE)
         val planLease = planAdmission.lease ?: return admissionFailure(planAdmission.evidence.decision)
         val planJson = try {
-            planLease.use { modelProvider.plan(prompt, actionType, entityType, workspace) }
+            planLease.use {
+                val workspaceText = buildString {
+                    repeat(workspace.entityCount) { index ->
+                        val entity = workspace.entityAt(index)
+                        append("[${entity.type} id=${entity.id} parent=${entity.parentId} title=${entity.title}] ")
+                    }
+                }
+                modelProvider.plan(prompt, actionType, entityType, workspaceText)
+            }
         } catch (exception: CancellationException) {
             throw exception
         } catch (exception: Exception) {

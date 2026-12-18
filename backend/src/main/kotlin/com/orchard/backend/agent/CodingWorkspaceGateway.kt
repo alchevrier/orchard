@@ -1,5 +1,10 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.analysis.PLAN_OPERATION_CREATE
+import com.orchard.backend.analysis.PLAN_OPERATION_DELETE
+import com.orchard.backend.analysis.PLAN_OPERATION_MODIFY
+import com.orchard.backend.attention.WorkerAccess
+import com.orchard.backend.attention.ProtectedFiles
 import com.orchard.backend.workspace.REPOSITORY_EVIDENCE_MATCH_ALL
 import com.orchard.backend.workspace.RepositoryEvidenceSelector
 import java.io.ByteArrayOutputStream
@@ -12,7 +17,10 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
-import java.security.MessageDigest
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
+import com.orchard.backend.ledger.sha256Utf8
 import java.util.Comparator
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -79,14 +87,6 @@ data class CodingCandidate(
     val changedPaths: List<String>,
 )
 
-data class VerificationObservation(
-    val command: String,
-    val exitCode: Int,
-    val outputHash: String,
-    val summary: String,
-    val testExecution: TestExecutionEvidence? = null,
-)
-
 internal fun CodingWorkspaceGateway.verifyGradleModuleRegistration(
     workspacePath: String,
     requiredProjects: List<String>,
@@ -103,7 +103,30 @@ internal fun CodingWorkspaceGateway.verifyGradleModuleRegistration(
 
 private val GRADLE_PROJECT_ENTRY = Regex("""(?m)^[ |]*[+\\]--- Project '(:[^'\r\n]+)'(?: .*)?\r?$""")
 
+internal fun CodingWorkspaceGateway.observeProtectedFiles(
+    workspacePath: String, baseRevision: String, revision: String, paths: Set<String>,
+): ProtectedFiles {
+    fun unavailable(error: Exception) = ProtectedFiles(baseRevision, revision, paths, emptyMap(), emptyMap(), error.message)
+    return try {
+        val original = pinnedFileIdentities(workspacePath, baseRevision, paths)
+        val observed = if (baseRevision == revision) original else pinnedFileIdentities(workspacePath, revision, paths)
+        ProtectedFiles(baseRevision, revision, paths, original, observed)
+    } catch (error: java.io.IOException) {
+        unavailable(error)
+    } catch (error: IllegalArgumentException) {
+        unavailable(error)
+    } catch (error: IllegalStateException) {
+        unavailable(error)
+    } catch (error: SecurityException) {
+        unavailable(error)
+    }
+}
+
 interface CodingWorkspaceGateway {
+    fun pinnedFileIdentities(workspacePath: String, revision: String, paths: Set<String>): Map<String, String> = emptyMap()
+
+    fun observeWorkerAccess(workspacePath: String, path: String, action: String): WorkerAccess =
+        WorkerAccess(null, "no worker filesystem observer")
     fun collectContext(workspacePath: String, query: String): CodingRepositoryContext
     fun collectAnalysisContext(workspacePath: String, query: String): CodingRepositoryContext = collectContext(workspacePath, query)
     fun collectAnalysisContext(
@@ -152,6 +175,56 @@ class LocalCodingWorkspaceGateway(
 ) : CodingWorkspaceGateway {
     private val contextLocks = ConcurrentHashMap<String, Any>()
     private val testEvidence = JvmTestEvidenceCollector()
+
+    override fun observeWorkerAccess(workspacePath: String, path: String, action: String): WorkerAccess {
+        if (action !in setOf(PLAN_OPERATION_CREATE, PLAN_OPERATION_MODIFY, PLAN_OPERATION_DELETE)) {
+            return WorkerAccess(null, "unknown filesystem action")
+        }
+        return try {
+            val root = validatedRoot(workspacePath)
+            val target = validatedRelative(root, path, mustExist = false)
+            val facts = mutableListOf<String>()
+            fun inspect(entry: Path): BasicFileAttributes {
+                val posix = Files.getFileAttributeView(entry, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    ?.readAttributes()
+                val attributes = posix ?: Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                facts += listOf(attributes.fileKey()?.toString().orEmpty(), posix?.owner()?.name.orEmpty(),
+                    posix?.group()?.name.orEmpty(), posix?.let { PosixFilePermissions.toString(it.permissions()) }.orEmpty())
+                return attributes
+            }
+            // Atomic replacements need a writable containing directory, not just a writable file.
+            var directory = root
+            for (segment in root.relativize(target)) {
+                if (!inspect(directory).isDirectory || !Files.isExecutable(directory)) {
+                    return WorkerAccess(null, "worker cannot traverse a required directory")
+                }
+                val next = directory.resolve(segment)
+                if (Files.notExists(next, LinkOption.NOFOLLOW_LINKS)) {
+                    if (action != PLAN_OPERATION_CREATE) return WorkerAccess(null, "required source is missing")
+                    break
+                }
+                if (next == target) {
+                    if (action == PLAN_OPERATION_CREATE) return WorkerAccess(null, "creation requires an absent destination")
+                    if (!inspect(next).isRegularFile || !Files.isReadable(next)) {
+                        return WorkerAccess(null, "worker requires a readable regular source without links")
+                    }
+                    if (action == PLAN_OPERATION_MODIFY && !Files.isWritable(next)) {
+                        return WorkerAccess(null, "worker cannot write the source")
+                    }
+                } else directory = next
+            }
+            if (!Files.isWritable(directory) || Files.getFileStore(directory).isReadOnly) {
+                return WorkerAccess(null, "worker requires a writable containing directory and filesystem")
+            }
+            WorkerAccess(sha256Content(Json.encodeToString(facts)))
+        } catch (error: IllegalArgumentException) {
+            WorkerAccess(null, "invalid workspace or path")
+        } catch (error: java.io.IOException) {
+            WorkerAccess(null, "filesystem attributes unavailable")
+        } catch (error: SecurityException) {
+            WorkerAccess(null, "worker access denied")
+        }
+    }
 
     override fun collectContext(workspacePath: String, query: String): CodingRepositoryContext =
         collectContext(workspacePath, query, MAX_CONTEXT_FILES, MAX_CONTEXT_BYTES, MAX_CONTEXT_FILE_BYTES)
@@ -340,6 +413,28 @@ class LocalCodingWorkspaceGateway(
             Files.deleteIfExists(outputPath)
             Files.deleteIfExists(errorPath)
         }
+    }
+
+    override fun pinnedFileIdentities(workspacePath: String, revision: String, paths: Set<String>): Map<String, String> {
+        require(revision.matches(GIT_HASH) && paths.size in 1..MAX_ANALYSIS_CONTEXT_FILES) {
+            "Invalid protected file revision or scope."
+        }
+        val root = validatedRoot(workspacePath)
+        requireGitWorkspace(root)
+        paths.forEach { validatedRelative(root, it, mustExist = false) }
+        val result = run(root, listOf("git", "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z",
+            revision, "--") + paths.sorted(), CONTEXT_COMMAND_TIMEOUT_SECONDS)
+        check(result.exitCode == 0) { "Cannot read protected Git entries at $revision." }
+        if (result.output.isEmpty()) return emptyMap()
+        check(result.output.endsWith('\u0000')) { "Incomplete protected Git entries at $revision." }
+        val entries = linkedMapOf<String, String>()
+        for (entry in result.output.dropLast(1).split('\u0000')) {
+            val path = entry.substringAfter('\t')
+            val identity = entry.substringBefore('\t')
+            check(path in paths && path !in entries) { "Ambiguous protected Git entry at $revision." }
+            if (identity.matches(Regex("100(644|755) blob [0-9a-f]{40}"))) entries[path] = identity
+        }
+        return entries
     }
 
     override fun currentRevision(workspacePath: String): String? {
@@ -734,7 +829,7 @@ class LocalCodingWorkspaceGateway(
         val arguments = command.trim().split(Regex("\\s+")).filter(String::isNotBlank)
         require(arguments.isNotEmpty() && arguments.size <= MAX_COMMAND_ARGUMENTS) { "Verification command is invalid" }
         return VerificationCommand(arguments.first(), arguments.drop(1)).also { parsed ->
-            validateCommand(parsed)
+            parsed.validateStructure()
             require(parsed.canonical() == command) { "Verification command must use canonical argument spacing" }
         }
     }
@@ -746,7 +841,7 @@ class LocalCodingWorkspaceGateway(
     ): VerificationObservation {
         val root = validatedRoot(workspacePath)
         requireGitWorkspace(root)
-        validateCommand(command)
+        command.validateStructure()
         if (command.executable.startsWith("./")) {
             val executable = validatedRelative(root, command.executable.removePrefix("./"), mustExist = true)
             require(Files.isRegularFile(executable, LinkOption.NOFOLLOW_LINKS) && Files.isExecutable(executable)) {
@@ -1420,9 +1515,7 @@ private data class SourceDeclarationMatch(
     val matchedTokens: Set<String>,
 )
 
-internal fun sha256Content(value: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(value.toByteArray(Charsets.UTF_8))
-    .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
+internal fun sha256Content(value: String): String = sha256Utf8(value)
 
 internal fun contextTokens(value: String): Set<String> {
     val tokens = linkedSetOf<String>()

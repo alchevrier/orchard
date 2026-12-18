@@ -1,5 +1,7 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.ledger.loadRecoverableJsonl
+import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.attention.PurposeObservation
 import com.orchard.backend.attention.ProjectCompletionContract
 import com.orchard.backend.attention.PurposeClaimAcceptance
@@ -20,28 +22,6 @@ import kotlinx.serialization.json.Json
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
-data class EvidenceRequirement(
-    val kind: String,
-    val description: String,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val criterionId: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val requirementId: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val gate: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val verification: String? = null,
-)
-
-@Serializable
-data class EvidenceContract(
-    val id: String,
-    val version: Int,
-    val requirements: List<EvidenceRequirement>,
-)
-
-@Serializable
-@OptIn(ExperimentalSerializationApi::class)
 data class ResolvedWorkflow(
     val id: String,
     val version: Int,
@@ -50,25 +30,6 @@ data class ResolvedWorkflow(
     val evidenceContract: EvidenceContract,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val stepDefinitions: List<WorkflowStepDefinition> = emptyList(),
-)
-
-@Serializable
-data class RepositoryHead(
-    val projectId: Int,
-    val path: String,
-    val commitHash: String,
-    val branch: String,
-    val remote: String,
-    val clean: Boolean,
-)
-
-@Serializable
-data class DispatchWorkspaceReservation(
-    val mode: String,
-    val owner: String,
-    val path: String,
-    val branch: String,
-    val baseRevision: String,
 )
 
 @Serializable

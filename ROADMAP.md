@@ -5,9 +5,9 @@
 | Field | Value |
 | --- | --- |
 | Roadmap ID | `ORCHARD-ROADMAP` |
-| Version | `10` |
+| Version | `11` |
 | Status | `ACTIVE` |
-| Updated | `2026-12-15` |
+| Updated | `2026-12-19` |
 | Delivered baseline | Milestone 10.1 |
 | Next milestone | `10.2.2` PR-Centered Multi-Actor Corrective Delivery |
 | Canonical path | `ROADMAP.md` |
@@ -40,6 +40,8 @@ Use these stable states:
 
 Orchard is a local-first autonomous software company that can understand a repository, turn intent and policy into bounded delivery work, execute through evidence-producing controls, verify promoted outcomes, learn from failure, and preserve enough authority and provenance to explain every decision later.
 
+**MVP focus:** demonstrate the daily development workflow locally in Orchard, including secure, supervised autopilot and independent verification, without relying on VS Code or a remote model. **DEFERRED:** [background synthesis, challenge-driven recollection and cross-project transfer](docs/research/learning-from-engineering-experience.md) are research questions to revisit after MVP acceptance, not additional MVP gates. Existing ADR obligations and live acceptance criteria remain in force.
+
 The target product presents that company through three immediately useful surfaces: repository-first onboarding, an inbox-style interface for following and driving individual tickets, and a Jira-like project view for understanding the whole body of work. Architecture maps, UML and workflow projections, documentation and ADR conversations, correlation graphs, and generalized self-healing amplify these core surfaces after they are usable.
 
 The product moat is not the number of agents or generated artifacts. It is the closed institutional loop:
@@ -55,7 +57,35 @@ Intent and policy
   -> closure, remediation, or governed escalation
 ```
 
-### Immediate Product Priority
+### MVP architecture and consolidation rules
+
+**Acceptance question:** can the owner develop Orchard in Orchard, securely and locally, without VS Code or remote inference? Demonstrate the same repository, history and verification path for manual work and supervised autopilot. A module, endpoint, screen or passing fixture alone is not that demonstration.
+
+The five product requirements are a daily development workbench, local sovereignty, security for Orchard and its output, interruptible autopilot, and deliberate knowledge maintenance. A newer technique is not automatically better: check relevance, applicability, necessity and evidence before adoption. External research is optional and explicitly authorized.
+
+These are the eight ownership domains, not a target number of Gradle projects:
+
+| Domain | Owns |
+| --- | --- |
+| Workbench | Human interaction: onboarding, Inbox, board, navigation, editing, review and diagnostics |
+| Workspace | Project identity, source files, repository bindings, revisions and isolated environments |
+| Engineering | Shared analysis, editing, build, execution, test and debugging tools |
+| Cognition | Attention, reasoning over dependencies and selection of unresolved questions |
+| Knowledge | Revision-bound observations, research, experiments, reuse and selective invalidation |
+| Autopilot | Objectives, conversations, planning, dispatch, supervision, recovery and reporting |
+| Governance | Authority, security, standards, resource limits, verification requirements, independent audit and promotion decisions |
+| Infrastructure | Local model providers, storage mechanisms, OS and external adapters |
+
+The backend assembles these domains; it is not a ninth domain. Manual and autonomous work must share tools and controls. Engineering produces evidence; Governance decides what it proves. Cognition selects questions, not permissions. See the [current module map and gaps](docs/developer/architecture.md#module-boundaries).
+
+During consolidation:
+
+1. Inventory and classify existing code by domain and MVP requirement before moving it. Record gaps separately; do not add product features or speculative mechanisms.
+2. Prefer existing modules. Extract only cohesive responsibilities with a narrow contract and one-way dependencies. Merge or remove redundant code only after checking consumers, persistence, resources and acceptance obligations.
+3. Preserve behavior, security, historical replay and live acceptance gates. Verify affected workflows and dependency direction; report controlled tests separately from live delivery.
+4. Keep background synthesis, challenge-driven recollection and cross-project transfer in [deferred research](docs/research/learning-from-engineering-experience.md). Do not add placeholder modules for them.
+
+## Immediate Product Priority
 
 Orchard must first make the existing company understandable and operable without requiring the user to reconstruct state across setup forms, chat, logs, and isolated authority panels.
 
@@ -514,9 +544,19 @@ Goal: research consequential uncertainties before planning, verify assumptions b
 
 Scope is fixed to [ADR 057 acceptance evidence](docs/adrs/057-evidence-driven-replanning-and-research.md#acceptance-evidence). The slices below order the work; passing a fixture does not close a live criterion.
 
+**Priority 1, Sequence 1 remains open.** [Attention must derive the question and model assignment](docs/adrs/057-evidence-driven-replanning-and-research.md#governing-invariant-attention-drives-decisions-and-model-scope) from the admitted outcome, pinned context and applicable evidence. Controlled tests cover verification procedures, scoped source relationships, pre-inference stops, plan replay and selective reopening. Steps 1.8–1.13 now project criterion, protection and simplicity hypotheses into analysis and coding, infer potential impact through shared requirements without source links, and reject surplus package authority. Independent semantic verification, deeper environmental reasoning and integrated unfamiliar-context acceptance remain open.
+
+**Standing acceptance gate, starting in Priority 1:** [Security and simplicity](docs/adrs/057-evidence-driven-replanning-and-research.md#security-and-simplicity-are-default-attention-obligations) apply to Orchard itself and every project through maintenance. Demonstrate that Attention derives protections without a published advisory, coding and review account for OS and runtime assumptions, and unnecessary authority is rejected. Independently replay a permissions-only change and an advisory-only update after delivery; only affected decisions should reopen. This gate remains open.
+
+**Step 1.14 (partial):** controlled local worker tests distinguish host, active filesystem permissions and unverified runtime. Permission-only changes propagate to dependent edits and stop stale inference. Candidate review carries unresolved runtime obligations. Controlled evidence tests bind allow, deny and failure observations to a revision, artifact, instance, policy and relevant environment. No deployed observer or continuous reevaluation yet.
+
+**Step 1.15 (partial):** analysis and planned coding assignments separate open hypotheses from runtime constraints. Pinned Git evidence retires the read-only preservation question and the worker rechecks the candidate. Company audit distinguishes trusted criterion check results from questions about check adequacy. Automated candidate review rechecks pending authority after resource admission. General behavioral proof and retirement of arbitrary resolved hypotheses remain open.
+
+**Shared resolution:** outcome, verification-method and runtime controls use the same hypothesis matcher. Controlled unfamiliar-context tests demonstrate selective reopening, retained consumer evidence and policy reload. Independent discovery, execution and retention of a previously unknown procedure remain unproven prerequisites for live validation.
+
 | Slice | Scope | Evidence gate |
 | --- | --- | --- |
-| 1. Close the feedback loop (in progress) | [Attention dependency graph](docs/adrs/057-evidence-driven-replanning-and-research.md#propose-and-challenge-the-dependency-graph), versioned adapters, requirement versus choice and bounded planner recovery. Controlled tests cover automatic delivery contracts, paired checks, explicit review, simplification and stale dispatch rejection. | Replay local, research and verified discovery evidence. Demonstrate live collection and linking of real outcome controls. Suspend affected dependents, preserve unrelated Attention and checks, reject stale dispatch, and reconcile historical gaps without rewriting history or renewing authority. |
+| 1. Close the feedback loop (in progress) | [Attention dependency graph](docs/adrs/057-evidence-driven-replanning-and-research.md#propose-and-challenge-the-dependency-graph), requirement versus choice and bounded planner recovery. [Target-scoped evidence selection](docs/adrs/057-evidence-driven-replanning-and-research.md#define-the-capability-contract-before-the-first-adapter) separates build tool, language and runtime, with mixed-language and non-JVM fixtures. Controlled workers cover paired checks, immediate transitions, pilot review and stale retry rejection. With scripted proposals, isolated successors pass Gradle/JUnit after API correction and single- or multi-file simplification. Revised Java sources compile without the challenged provider jars. | Generalize discovery and verification execution beyond the Gradle Java adapter. Demonstrate live collection and linking of real outcome controls. Replay local, research and verified discovery evidence. Suspend affected dependents, preserve unrelated Attention and checks, reject stale dispatch, and reconcile historical gaps without rewriting history or renewing authority. |
 | 2. Procedural knowledge and research | Gradle/JDK API and release checks, local memory and retrieval coverage, policy-bound external research. | Real toolchain probes, changed inputs, obsolete sources and denied research. |
 | 3. Attention and authority | Scoped objectives, stale instruction removal, successor admission and cumulative budgets across roles and modes. | Trace the actual worker input and prove stale work cannot dispatch or weaken acceptance. |
 | 4. Diagnostics and measurement | Decision summaries, scorecards, trace levels, intervention attribution, deterministic/LLM/human decision shares, avoided inference, time and token costs. | Matched runs and pilot sessions with explicit denominators; unknown attribution is not zero. |
@@ -528,6 +568,7 @@ Collect live evidence per slice where authorized. Label read-only replay, contro
 **[Live acceptance gates](docs/adrs/057-evidence-driven-replanning-and-research.md#live-acceptance-gates)** — attach persisted run and evidence references here before checking either box.
 
 - [ ] **Project 53 recovery:** run 36, failed evidence 414 and 416. Proposal 30 came from the earlier specialized approach. Successor delivery and same-revision application checks remain unverified.
+- [ ] **Project 53 security acceptance:** trace the intended deployment, HTTP and database boundaries, build dependencies and runtime privileges to a proportionate threat model. Require positive, denial and failure-path evidence linked to the delivered revision and runtime. Functional success alone does not close this gate.
 - [ ] **Independent prevention:** no qualifying run recorded. Demonstrate generic discovery, necessity across all projected criteria, selective invalidation and verified delivery without a supplied solution. Priority 1 remains live-unverified until that decision trace is available.
 
 Deliverables:
@@ -872,6 +913,7 @@ Update this file in the same change that alters roadmap intent.
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-19 | 11 | Pinned the local self-hosting MVP, eight ownership domains and consolidation rules. No change to milestone order, acceptance gates or execution authority. |
 | 2026-12-15 | 10 | Accepted ADR 057 and started Milestone 10.2.6 for evidence-driven replanning and research. The delivered baseline and sole `NEXT` milestone are unchanged. |
 | 2026-09-25 | 9 | Recorded the delivered commit-pinned repository intelligence manifest, lifecycle/tracing, graph-local context compilation, and pilot admission controls under Milestone 12.0. Preserved 10.2.2 as the sole `NEXT` milestone and left 12.0 `IN_PROGRESS` pending parser-backed symbols and remaining retrieval capabilities. |
 | 2026-07-21 | 5 | Reprioritized Milestone 10.2 around repository-first onboarding, an inbox-style report and ticket interface, and the Jira-like project overview; sequenced live visual correlation, conversational ADRs and documentation, and generalized self-healing as later product multipliers. |

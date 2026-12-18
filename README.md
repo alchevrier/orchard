@@ -12,6 +12,7 @@ Orchard is a cloneable, runnable work-in-progress prototype for turning natural-
 
 ## Documentation
 
+- [MVP and architecture rules](ROADMAP.md#mvp-architecture-and-consolidation-rules): local self-hosting, eight domains and consolidation constraints.
 - [User Guide](docs/user-guide/README.md): install, configure, operate, govern, and recover Orchard.
 - [Developer Documentation](docs/developer/README.md): architecture, development, persistence, APIs, and extension points.
 - [Architecture Decision Records](docs/adrs): accepted decisions and their consequences.

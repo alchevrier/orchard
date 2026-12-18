@@ -1,5 +1,7 @@
 package com.orchard.backend.attention
 
+import com.orchard.backend.agent.CodingContextFile
+import com.orchard.backend.agent.CodingRepositoryContext
 import com.orchard.backend.analysis.AnalysisExecutionProvenance
 import com.orchard.backend.analysis.ExecutableWorkPackage
 import com.orchard.backend.analysis.ExecutionPlanOperation
@@ -7,6 +9,13 @@ import com.orchard.backend.analysis.ExecutionPlanScopeCoverage
 import com.orchard.backend.analysis.PLAN_OPERATION_MODIFY
 import com.orchard.backend.analysis.RepositoryAnalysisPlanContent
 import com.orchard.backend.analysis.RepositoryExecutionPlan
+import com.orchard.backend.analysis.RepositoryIntelligenceCoverage
+import com.orchard.backend.analysis.RepositoryIntelligenceEdge
+import com.orchard.backend.analysis.RepositoryIntelligenceGraph
+import com.orchard.backend.analysis.RepositoryIntelligenceNode
+import com.orchard.backend.analysis.RepositoryRelationship
+import com.orchard.backend.analysis.deriveRepositoryRelationships
+import com.orchard.backend.reasoning.RelationshipReview
 import com.orchard.backend.analysis.WorkPackageCheck
 import com.orchard.backend.analysis.WorkPackageDesignAuthority
 import com.orchard.backend.analysis.WorkPackageEvidenceAuthority
@@ -17,6 +26,7 @@ import com.orchard.backend.analysis.WorkPackageOperationAuthority
 import com.orchard.backend.analysis.WorkPackageOwnershipBoundary
 import com.orchard.backend.analysis.WorkPackageSource
 import com.orchard.backend.workspace.ExperienceContract
+import com.orchard.backend.workspace.ArchitectureComponent
 import com.orchard.backend.workspace.GENESIS_READY
 import com.orchard.backend.workspace.ProjectGenesisRevision
 import kotlin.test.Test
@@ -26,13 +36,158 @@ import kotlin.test.assertTrue
 
 class AttentionFrameTest {
     @Test
+    fun `runtime controls bind to the same artifact instance policy and relevant environment`() {
+        val binding = RuntimeBinding("b".repeat(40), "a".repeat(64), "instance-1", "c".repeat(64))
+        val outcome = compileOutcomeAttention("d".repeat(64), binding.revision, listOf("Record result"),
+            setOf("src/answer.flux"), null, null)
+        val obligations = outcome.runtimeIndexes.map { outcome.open[it] }
+        val access = obligations.first()
+        val environments = obligations.associateWith { "e".repeat(64) }
+        val receipts = obligations.flatMapIndexed { index, obligation ->
+            RuntimeControl.entries.map { control ->
+                RuntimeObservation(binding, obligation, environments.getValue(obligation), control,
+                    com.orchard.backend.workspace.stagedPlanHash("$index:$control"), true)
+            }
+        }
+        fun evaluate(observed: List<RuntimeObservation>, target: RuntimeBinding = binding,
+                     scope: Map<OutcomeHypothesis, String> = environments) =
+            compileRuntimeAttention(binding.revision, obligations, target, scope, observed)
+        val complete = evaluate(receipts)
+        assertEquals(AttentionDecision.RETAIN, complete.evaluation.decision)
+        assertTrue(complete.outstanding.isEmpty())
+        for (stale in listOf(binding.copy(revision = "0".repeat(40)), binding.copy(artifactHash = "0".repeat(64)),
+            binding.copy(instance = "replacement"), binding.copy(policyHash = "0".repeat(64)))) {
+            assertEquals(obligations, evaluate(receipts, stale).outstanding)
+        }
+        for (control in RuntimeControl.entries) {
+            val missing = receipts.filterNot { it.obligation == access && it.control == control }
+            assertEquals(listOf(access), evaluate(missing).outstanding)
+        }
+        val drift = evaluate(receipts, scope = environments + (access to "0".repeat(64)))
+        assertEquals(listOf(access), drift.outstanding)
+        assertEquals(listOf(1), drift.evaluation.transitionFrom(complete.evaluation).changedOrders)
+        val first = receipts.first()
+        assertEquals(AttentionDecision.OWNER_REVIEW, evaluate(receipts.drop(1) + first.copy(conforms = false)).evaluation.decision)
+        assertEquals(AttentionDecision.INVESTIGATE, evaluate(receipts + first.copy(conforms = false)).evaluation.decision)
+        assertEquals(obligations, evaluate(receipts.map { it.copy(evidenceHash = first.evidenceHash) }).outstanding)
+        assertEquals(null, outcome.assignment(coding = true))
+        assertEquals(null, outcome.copy(open = obligations, runtimeIndexes = obligations.indices.toList()).assignment(coding = false))
+    }
+
+    @Test
+    fun `outcome reasoning infers shared obligations without source links or extra edit authority`() {
+        val owner = ArchitectureComponent("writer", "Writer", "Record the result",
+            dependsOn = listOf("archive"), requirementIds = listOf("durability"), repositoryPaths = listOf("src"))
+        val archive = ArchitectureComponent("archive", "Archive", "Keep protected records")
+        val reader = ArchitectureComponent("reader", "Reader", "Recover the result after restart",
+            requirementIds = listOf("durability"), repositoryPaths = listOf("elsewhere"))
+        val unrelated = ArchitectureComponent("other", "Other", "Display status",
+            repositoryPaths = listOf("sr"))
+        val purpose = projectPurpose("a".repeat(64)).copy(components = listOf(owner, reader, archive, unrelated),
+            experience = ExperienceContract(audience = "local operators"))
+        val frame = compileCodingAttentionFrame("CODING", 9, plan(), workPackage(), scopeKinds(), purpose)
+        assertTrue(verifyCodingAttentionFrame(frame, plan(), workPackage(), purpose).adequate)
+        val outcome = requireNotNull(frame.outcome)
+        assertEquals("local operators", outcome.audience)
+        val implicit = outcome.open.single { "durability" in it.subject }
+        assertTrue("writer" in implicit.subject && "reader" in implicit.subject && "restart" in implicit.prediction)
+        assertTrue(implicit.support != implicit.refutation)
+        val crossing = outcome.open.filter { it.subject == "writer -> archive" }
+        val runtime = outcome.runtimeIndexes.map { outcome.open[it] }
+        assertEquals(listOf(crossing.first()), runtime.filter { it.subject == "writer -> archive" })
+        assertTrue(crossing.any { "protected records" in it.prediction && "denied" in it.support })
+        assertTrue(crossing.any { "archive is omitted" in it.support && "independently" in it.refutation })
+        assertTrue(outcome.open.none { "other" in it.subject || "API returns" in it.prediction })
+        assertTrue(outcome.open.any { "denied access" in it.support })
+        assertTrue(outcome.open.any { "without it" in it.refutation })
+        assertTrue(outcome.open.any { it.prediction == "The function returns 42." })
+        assertEquals(listOf("src/Main.kt"), frame.ownershipPaths)
+        val stripped = frame.copy(outcome = outcome.copy(open = listOf(implicit))).let { it.copy(hash = attentionFrameHash(it)) }
+        assertFalse(verifyCodingAttentionFrame(stripped, plan(), workPackage(), purpose).adequate)
+    }
+
+    @Test
+    fun `matching the package is not enough when the package itself requests surplus authority`() {
+        val original = workPackage()
+        for (ownership in listOf(
+            original.ownership.copy(allowedActions = original.ownership.allowedActions + "DELETE_FILE"),
+            original.ownership.copy(paths = original.ownership.paths + "src/Api.kt"),
+            original.ownership.copy(createPaths = original.ownership.paths),
+        )) {
+            val excessive = original.copy(ownership = ownership)
+            val frame = compileCodingAttentionFrame("CODING", 9, plan(), excessive, scopeKinds())
+            val blocker = requireNotNull(frame.outcome?.authorityBlocker)
+            assertTrue(blocker in verifyCodingAttentionFrame(frame, plan(), excessive).diagnostics)
+        }
+        val conflicting = original.copy(evidence = WorkPackageEvidenceAuthority(
+            original.evidence.citations.map { it.copy(compliantReadOnly = true) }))
+        val blocked = compileCodingAttentionFrame("CODING", 9, plan(), conflicting, scopeKinds())
+        assertTrue(verifyCodingAttentionFrame(blocked, plan(), conflicting).diagnostics.any { "read-only" in it })
+    }
+
+    @Test
+    fun `unfamiliar sources derive scoped questions and only changed pairs reopen`() {
+        val source = CodingContextFile("src/Answer.flux", """link "rules/Output.orbit" and 'rules/Format.nova' and "private/Other.txt" """)
+        val output = CodingContextFile("rules/Output.orbit", "value : 42")
+        val format = CodingContextFile("rules/Format.nova", "emit : text")
+        val context = CodingRepositoryContext(listOf(source, output, format, CodingContextFile("private/Other.txt", "ignored")), 0)
+        val base = analysisFrame()
+        val frame = base.copy(correlations = listOf(
+            base.correlations.first().copy(coordinatePaths = listOf(source.path), evidencePaths = listOf(source.path)),
+            base.correlations.last().copy(coordinatePaths = listOf(output.path, format.path), evidencePaths = listOf(output.path, format.path)),
+        ))
+        val evidence = frame.correlations.associate { it.scope.id to it.evidencePaths }
+        val references = deriveRepositoryRelationships(frame.repositoryRevision, evidence, context, setOf(source.path))
+        assertEquals(listOf(format.path, output.path), references.map { it.target })
+        fun evaluate(pinned: CodingRepositoryContext, revision: String = frame.repositoryRevision) =
+            RelationshipReview(compileRelationshipAttention(frame.copy(repositoryRevision = revision), references, context, pinned), references)
+        val partial = evaluate(CodingRepositoryContext(listOf(source, format), 1))
+        assertEquals(null, partial.assignment)
+        assertEquals("${source.path} mentions ${output.path}", partial.evaluation.nextObjective()?.requirement?.claim?.capability)
+        val complete = evaluate(context)
+        assertEquals(null, complete.missingEvidence)
+        assertEquals(AttentionCondition.APPLICABLE, complete.evaluation.nextObjective()?.requirement?.claim?.condition)
+        assertEquals(references, complete.assignment?.observations)
+        assertFalse(requireNotNull(complete.assignment).retainedBy(context.copy(files = listOf(source.copy(content = "excerpt"), output, format))))
+        assertEquals(listOf(2, 4), complete.evaluation.transitionFrom(partial.evaluation).changedOrders)
+        assertTrue(evaluate(context, "b".repeat(40)).evaluation.transitionFrom(complete.evaluation).changedOrders.isEmpty())
+        val changed = CodingRepositoryContext(listOf(source, format, CodingContextFile(output.path, "value : 43")), 0)
+        assertEquals(listOf(2, 4), evaluate(changed, "c".repeat(40)).evaluation.transitionFrom(complete.evaluation).changedOrders)
+        assertEquals(null, evaluate(context.copy(files = context.files + output)).assignment)
+        assertEquals(null, evaluate(changed.copy(files = listOf(source, format, output.copy(content = "wrong")))).assignment)
+        assertTrue(deriveRepositoryRelationships(frame.repositoryRevision, evidence, context.copy(files = listOf(source.copy(content = "no links"), output, format)),
+            setOf(source.path)).isEmpty())
+    }
+
+    @Test
+    fun `a novel incoming graph relationship raises an impact question without widening scope`() {
+        val origin = CodingContextFile("docs/Contract.md", "External packaging contract")
+        val target = CodingContextFile("src/Main.kt", "fun value() = 42")
+        val context = CodingRepositoryContext(listOf(origin, target), 0)
+        val frame = bindRepositoryAnalysisAttentionContext(analysisFrame(), emptyMap(), setOf(origin.path, target.path))
+        val nodes = context.files.map { RepositoryIntelligenceNode(it.path, "artifact", it.path, it.path, it.contentHash) }
+        val edge = RepositoryIntelligenceEdge("link", "ENCAPSULATES", origin.path, target.path, origin.path, "Observed packaging")
+        val graph = RepositoryIntelligenceGraph(1, 1, frame.repositoryRevision, 1, "authority", nodes, listOf(edge),
+            RepositoryIntelligenceCoverage(2, 2, 2, 0, 2, 1), hash = "graph")
+        fun derive(input: RepositoryIntelligenceGraph) =
+            deriveRepositoryRelationships(frame.repositoryRevision, frame.correlations.associate { it.scope.id to it.evidencePaths },
+                context, setOf(target.path), input)
+        val relationships = derive(graph)
+        val assignment = requireNotNull(RelationshipReview(compileRelationshipAttention(frame, relationships, context, context), relationships).assignment)
+        assertEquals(RepositoryRelationship("scope-1", origin.path, target.path, "ENCAPSULATES"), assignment.observations.single())
+        assertEquals(setOf(target.path), compileAnalysisOutputDomain(frame, context).sourcePaths)
+        assertTrue(derive(graph.copy(repositoryRevision = "stale")).isEmpty())
+        assertTrue(derive(graph.copy(nodes = listOf(nodes.first().copy(contentHash = "old"), nodes.last()))).isEmpty())
+    }
+
+    @Test
     fun `new evidence invalidates only dependent attention and cannot silently rewrite admitted scope`() {
         val original = plan()
         val plan = original.copy(content = original.content.copy(operations = original.content.operations +
             ExecutionPlanOperation(3, PLAN_OPERATION_MODIFY, "src/Docs.kt", instruction = "Document usage.",
                 acceptanceCriteria = listOf("Example is present."))))
         val claim = AttentionClaim("isolated service", AttentionCondition.NECESSARY, "verification", "isolation-v1", "local")
-        val graph = AttentionDependencyGraph(plan, listOf(AttentionRequirement(1, claim, false, listOf(0))))
+        val graph = plan.attentionGraph(listOf(AttentionRequirement(1, claim, false, listOf(0))))
         val first = AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.RESEARCH, "guide-1", CapabilityDecision.SUPPORTED))
         val before = graph.evaluate(listOf(first))
         val frame = compileCodingAttentionFrame("CODING", 9, plan, workPackage(), scopeKinds(), evaluation = before)
@@ -42,6 +197,8 @@ class AttentionFrameTest {
         val observation = AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, "experiment-1", CapabilityDecision.CONTRADICTED))
         val after = graph.evaluate(listOf(observation))
         val change = graph.transition(listOf(first), listOf(observation))
+        assertEquals(com.orchard.backend.workspace.stagedPlanHash(
+            kotlinx.serialization.json.Json.encodeToString(before.project(orders))), change.beforeHash)
         assertEquals(listOf(1, 2), change.changedOrders)
         assertTrue(change.beforeHash != change.afterHash)
         assertEquals(DependencyAction.SIMPLIFY, change.objective?.action)
@@ -76,7 +233,7 @@ class AttentionFrameTest {
     @Test
     fun `mandatory conflicts require owner review and stale evidence is not a contradiction`() {
         val claim = AttentionClaim("isolated service", AttentionCondition.APPLICABLE, "verification", "probe-v1", "local")
-        val graph = AttentionDependencyGraph(plan(), listOf(AttentionRequirement(1, claim, true, listOf(0))))
+        val graph = plan().attentionGraph(listOf(AttentionRequirement(1, claim, true, listOf(0))))
         val unavailable = AttentionFact(AttentionEvidenceKind.LOCAL, "measurement", CapabilityDecision.CONTRADICTED)
         fun decision(observed: AttentionClaim) =
             graph.evaluate(listOf(AttentionEvidence(observed, unavailable))).project(listOf(2)).last().decision
@@ -280,6 +437,26 @@ class AttentionFrameTest {
         )
 
         val evidenceOnly = frame.correlations.single { it.disposition == ATTENTION_DISPOSITION_EVIDENCE_ONLY }
+        val identities = mapOf("docs/Contract.md" to "100644 blob ${"a".repeat(40)}")
+        fun observe(files: Map<String, String>) = ProtectedFiles(plan.baseRevision, packageAuthority.repositoryRevision,
+            identities.keys, identities, files)
+        fun compile(proof: ProtectedFiles) = compileCodingAttentionFrame(
+            "DELIVER_CHANGE:CODING_PATCH", 9, plan, packageAuthority,
+            scopeKinds() + (2 to AttentionScopeKind.DOCUMENTATION), protection = proof)
+        val proof = observe(identities)
+        val verified = compile(proof)
+        val before = requireNotNull(frame.outcome).open
+        assertTrue(before.any { it.subject == "read-only evidence" })
+        assertEquals(before.filterNot { it.subject == "read-only evidence" }, requireNotNull(verified.outcome).open)
+        assertTrue(verifyCodingAttentionFrame(verified, plan, packageAuthority, protection = proof).adequate)
+        assertFalse(verifyCodingAttentionFrame(verified, plan, packageAuthority).adequate)
+        assertFalse(verifyCodingAttentionFrame(verified, plan, packageAuthority, protection = proof,
+            observedRevision = "b".repeat(40)).adequate)
+        for (invalid in listOf(observe(emptyMap()), observe(identities.mapValues { "100755 blob ${"a".repeat(40)}" }))) {
+            val blocked = compile(invalid)
+            assertFalse(verifyCodingAttentionFrame(blocked, plan, packageAuthority, protection = invalid).adequate)
+            assertEquals(null, requireNotNull(blocked.outcome).assignment(coding = false))
+        }
         assertEquals(null, evidenceOnly.operationOrder)
         assertEquals(listOf("docs/Contract.md"), evidenceOnly.ownerPaths)
         assertTrue(verifyCodingAttentionFrame(frame, plan, packageAuthority).adequate)

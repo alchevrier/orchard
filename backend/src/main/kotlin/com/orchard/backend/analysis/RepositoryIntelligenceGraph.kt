@@ -18,7 +18,7 @@ import com.orchard.backend.workspace.REPOSITORY_EVIDENCE_MATCH_ALL
 import com.orchard.backend.workspace.WorkflowRunView
 import com.orchard.backend.workspace.WorkspaceEntity
 import com.orchard.backend.workspace.WorkspaceStore
-import com.orchard.backend.workspace.loadRecoverableJsonl
+import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.workspace.stagedPlanHash
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -140,12 +140,6 @@ internal data class RepositoryGraphLocalSelection(
         unresolvedBoundaryIds,
     )
 }
-
-internal fun graphLocalRepositoryAnalysisPaths(
-    graph: RepositoryIntelligenceGraph,
-    acceptedScope: List<String>,
-    maxPaths: Int = 24,
-): List<String> = graphLocalRepositoryAnalysisSelection(graph, acceptedScope, maxPaths).selectedPaths
 
 internal fun graphLocalRepositoryAnalysisSelection(
     graph: RepositoryIntelligenceGraph,
@@ -433,16 +427,6 @@ data class RepositoryIntelligenceEdge(
     val provenance: List<RepositoryIntelligenceProvenance> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val unresolvedBoundaryIds: List<String> = emptyList(),
-)
-
-@Serializable
-data class RepositoryIntelligenceCoverage(
-    val trackedFileCount: Int,
-    val contentAddressedFileCount: Int,
-    val analyzedTextFileCount: Int,
-    val opaqueFileCount: Int,
-    val nodeCount: Int,
-    val edgeCount: Int,
 )
 
 @Serializable

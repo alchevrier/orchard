@@ -13,6 +13,37 @@ import kotlin.test.assertTrue
 
 class PurposeCompletionTest {
     @Test
+    fun `one absence event reevaluates both outcomes together only for the matching plan`() {
+        val authority = ProjectCompletionAuthorityService()
+        val control = PurposeDependencyControl("optional provider", "ISOLATION", "verify isolation")
+        val first = contract().claims.single().copy(dependencyControl = control)
+        val second = first.copy(claimId = "restart", statement = "Survives restart", verificationMethod = "verify restart")
+        val delivery = authority.recordContract(genesis(), listOf(first, second))
+        val revision = "a".repeat(40)
+        val records = mutableListOf<WorkflowEvent>()
+        fun capture(id: Long, kind: String, method: String, plan: String) {
+            val record = evidence(id, kind, method, revision, true)
+            val captures = authority.observe(delivery.projectId, delivery.genesisHash, 10, record, records, plan) {
+                    _, before, after ->
+                if (id == 4L) {
+                    assertEquals(2, before.size)
+                    assertEquals(2, after.size)
+                    assertTrue(before.all { it.references.size == 1 })
+                    assertTrue(after.all { it.references.size == 2 && it.references.any { ref -> ref.startsWith("evidence:4:") } })
+                }
+                null
+            }
+            records += WorkflowEvent(id, 10, record, purposeObservations = captures)
+        }
+        capture(1, first.verificationKind, first.verificationMethod, "current")
+        capture(2, second.verificationKind, second.verificationMethod, "current")
+        capture(3, control.absenceKind, control.absenceMethod, "other")
+        assertTrue(records.last().purposeObservations.all { it.pair == null })
+        capture(4, control.absenceKind, control.absenceMethod, "current")
+        assertEquals(setOf(1L, 2L), records.last().purposeObservations.map { requireNotNull(it.pair).evidenceId }.toSet())
+    }
+
+    @Test
     fun `accepted outcome without a provider challenges the choice not the selected implementation`() {
         val directory = createTempDirectory("orchard-absence-")
         fun service() = ProjectCompletionAuthorityService(FileProjectCompletionAuthorityStore(directory))

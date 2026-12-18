@@ -3,7 +3,7 @@ package com.orchard.backend.attention
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
-import java.time.LocalDate
+import kotlin.test.assertNotNull
 import com.orchard.backend.agent.GradleCapabilities
 import com.orchard.backend.agent.GradleCapabilityReceipt
 import com.orchard.backend.agent.capabilityMethodHash
@@ -22,66 +22,96 @@ class CapabilityDecisionTest {
         }
     }
 
-    private class PythonImports(private val imports: Set<String>?) : CapabilityInventory {
-        override val method = "python-import-fixture-v1"
-        override val source = "fixture:import-report"
-        override val environment = mapOf("python" to "3.13")
-        override fun measure(operation: String, scope: String): Boolean? =
-            if (scope == "venv" && operation.startsWith("import:")) imports?.contains(operation.removePrefix("import:")) else null
+    private class Inventory(
+        override val target: CapabilityTarget,
+        private val available: Set<String>?,
+        override val operation: String = DEPENDENCY_AVAILABLE,
+    ) : CapabilityAdapter {
+        override val method = "fixture-inventory-v1"
+        override val scope = "main"
+        override val environment = mapOf("lock" to "pinned")
+        var reads = 0
+        override fun observe(question: CapabilityQuestion<Boolean>): CapabilityObservation<Boolean> {
+            reads++
+            return CapabilityObservation(ProbeProposal(question, method, environment), "fixture:report",
+                available?.contains(requireNotNull(question.subject)))
+        }
     }
 
     @Test
     fun `Gradle and Python inventories share applicability and failure semantics`() {
         val gradle = GradleCapabilityReceipt("build", capabilityMethodHash, capabilityRuntime, "output",
-            GradleCapabilities("9.3", "25", "25", 25, 17, "17", "25", emptyList(), emptyList(),
+            GradleCapabilities("9.3", "25", "25", 25, 17, "17", "25", listOf("src"), emptyList(),
                 emptyList(), listOf("example"), true))
-        fun check(inventory: CapabilityInventory, unavailable: CapabilityInventory, scope: String, operation: String) {
-            val question = CapabilityQuestion("file", "$operation:example", scope, true)
-            val probe = ProbeProposal(question, inventory.method, inventory.environment)
-            val observed = inventory.observe(question)
-            assertEquals(CapabilityDecision.SUPPORTED, probe.evaluate(observed))
-            val absent = question.copy(operation = "$operation:absent")
-            val required = probe.copy(question = absent)
-            assertEquals(CapabilityDecision.CONTRADICTED, required.evaluate(inventory.observe(absent)))
-            assertEquals(CapabilityDecision.UNRESOLVED, required.evaluate(unavailable.observe(absent)))
+        fun check(inventory: BuildCapabilities, unavailable: BuildCapabilities, path: String) {
+            val found = inventory.dependency(path, "example")
+            assertEquals(CapabilityDecision.SUPPORTED, found.decision)
+            val observed = assertNotNull(found.observation)
+            val probe = observed.probe
+            assertEquals(CapabilityDecision.CONTRADICTED, inventory.dependency(path, "absent").decision)
+            assertEquals(CapabilityDecision.UNRESOLVED, unavailable.dependency(path, "absent").decision)
             assertEquals(CapabilityDecision.UNRESOLVED, probe.copy(environment = mapOf("lock" to "changed")).evaluate(observed))
         }
-        check(gradle, gradle.copy(observed = gradle.observed.copy(complete = false)), ":compileJava", "package")
-        check(PythonImports(setOf("example")), PythonImports(null), "venv", "import")
+        check(gradle.capabilities, gradle.copy(observed = gradle.observed.copy(complete = false)).capabilities, "src/App.java")
+        val python = BuildTarget("venv", null, mapOf("python" to LanguageToolchain(runtime = ToolIdentity("cpython", "3.13"),
+            sourceRoots = setOf("src"), sourceSuffixes = setOf(".py"))))
+        fun imports(names: Set<String>?) = BuildCapabilities(python, listOf(Inventory(requireNotNull(python.forLanguage("python")), names)))
+        check(imports(setOf("example")), imports(null), "src/app.py")
     }
 
     @Test
-    fun `release coverage and direct observations take precedence over index freshness`() {
-        val probe = ProbeProposal(CapabilityQuestion("plugin", "compatible", "wrapper", true), "v1", mapOf("gradle" to "9"))
-        val release = LocalDate.parse("2025-08-01")
-        val guide = VersionedGuide(CapabilityObservation(probe, "publisher", true), "9", release)
-        fun select(vararg guides: VersionedGuide<Boolean>) = probe.selectEvidence(null, guides.toList(), "9", release)
-        assertNull(select(guide.copy(published = release.minusDays(1)), guide.copy(coveredVersion = "8")))
-        assertEquals(guide.observation, select(guide))
-        val contradiction = guide.observation.copy(source = "pinned-runtime", measured = false)
-        assertNull(select(guide, guide.copy(observation = contradiction)))
-        assertEquals(contradiction, probe.selectEvidence(contradiction, listOf(guide), "9", release))
-    }
-
-    @Test
-    fun `local probes distinguish a measured contradiction from missing or stale evidence`() {
-        val probes = listOf(
-            ProbeProposal(CapabilityQuestion("build", "plugin-compatible", "example.plugin", true),
-                "gradle-plugin-conflicts-v1", mapOf("gradle" to "9.3", "plugin" to "1.0")),
-            ProbeProposal(CapabilityQuestion("build", "module-importable", "example", true),
-                "python-import-fixture-v1", mapOf("python" to "3.13")),
-        )
-        for (probe in probes) {
-            val observed = CapabilityObservation(probe, "fixture-result", true)
-            assertEquals(CapabilityDecision.SUPPORTED, probe.evaluate(observed))
-            assertEquals(CapabilityDecision.CONTRADICTED, probe.evaluate(observed.copy(measured = false)))
-            assertEquals(CapabilityDecision.UNRESOLVED, probe.evaluate(null))
-            assertEquals(CapabilityDecision.UNRESOLVED, probe.evaluate(observed.copy(measured = null)))
-            assertEquals(CapabilityDecision.UNRESOLVED, probe.evaluate(observed.copy(source = "")))
-            val changed = probe.copy(environment = probe.environment + ("dependency-lock" to "new"))
-            assertEquals(CapabilityDecision.UNRESOLVED, changed.evaluate(observed))
-            assertEquals(CapabilityDecision.UNRESOLVED, probe.copy(method = "successor-v2").evaluate(observed))
-            assertEquals(CapabilityDecision.UNRESOLVED, probe.copy(question = probe.question.copy(scope = "other")).evaluate(observed))
+    fun `selection binds build tool language operation and target without borrowing sibling evidence`() {
+        val java = LanguageToolchain(ToolIdentity("javac", "21"), "jvm:17", ToolIdentity("jvm", "21"),
+            setOf("src"), setOf(".java"))
+        val kotlin = java.copy(processor = ToolIdentity("kotlinc", "2"), sourceSuffixes = setOf(".kt"))
+        val mixed = BuildTarget("library", ToolIdentity("maven", "3"), mapOf("java" to java, "kotlin" to kotlin))
+        val other = mixed.copy(buildTool = ToolIdentity("gradle", "9"))
+        val javaReader = Inventory(requireNotNull(mixed.forLanguage("java")), setOf("shared"))
+        val kotlinReader = Inventory(requireNotNull(mixed.forLanguage("kotlin")), emptySet())
+        val otherReader = Inventory(requireNotNull(other.forLanguage("java")), emptySet())
+        val adapters = listOf(otherReader, kotlinReader, javaReader)
+        val capabilities = BuildCapabilities(mixed, adapters)
+        val path = "src/App.java"
+        val evidence = assertNotNull(capabilities.dependency(path, "shared").observation)
+        assertEquals(0, kotlinReader.reads)
+        assertEquals(0, otherReader.reads)
+        assertEquals(CapabilityDecision.CONTRADICTED, capabilities.dependency("src/App.kt", "shared").decision)
+        assertEquals(CapabilityDecision.CONTRADICTED, BuildCapabilities(other, adapters).dependency(path, "shared").decision)
+        assertEquals(CapabilityDecision.UNRESOLVED, capabilities.assess(path, "java", "call-works", "main", "shared").decision)
+        assertEquals(CapabilityDecision.UNRESOLVED, capabilities.dependency("test/App.java", "shared").decision)
+        assertEquals(CapabilityDecision.UNRESOLVED, BuildCapabilities(mixed, listOf(javaReader)).dependency("src/App.kt", "shared").decision)
+        assertEquals(CapabilityDecision.UNRESOLVED, BuildCapabilities(mixed, adapters + javaReader).dependency(path, "shared").decision)
+        for (changed in listOf(mixed.copy(id = "other"), mixed.copy(buildTool = null),
+            mixed.copy(languages = mapOf("java" to java.copy(runtime = ToolIdentity("jvm", "22")))))) {
+            assertEquals(CapabilityDecision.UNRESOLVED, BuildCapabilities(changed, adapters).dependency(path, "shared").decision)
         }
+        assertEquals(1, javaReader.reads)
+        val siblingChanged = mixed.copy(languages = mixed.languages + ("kotlin" to kotlin.copy(platform = "native")))
+        assertEquals(evidence, BuildCapabilities(siblingChanged, adapters).dependency(path, "shared").observation)
+    }
+
+    @Test
+    fun `method selection does not promote availability to invocation or reuse a different target report`() {
+        val target = BuildTarget("native", ToolIdentity("meson"), mapOf("cpp" to LanguageToolchain(
+            processor = ToolIdentity("c++"), sourceRoots = setOf("src"), sourceSuffixes = setOf(".cpp"))))
+        val cpp = requireNotNull(target.forLanguage("cpp"))
+        val inventory = Inventory(cpp, setOf("widget"))
+        val invocation = Inventory(cpp, emptySet(), INVOCATION_SUPPORTED)
+        val capabilities = BuildCapabilities(target, listOf(inventory, invocation))
+        val path = "src/main.cpp"
+        val available = assertNotNull(capabilities.dependency(path, "widget").observation)
+        assertEquals(CapabilityDecision.CONTRADICTED,
+            capabilities.assessSource(path, INVOCATION_SUPPORTED, "widget").decision)
+        assertEquals(CapabilityDecision.UNRESOLVED,
+            capabilities.assessSource(path, INVOCATION_WITHOUT_PROVIDER, "widget").decision)
+        val changed = target.copy(buildTool = ToolIdentity("make"))
+        val stale = object : CapabilityAdapter by inventory {
+            override val target = requireNotNull(changed.forLanguage("cpp"))
+            override fun observe(question: CapabilityQuestion<Boolean>) = available
+        }
+        val rejected = BuildCapabilities(changed, listOf(stale)).dependency(path, "widget")
+        assertEquals(CapabilityDecision.UNRESOLVED, rejected.decision)
+        assertNull(rejected.observation)
+        assertNotNull(rejected.diagnostic)
     }
 }

@@ -5,14 +5,41 @@ import com.orchard.backend.vector.ModelProfileOverride
 import com.orchard.backend.vector.ModelGeneration
 import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.TransientModelProfileSettingsStore
-import com.orchard.backend.workspace.WorkspaceStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 
 class CandidatePullRequestAutomatedReviewServiceTest {
+    @Test
+    fun `independent evidence arriving during admission retires the pending review without inference`() = runBlocking {
+        val store = TransientCandidatePullRequestStore()
+        val candidate = store.appendNext(::pullRequest)
+        val reviews = CandidatePullRequestReviewService(store, TransientCandidatePullRequestReviewStore())
+        var calls = 0
+        val provider = object : ModelProvider {
+            override suspend fun triage(prompt: String): String = error("unused")
+            override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
+            override fun resourceDemand(profile: com.orchard.backend.vector.ModelExecutionProfile, inputTokens: Int):
+                com.orchard.backend.resource.ModelResourceDemand {
+                reviews.submit(CandidatePullRequestReviewSubmission(candidate.pullRequestId, CANDIDATE_REVIEW_CODE,
+                    "independent", emptyList()))
+                return super.resourceDemand(profile, inputTokens)
+            }
+            override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+                calls++
+                error("review already recorded")
+            }
+        }
+        val service = CandidatePullRequestAutomatedReviewService(store, reviews, listOf(provider),
+            MachineResourceController.unrestricted())
+        assertEquals(CandidateAutomatedReviewTickStatus.IDLE, service.tick().status)
+        assertEquals(0, calls)
+        assertEquals("independent", reviews.reviews(candidate.pullRequestId).single().reviewer)
+    }
+
     @Test
     fun `automated reviews skip superseded candidates`() {
         val pullRequest = pullRequest(1)
@@ -48,7 +75,7 @@ class CandidatePullRequestAutomatedReviewServiceTest {
             reviews,
             listOf(object : ModelProvider {
                 override suspend fun triage(prompt: String): String = error("unused")
-                override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("unused")
+                override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
                 override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
                     observedContextWindow = contextWindowTokens
                     return ModelGeneration("{\"findings\":[]}", 10, 3)
@@ -65,7 +92,14 @@ class CandidatePullRequestAutomatedReviewServiceTest {
     @Test
     fun `bounded actors submit all four independent conforming review authorities`() = runBlocking {
         val pullRequests = TransientCandidatePullRequestStore()
-        val pullRequest = pullRequests.appendNext { pullRequestId -> pullRequest(pullRequestId) }
+        val prompts = mutableListOf<String>()
+        val pullRequest = pullRequests.appendNext { pullRequestId ->
+            val draft = pullRequest(pullRequestId).copy(runtimeObligations = listOf(
+                com.orchard.backend.attention.OutcomeHypothesis("archive", "Protected state survives failure.",
+                    "Compare storage after restart.", "Partial write."),
+            ))
+            draft.copy(hash = candidatePullRequestHash(draft))
+        }
         val dispositions = CandidatePullRequestDispositionService(pullRequests)
         dispositions.record(pullRequest.pullRequestId, CANDIDATE_DISPOSITION_REVIEW_REQUIRED, "Candidate awaits review.")
         val reviews = CandidatePullRequestReviewService(
@@ -76,14 +110,18 @@ class CandidatePullRequestAutomatedReviewServiceTest {
             reviews,
             listOf(object : ModelProvider {
                 override suspend fun triage(prompt: String): String = error("unused")
-                override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("unused")
-                override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int) =
-                    ModelGeneration("{\"findings\":[]}", 10, 3)
+                override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
+                override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+                    prompts += prompt
+                    return ModelGeneration("{\"findings\":[]}", 10, 3)
+                }
             }),
             MachineResourceController.unrestricted(),
         )
 
         repeat(4) { assertEquals(CandidateAutomatedReviewTickStatus.RECORDED, service.tick().status) }
+        val integration = prompts.single { "review cannot certify deployment" in it }
+        assertTrue("\"reviewerKind\":\"INTEGRATION\"" in integration && "Compare storage after restart." in integration)
 
         assertEquals(
             setOf(CANDIDATE_REVIEW_CODE, CANDIDATE_REVIEW_INTENT, CANDIDATE_REVIEW_DESIGN, CANDIDATE_REVIEW_INTEGRATION),
@@ -109,7 +147,7 @@ class CandidatePullRequestAutomatedReviewServiceTest {
             reviews,
             listOf(object : ModelProvider {
                 override suspend fun triage(prompt: String): String = error("unused")
-                override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("unused")
+                override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
                 override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
                     generationStarted.complete(Unit)
                     allowGenerationToFinish.await()

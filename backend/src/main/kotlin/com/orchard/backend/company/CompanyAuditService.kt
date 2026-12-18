@@ -7,6 +7,9 @@ import com.orchard.backend.agent.CandidatePullRequestDispositionService
 import com.orchard.backend.agent.CANDIDATE_DISPOSITION_BLOCKED
 import com.orchard.backend.agent.CodingWorkspaceGateway
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.agent.runtimeReviewQuestion
+import com.orchard.backend.attention.ObservedOutcomeCheck
+import com.orchard.backend.attention.observedOutcomeChecks
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
@@ -53,6 +56,7 @@ private data class AuditEnvelope(
     val changedPaths: List<String>,
     val rules: List<ArchitectureRule>,
     val objectiveEvidence: List<AuditEvidence>,
+    val observedChecks: List<ObservedOutcomeCheck>,
     val candidatePullRequest: com.orchard.backend.agent.CandidatePullRequest? = null,
     val reviewQuestions: List<String> = emptyList(),
     val priorRejectedAuditDiagnostic: String? = null,
@@ -225,6 +229,10 @@ class CompanyAuditService(
                 diagnostic = "Assigned audit model cannot satisfy the configured context aperture.",
             )
         }
+        val candidate = codingWorker.pullRequests().singleOrNull {
+            it.runId == run.runId && it.candidateRevision == revision
+        }
+        val observedChecks = run.observedOutcomeChecks(completed.claim.executionPlanHash, revision)
         fun envelope(repositoryContext: CodingRepositoryContext) = AuditEnvelope(
             role = role,
             candidateRevision = revision,
@@ -233,12 +241,13 @@ class CompanyAuditService(
             objectiveEvidence = run.evidence.filter { it.revision == revision }.map {
                 AuditEvidence(it.evidenceId, it.kind, it.revision, it.passed, it.summary)
             },
-            candidatePullRequest = codingWorker.pullRequests().singleOrNull {
-                it.runId == run.runId && it.candidateRevision == revision
-            },
-            reviewQuestions = listOf(
-                "Does the actual code and evidence support every candidate PR implementation claim?",
+            candidatePullRequest = candidate,
+            observedChecks = observedChecks,
+            reviewQuestions = listOfNotNull(
+                if (observedChecks.isEmpty()) "Does the actual code and evidence support every candidate PR implementation claim?"
+                else "Do not infer check results. What gaps remain between observed checks, actual code and each implementation claim? A passing check is not acceptance.",
                 "Does the implementation satisfy the admitted intent and design without undeclared deviation?",
+                candidate?.runtimeReviewQuestion(),
             ),
             priorRejectedAuditDiagnostic = priorRejectedAuditDiagnostic,
             repositoryContext = repositoryContext,
@@ -281,6 +290,14 @@ class CompanyAuditService(
             role,
             diagnostic = admission.evidence.reason,
         )
+        if (run.purposeContract != null) {
+            val current = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId }
+            if (current?.observedOutcomeChecks(completed.claim.executionPlanHash, revision) != observedChecks) {
+                lease.close()
+                return CompanyAuditTickResult(CompanyAuditTickStatus.IDLE, runId, role,
+                    diagnostic = "Outcome observations changed; refresh the audit assignment.")
+            }
+        }
         if (priorRejectedAuditDiagnostic != null) {
             val consumed = runCatching {
                 attemptStore.appendNext { attemptId ->

@@ -9,6 +9,7 @@ import com.orchard.backend.agent.CodingRepositoryContext
 import com.orchard.backend.agent.CODING_ATTEMPT_BLOCKED
 import com.orchard.backend.agent.CODING_ATTEMPT_RETRY_AUTHORIZED
 import com.orchard.backend.agent.CODING_EXECUTION_COMPLETED
+import com.orchard.backend.reasoning.RepositoryForbiddenLiteralFact
 import com.orchard.backend.workspace.REPOSITORY_EVIDENCE_AFFINE_TEST
 import com.orchard.backend.workspace.RepositoryEvidenceSelector
 import kotlinx.serialization.json.Json

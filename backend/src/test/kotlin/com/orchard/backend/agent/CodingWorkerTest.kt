@@ -6,6 +6,8 @@ import com.orchard.backend.analysis.RepositoryAnalysisPlanContent
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.analysis.repositoryPlanRequiresRevision
 import com.orchard.backend.api.DocumentIntent
+import com.orchard.backend.attention.compileVerificationAttention
+import com.orchard.backend.attention.AttentionDecision
 import com.orchard.backend.vector.MODEL_CAPABILITY_STRICT_JSON
 import com.orchard.backend.vector.ModelBindingProfile
 import com.orchard.backend.vector.ModelExecutionProfile
@@ -499,24 +501,8 @@ class CodingWorkerTest {
         )
     }
 
-    @Test
-    fun `governed worker does not substitute generic tests for acceptance evidence`() = runTest {
+    private fun answerWorkspace(repository: Path, source: String): WorkspaceStore {
         val directory = createTempDirectory("orchard-coding-worker-e2e-")
-        val repository = initializedRepository()
-        val gradle = repository.resolve("gradlew")
-        Files.writeString(gradle, """
-            |#!/bin/sh
-            |grep -q 'fun answer() = 42' src/Main.kt || exit 1
-            |mkdir -p build/test-results/test
-            |printf '%s' '<testsuite tests="1"><testcase name="candidateSourceContract"/></testsuite>' > build/test-results/test/TEST-Candidate.xml
-            |printf 'verified %s\n' "${'$'}1"
-            |""".trimMargin())
-        gradle.toFile().setExecutable(true)
-        repository.resolve(".gitignore").toFile().appendText("\nbuild/\n")
-        Files.writeString(repository.resolve("settings.gradle.kts"), "rootProject.name = \"worker-test\"\n")
-        Files.writeString(repository.resolve("src/Main.kt"), "// " + "context".repeat(4_000) + "\nfun answer() = 1\n")
-        run(repository, "git", "add", ".")
-        run(repository, "git", "commit", "-m", "Add verifier")
         val workspace = WorkspaceStore(
             repository = FileWorkspaceRepository(directory),
             repositoryBindings = FileRepositoryBindingStore(directory),
@@ -539,7 +525,7 @@ class CodingWorkerTest {
                 requestedOutcome = "Return the required answer",
                 currentBehavior = "The application returns one",
                 requiredBehavior = "The application returns forty two",
-                scope = listOf("src/Main.kt"),
+                scope = listOf(source),
                 nonGoals = listOf("Changing build tooling"),
                 constraints = listOf("Keep the function signature"),
                 acceptanceCriteria = listOf(
@@ -562,6 +548,81 @@ class CodingWorkerTest {
                 ),
             )
         )
+        return workspace
+    }
+
+    @Test
+    fun `unfamiliar pinned project derives a verification gap and retires only resolved questions`() = runTest {
+        val repository = initializedRepository()
+        val source = "src/Answer.flux"
+        Files.move(repository.resolve("src/Main.kt"), repository.resolve(source))
+        Files.writeString(repository.resolve("project.orbit"), "input = $source\n")
+        run(repository, "git", "add", ".")
+        run(repository, "git", "commit", "-m", "Pin unfamiliar target")
+        val workspace = answerWorkspace(repository, source)
+        val delivery = workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+        val reservation = requireNotNull(delivery.context.workspaceReservation)
+        val model = FixedCodingModel("unexpected")
+        val directory = createTempDirectory("orchard-orbit-policy-")
+        val catalog = FileToolchainPolicyCatalog(directory)
+        val worker = CodingWorkerService(workspace, listOf(model), workspaceGateway = LocalCodingWorkspaceGateway(catalog))
+        assertTrue(worker.eligibleRunIds().isEmpty())
+        val blocked = worker.tick(delivery.runId)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, blocked.status, blocked.diagnostic)
+        val diagnostic = requireNotNull(blocked.diagnostic)
+        assertTrue("BUILD" in diagnostic && "Return the required answer" in diagnostic && source in diagnostic &&
+            reservation.baseRevision in diagnostic, diagnostic)
+        assertTrue(CodingContextFile(source, Files.readString(repository.resolve(source))).contentHash in diagnostic, diagnostic)
+        assertTrue(worker.executions().isEmpty() && worker.attempts().isEmpty())
+        assertNull(model.prompt)
+
+        fun attention(vararg kinds: String): com.orchard.backend.attention.VerificationAttention {
+            val commands = kinds.associateWith { VerificationCommand("orbit", listOf(it.lowercase())) }
+            val pack = ToolchainPolicyPack(1, "fixture", 1, listOf(
+                ToolchainProfile("orbit", allFiles = listOf("project.orbit"), commands = commands)))
+            Files.writeString(directory.resolve("policy.json"), Json.encodeToString(pack))
+            return compileVerificationAttention(delivery, null, catalog.resolve(Path.of(reservation.path)))
+        }
+        val partial = attention("BUILD", "ACCEPTANCE")
+        assertTrue("TEST" in requireNotNull(partial.investigation).question)
+        assertTrue(worker.eligibleRunIds().isEmpty())
+        assertTrue("TEST" in requireNotNull(worker.tick(delivery.runId).diagnostic))
+        val resolved = attention("BUILD", "TEST", "ACCEPTANCE")
+        assertEquals(listOf(delivery.runId), worker.eligibleRunIds())
+        assertNull(resolved.investigation)
+        assertEquals(AttentionDecision.RETAIN, resolved.evaluation.decision)
+        assertEquals(listOf(2), resolved.evaluation.transitionFrom(partial.evaluation).changedOrders)
+        val restartedCatalog = FileToolchainPolicyCatalog(directory)
+        val replay = compileVerificationAttention(delivery, null, restartedCatalog.resolve(Path.of(reservation.path)))
+        assertNull(replay.investigation)
+        assertEquals(resolved.knowledge, replay.knowledge)
+        assertTrue(replay.evaluation.transitionFrom(resolved.evaluation).changedOrders.isEmpty())
+        val changed = attention("TEST", "ACCEPTANCE")
+        assertTrue(worker.eligibleRunIds().isEmpty())
+        assertEquals(listOf(1), changed.evaluation.transitionFrom(replay.evaluation).changedOrders)
+        assertTrue("BUILD" in requireNotNull(changed.investigation).question)
+        assertTrue(workspace.snapshot(MESSAGE_READY).workflowRuns.single().evidence.isEmpty())
+        assertNull(model.prompt)
+    }
+
+    @Test
+    fun `governed worker does not substitute generic tests for acceptance evidence`() = runTest {
+        val repository = initializedRepository()
+        val gradle = repository.resolve("gradlew")
+        Files.writeString(gradle, """
+            |#!/bin/sh
+            |grep -q 'fun answer() = 42' src/Main.kt || exit 1
+            |mkdir -p build/test-results/test
+            |printf '%s' '<testsuite tests="1"><testcase name="candidateSourceContract"/></testsuite>' > build/test-results/test/TEST-Candidate.xml
+            |printf 'verified %s\n' "${'$'}1"
+            |""".trimMargin())
+        gradle.toFile().setExecutable(true)
+        repository.resolve(".gitignore").toFile().appendText("\nbuild/\n")
+        Files.writeString(repository.resolve("settings.gradle.kts"), "rootProject.name = \"worker-test\"\n")
+        Files.writeString(repository.resolve("src/Main.kt"), "// " + "context".repeat(4_000) + "\nfun answer() = 1\n")
+        run(repository, "git", "add", ".")
+        run(repository, "git", "commit", "-m", "Add verifier")
+        val workspace = answerWorkspace(repository, "src/Main.kt")
         val proposal = CodingPatchProposal(
             "Return the required answer.",
             listOf(CodingFileOperation(
@@ -1895,91 +1956,6 @@ class CodingWorkerTest {
                 assertTrue(observation.summary.contains("community test"))
         }
 
-        @Test
-        fun `external toolchain pack validation rejects repository escape detectors`() {
-                val repository = initializedRepository()
-                val policyDirectory = createTempDirectory("orchard-invalid-toolchain-packs-")
-                Files.writeString(
-                        policyDirectory.resolve("invalid.json"),
-                        """
-                        {
-                            "schemaVersion": 1,
-                            "packId": "community.invalid",
-                            "packVersion": 1,
-                            "profiles": [{
-                                "id": "escape",
-                                "allFiles": ["../outside"],
-                                "commands": {
-                                    "BUILD": { "executable": "./verify", "arguments": ["build"] }
-                                }
-                            }]
-                        }
-                        """.trimIndent(),
-                )
-
-                assertFailsWith<IllegalArgumentException> {
-                        FileToolchainPolicyCatalog(policyDirectory).resolve(repository)
-                }
-        }
-
-        @Test
-        fun `external toolchain pack wins an equal-priority match explicitly`() {
-                val repository = initializedRepository()
-                val gradle = repository.resolve("gradlew")
-                Files.writeString(gradle, "#!/bin/sh\nexit 0\n")
-                gradle.toFile().setExecutable(true)
-                run(repository, "git", "add", "gradlew")
-                run(repository, "git", "commit", "-m", "Add Gradle wrapper")
-                val policyDirectory = createTempDirectory("orchard-priority-toolchain-packs-")
-                Files.writeString(
-                        policyDirectory.resolve("override.json"),
-                        """
-                        {
-                            "schemaVersion": 1,
-                            "packId": "community.gradle-policy",
-                            "packVersion": 1,
-                            "profiles": [{
-                                "id": "gradle-wrapper",
-                                "priority": 100,
-                                "allFiles": ["gradlew"],
-                                "commands": {
-                                    "BUILD": { "executable": "./gradlew", "arguments": ["community-build"] }
-                                }
-                            }]
-                        }
-                        """.trimIndent(),
-                )
-
-                val policy = requireNotNull(FileToolchainPolicyCatalog(policyDirectory).resolve(repository))
-
-                assertEquals("community.gradle-policy", policy.packId)
-                assertEquals(listOf("community-build"), policy.commands.getValue("BUILD").arguments)
-        }
-
-        @Test
-        fun `external toolchain pack file size is bounded before decoding`() {
-                val repository = initializedRepository()
-                val policyDirectory = createTempDirectory("orchard-oversized-toolchain-packs-")
-                Files.writeString(policyDirectory.resolve("oversized.json"), " ".repeat(256 * 1024 + 1))
-
-                assertFailsWith<IllegalArgumentException> {
-                        FileToolchainPolicyCatalog(policyDirectory).resolve(repository)
-                }
-        }
-
-            @Test
-            fun `malformed hot-loaded pack is distinct from a valid catalog with no match`() {
-                val repository = initializedRepository()
-                val policyDirectory = createTempDirectory("orchard-malformed-toolchain-packs-")
-                val catalog = FileToolchainPolicyCatalog(policyDirectory)
-                assertNull(catalog.resolve(repository))
-                Files.writeString(policyDirectory.resolve("partial.json"), "{\"schemaVersion\":1")
-
-                assertFailsWith<IllegalStateException> {
-                    catalog.resolve(repository)
-                }
-            }
-
     @Test
     fun `repository validation binds evidence to a stable canonical diff hash`() {
         val repository = initializedRepository()
@@ -2083,7 +2059,7 @@ class CodingWorkerTest {
             prompt: String,
             actionType: Int,
             entityType: Int,
-            workspace: WorkspaceStore,
+            workspaceText: String,
         ): String = error("Unsupported")
 
         override fun bindingProfile() = ModelBindingProfile(

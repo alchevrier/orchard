@@ -13,58 +13,41 @@ import com.orchard.backend.attention.AttentionEvidenceKind
 import com.orchard.backend.attention.AttentionFact
 import com.orchard.backend.attention.AttentionRequirement
 import com.orchard.backend.attention.AttentionObjective
+import com.orchard.backend.attention.DependencyAction
 import com.orchard.backend.attention.OutcomeChallenge
 import com.orchard.backend.attention.outcomeEdges
 import com.orchard.backend.attention.CapabilityDecision
+import com.orchard.backend.attention.BuildCapabilities
+import com.orchard.backend.attention.DependencyTrial
+import com.orchard.backend.attention.INVOCATION_SUPPORTED
+import com.orchard.backend.attention.INVOCATION_WITHOUT_PROVIDER
 import com.orchard.backend.attention.PrerequisiteFinding
 
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
-import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 internal const val MAX_GREENFIELD_FILES = 12
 internal const val MAX_COMPILE_PACKAGES = 12
 private val PACKAGE_NAME = Regex("""[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*""")
 
-@Serializable
-@OptIn(ExperimentalSerializationApi::class)
-data class GreenfieldDeliveryBasis(
-    val dispatchId: Long,
-    val genesisHash: String,
-    val definitionHash: String,
-    val repositoryRevision: String,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val buildReceiptHash: String? = null,
-)
-
-@Serializable
-data class PackageAlternative(val prerequisite: String, val alternative: String)
-
-@Serializable
-data class DependencyJustification(
-    val prerequisite: String,
-    val criterionIndex: Int,
-    val purpose: String,
-    val lossIfOmitted: String,
-    val check: JavaApiCheck,
-)
-
 internal fun DependencyJustification.requirements(
     order: Int, mandatory: Boolean, receipt: GradleCapabilityReceipt,
-    observations: List<DependencyObservation>,
+    capabilities: BuildCapabilities,
     criteria: List<Int>, admitted: List<AcceptanceCriterion>, challenges: List<OutcomeChallenge>,
 ): List<Pair<AttentionRequirement, AttentionEvidence?>> {
-    val observation = observations.singleOrNull { it.matches(receipt, this) }
-    val trial = observation?.trial
+    val subject = check.subject(prerequisite)
+    val baseline = capabilities.assessSource(check.path, INVOCATION_SUPPORTED, subject)
+    val control = capabilities.assessSource(check.path, INVOCATION_WITHOUT_PROVIDER, subject)
+    val source = baseline.observation?.source?.takeIf { it == control.observation?.source }
+    val trial = source?.let { DependencyTrial(baseline.decision, control.decision) }
     fun edge(condition: AttentionCondition, decision: CapabilityDecision?): Pair<AttentionRequirement, AttentionEvidence?> {
         val claim = AttentionClaim(prerequisite, condition, check.path, omissionMethodHash,
-            stagedPlanHash("${receipt.hash}:${kotlinx.serialization.json.Json.encodeToString(check)}"))
+            stagedPlanHash("${receipt.hash}:${Json.encodeToString(check)}"))
         val requirement = AttentionRequirement(order, claim, mandatory, listOf(criterionIndex), purpose, lossIfOmitted)
-        val evidence = if (observation == null || decision == null) null else
-            AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, observation.hash, decision))
+        val evidence = if (source == null || decision == null) null else
+            AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, source, decision))
         return requirement to evidence
     }
     val implementation = edge(AttentionCondition.NECESSARY, null).first
@@ -79,10 +62,13 @@ internal fun DependencyJustification.requirements(
     return listOf(applicable, edge(AttentionCondition.NECESSARY, necessity)) + alternatives
 }
 
-internal fun WorkDefinitionSubmission.observationEvaluation(
-    challenge: OutcomeChallenge, intent: String, plan: RepositoryExecutionPlan? = null,
-    related: List<OutcomeChallenge> = listOf(challenge),
-): AttentionEvaluation? {
+internal fun WorkDefinitionSubmission.capabilityCriteria(files: List<GreenfieldFileOperation>): List<Int> =
+    files.flatMap { it.criterionIndexes.ifEmpty { acceptanceCriteria.indices.toList() } }.distinct().sorted()
+
+internal fun WorkDefinitionSubmission.observationTransition(
+    challenge: OutcomeChallenge, intent: String, plan: RepositoryExecutionPlan?,
+    before: List<OutcomeChallenge>, after: List<OutcomeChallenge>,
+): com.orchard.backend.attention.AttentionTransition? {
     val files = greenfieldDelivery?.files ?: return null
     val capability = challenge.claim.capability
     val mandatory = requiresPackage(capability) || intent.contains(capability, true)
@@ -90,17 +76,21 @@ internal fun WorkDefinitionSubmission.observationEvaluation(
     val dependencies = operations?.associate { it.order to it.dependsOnOrders }
         ?: files.indices.associate { it + 1 to emptyList<Int>() }
     val orders = operations?.map { it.order to it.path } ?: files.mapIndexed { index, file -> index + 1 to file.path }
-    val edges = orders.flatMap { (order, path) ->
-        val file = files.singleOrNull { it.path == path } ?: return@flatMap emptyList()
-        val reason = file.justifications.singleOrNull { it.prerequisite == capability }
-            ?: return@flatMap emptyList()
-        val criteria = file.criterionIndexes.ifEmpty { acceptanceCriteria.indices.toList() }
-        val requirement = AttentionRequirement(order, challenge.claim, mandatory, criteria,
+    val consumers = files.filter { capability in it.compilePackages }
+    val criteria = capabilityCriteria(consumers)
+    if (criteria.none { acceptanceCriteria[it] == challenge.criterion }) return null
+    val scope = consumers.singleOrNull()?.path ?: "paths:${stagedPlanHash(Json.encodeToString(consumers.map { it.path }))}"
+    val requirements = consumers.map { file ->
+        val order = orders.singleOrNull { it.second == file.path }?.first ?: return null
+        val reason = file.justifications.singleOrNull { it.prerequisite == capability } ?: return null
+        AttentionRequirement(order, challenge.claim.copy(scope = scope), mandatory, criteria,
             reason.purpose, reason.lossIfOmitted)
-        related.outcomeEdges(requirement, acceptanceCriteria)
     }
-    if (edges.isEmpty()) return null
-    return AttentionDependencyGraph(dependencies, edges.map { it.first }).evaluate(edges.mapNotNull { it.second })
+    fun evaluate(related: List<OutcomeChallenge>): AttentionEvaluation {
+        val edges = requirements.flatMap { related.outcomeEdges(it, acceptanceCriteria) }
+        return AttentionDependencyGraph(dependencies, edges.map { it.first }).evaluate(edges.mapNotNull { it.second })
+    }
+    return evaluate(after).transitionFrom(evaluate(before))
 }
 
 private fun evaluateJustifications(
@@ -108,11 +98,12 @@ private fun evaluateJustifications(
     receipt: GradleCapabilityReceipt, observations: List<DependencyObservation>,
     challenges: List<OutcomeChallenge>,
 ): AttentionEvaluation {
+    val capabilities = receipt.capabilitiesFor(observations)
     val edges = files.flatMapIndexed { index, file ->
         file.justifications.flatMap { reason ->
             reason.requirements(index + 1, definition.requiresPackage(reason.prerequisite) ||
-                intent.contains(reason.prerequisite, true), receipt, observations,
-                file.criterionIndexes.ifEmpty { definition.acceptanceCriteria.indices.toList() },
+                intent.contains(reason.prerequisite, true), receipt, capabilities,
+                definition.capabilityCriteria(files.filter { reason.prerequisite in it.compilePackages }),
                 definition.acceptanceCriteria, challenges)
         }
     }
@@ -120,44 +111,12 @@ private fun evaluateJustifications(
         .evaluate(edges.mapNotNull { it.second })
 }
 
-@Serializable
-@OptIn(ExperimentalSerializationApi::class)
-data class GreenfieldFileOperation(
-    val path: String,
-    val action: GreenfieldFileAction,
-    val purpose: String,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val compilePackages: List<String> = emptyList(),
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val alternatives: List<PackageAlternative> = emptyList(),
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val criterionIndexes: List<Int> = emptyList(),
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val justifications: List<DependencyJustification> = emptyList(),
-)
-
-@Serializable
-enum class GreenfieldFileAction { CREATE, MODIFY }
-
-@Serializable
-@OptIn(ExperimentalSerializationApi::class)
-data class GreenfieldDeliveryPlan(
-    val basis: GreenfieldDeliveryBasis,
-    val files: List<GreenfieldFileOperation>,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val successor: CompileSuccessor? = null,
-)
-
-@Serializable
-data class CompileSuccessor(
-    val sourceRunId: Long,
-    val sourcePlanHash: String,
-    val sourceDefinitionHash: String,
-    val failedChecks: List<Long>,
-    val inspectionHash: String,
-    val missingPackage: String,
-    val affectedPaths: List<String>,
-)
+private fun CompileSuccessor.missingDependencyConfirmed(capabilities: BuildCapabilities): Boolean {
+    val prerequisite = missingPackage ?: return false
+    return affectedPaths.isNotEmpty() && affectedPaths.all {
+        capabilities.dependency(it, prerequisite).decision == CapabilityDecision.CONTRADICTED
+    }
+}
 
 internal const val GRADLE_SETTINGS_PATH = "settings.gradle.kts"
 internal const val GRADLE_ROOT_BUILD_PATH = "build.gradle.kts"
@@ -259,9 +218,11 @@ internal data class GreenfieldPlanningContext(
 
     fun discoveryBasis(history: List<ModelExecutionObservation>): String? {
         val link = successor ?: return null
-        if (history.size > 1 || inspection?.hash != link.inspectionHash ||
-            inspection.packageDecision(link.missingPackage) != CapabilityDecision.CONTRADICTED ||
-            definition.requiresPackage(link.missingPackage) || genesis.productIntent.contains(link.missingPackage, true)
+        val missingPackage = link.missingPackage ?: return null
+        if (link.revisionObjective != null ||
+            history.size > 1 || inspection?.hash != link.inspectionHash ||
+            !link.missingDependencyConfirmed(inspection.capabilities) ||
+            definition.requiresPackage(missingPackage) || genesis.productIntent.contains(missingPackage, true)
         ) return null
         val prior = history.singleOrNull()
         if (prior != null && (prior.schemaValid ||
@@ -269,7 +230,7 @@ internal data class GreenfieldPlanningContext(
             prior.prerequisites.any { it.mandatory && it.decision != CapabilityDecision.SUPPORTED } ||
             prior.outputHash.isNullOrBlank() || prior.inputTokens !in 1 until prior.profile.inputBudgetTokens ||
             prior.outputTokens !in 1 until prior.profile.outputBudgetTokens)) return null
-        return stagedPlanHash("${kotlinx.serialization.json.Json.encodeToString(link)}:" +
+        return stagedPlanHash("${Json.encodeToString(link)}:" +
             "${prior?.executionId}:${prior?.outputHash}:${com.orchard.backend.agent.apiMethodHash}")
     }
 
@@ -282,8 +243,10 @@ internal data class GreenfieldPlanningContext(
         if (discoveryIndex != history.lastIndex) {
             val rejected = history.last()
             val blocked = rejected.prerequisites.filter { it.decision != CapabilityDecision.SUPPORTED }
-            if (discoveryIndex != 0 || history.size != 2 || rejected.schemaValid ||
-                rejected.compileRejection != "UNAVAILABLE_PACKAGE" || blocked.isEmpty() || blocked.any {
+            if (discoveryIndex != 0 || history.size != 2 || rejected.schemaValid) return null
+            if (rejected.compileRejection == "DEPENDENCY_REPLAN") {
+                if (blocked.isNotEmpty() || rejectedInvocation(rejected) == null) return null
+            } else if (rejected.compileRejection != "UNAVAILABLE_PACKAGE" || blocked.isEmpty() || blocked.any {
                     it.mandatory || it.evidenceHash != receipt.hash || it.definitionHash != link.sourceDefinitionHash ||
                         it.path != evidence.verified?.path || it.prerequisite == link.missingPackage ||
                         it.decision != CapabilityDecision.CONTRADICTED || it.alternative != evidence.verified?.packageName ||
@@ -298,6 +261,22 @@ internal data class GreenfieldPlanningContext(
         }
     }
 
+    fun rejectedInvocation(rejected: ModelExecutionObservation): JavaApiCheck? {
+        val objective = rejected.dependencyObjective ?: return null
+        val replacement = reconciliation?.verified ?: return null
+        val receipt = inspection ?: return null
+        val requirement = objective.requirement
+        if (objective.action != DependencyAction.REVISE_IMPLEMENTATION || requirement.mandatory ||
+            requirement.claim.scope != replacement.path || requirement.claim.capability != replacement.packageName ||
+            rejected.dependencyTransition?.objective != objective) return null
+        return trials.singleOrNull {
+            it.hash == objective.evidenceReferences.singleOrNull() && it.inspectionHash == receipt.hash &&
+                it.methodHash == omissionMethodHash && it.prerequisite == replacement.packageName &&
+                it.check.path == replacement.path && it.check != replacement &&
+                it.trial.withDependency == CapabilityDecision.CONTRADICTED
+        }?.check
+    }
+
     fun diagnostic(
         plan: GreenfieldDeliveryPlan,
         persistedProposal: Boolean = false,
@@ -310,13 +289,15 @@ internal data class GreenfieldPlanningContext(
         if (plan.successor != successor) return "The compile successor authority changed."
         if (successor != null) {
             val original = requireNotNull(definition.greenfieldDelivery)
-            if (inspection?.hash != successor.inspectionHash ||
-                inspection.packageDecision(successor.missingPackage) != CapabilityDecision.CONTRADICTED
-            ) return "The missing compile package is no longer confirmed."
+            if (inspection?.hash != successor.inspectionHash) return "The successor inspection changed."
+            val objective = successor.revisionObjective
+            if (objective == null && !successor.missingDependencyConfirmed(inspection.capabilities))
+                return "The missing compile package is no longer confirmed."
             if (original.files.size != plan.files.size) return "A successor cannot widen or drop file ownership."
             var moved = 0
             for (prior in original.files) {
                 val destination = if (inspection.sourceDiagnostic(prior.path) != null) {
+                    if (objective != null) return "An evidence revision cannot relocate a source."
                     if (!prior.path.startsWith("src/integrationTest/java/") || prior.action != GreenfieldFileAction.CREATE ||
                         ++moved > 1 || inspection.observed.testRoots.size != 1
                     ) return "Only one unwired integration test may move to a verified test root."
@@ -326,6 +307,15 @@ internal data class GreenfieldPlanningContext(
                     ?: return "The successor must retain $destination and its admitted file action."
                 if (prior.path !in successor.affectedPaths && replacement != prior.copy(path = destination)) {
                     return "The successor cannot change the instruction or checks for ${prior.path}."
+                }
+                if (objective?.action == DependencyAction.SIMPLIFY && prior.path in successor.affectedPaths) {
+                    val removed = objective.requirement.claim.capability
+                    if (replacement.compilePackages != prior.compilePackages - removed ||
+                        replacement.justifications != prior.justifications.filterNot { it.prerequisite == removed } ||
+                        replacement.alternatives != prior.alternatives.filterNot { it.prerequisite == removed } ||
+                        replacement.criterionIndexes != prior.criterionIndexes ||
+                        replacement.purpose == prior.purpose || replacement.purpose.contains(removed, true)
+                    ) return "Simplification must remove only $removed and replace its instruction for ${prior.path}."
                 }
                 if (!replacement.criteria().containsAll(prior.criteria())) {
                     return "The successor cannot drop verification obligations for ${prior.path}."
@@ -360,13 +350,13 @@ internal data class GreenfieldPlanningContext(
                     it.alternative.length > 200 || !PACKAGE_NAME.matches(it.alternative) }
             ) return "Invalid package alternatives for ${file.path}."
             for (name in file.compilePackages) {
-                if (name.length > 200 || !PACKAGE_NAME.matches(name) ||
-                    inspection == null || inspection.observed.mainRoots.none { file.path.startsWith("$it/") }
+                if (name.length > 200 || !PACKAGE_NAME.matches(name) || inspection == null
                 ) return "Invalid or unverified main compile prerequisite for ${file.path}."
                 val alternative = file.alternatives.singleOrNull { it.prerequisite == name }?.alternative
-                findings += PrerequisiteFinding(file.path, name, inspection.packageDecision(name), inspection.hash,
+                val availability = inspection.capabilities.dependency(file.path, name)
+                findings += PrerequisiteFinding(file.path, name, availability.decision, inspection.hash,
                     definition.requiresPackage(name) || genesis.productIntent.contains(name, ignoreCase = true),
-                    alternative, alternative?.let(inspection::packageDecision),
+                    alternative, alternative?.let { inspection.capabilities.dependency(file.path, it).decision },
                     successor?.sourceDefinitionHash ?: basis.definitionHash, file.criteria())
             }
             val segments = file.path.split('/')

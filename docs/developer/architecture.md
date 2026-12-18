@@ -17,20 +17,64 @@ flowchart LR
 
 ## Module Boundaries
 
-### Backend
+### MVP inventory
 
-The backend owns authority and mutation.
+The [MVP and consolidation rules](../../ROADMAP.md#mvp-architecture-and-consolidation-rules) define the target. This table maps current code, not acceptance status. [Gradle settings](../../settings.gradle.kts) group modules by directory while retaining flat task names. Domain directories do not add Gradle projects or running services.
 
-- `workspace`: entity hierarchy, workflow memory, definitions, plans, dispatch, design, genesis, and repository bindings.
-- `company`: company state, staffing, orchestration, independent audits, and local promotion.
-- `analysis`: broad repository analysis and revision-pinned execution plans.
-- `agent`: typed coding operations, worktree application, verification, and repository context collection.
-- `standards`: base standards, scoped policy composition, exception authority, conformance scans, remediation campaigns, and resolution cases.
-- `vector`: provider catalog, model profiles, provider clients, and routing.
-- `resource`: machine telemetry, policy, and execution leases.
-- `config`: local storage roots.
+| Domain | Existing modules | Boundary and remaining backend work |
+| --- | --- | --- |
+| [Workbench](../../workbench/) | `:frontend` | Desktop UI and typed HTTP client. No backend or library dependencies. |
+| [Workspace](../../workspace/) | `:command-contracts`, `:local-repositories`, `:project-state` | Document identifiers, intent, correlation references, bindings, worktrees, the workspace journal, archives, project genesis and design records. The backend coordinates onboarding, snapshots and admission. |
+| [Engineering](../../engineering/) | `:toolchain-policy`, `:jvm-test-evidence` | Verification command shapes and observed test reports. Backend `agent` and `analysis` still own planning, editing and process execution. |
+| [Cognition](../../cognition/) | `:attention-core` | Deterministic graph, hypotheses, runtime and capability checks. [Reasoning](../../cognition/attention-core/src/jvmMain/kotlin/com/orchard/backend/attention/Reasoning.kt) selects corrective objectives and bounded model assignments from supplied facts. Backend `attention` still adapts plans, collects outcome and environment facts and prepares model context. |
+| [Knowledge](../../knowledge/) | `:repository-evidence`, `:model-evidence` | Baseline findings, objective assessments, retrieval-only candidate outcomes, model observations, context quality, traces and benchmarks. Evidence collection still runs in backend services. |
+| [Autopilot](../../autopilot/) | `:conversation-authority`, `:delivery-planning`, `:execution-history`, `:project-reports` | Conversations, work definitions, workflow steps, circuit proposals, staged and greenfield plans, correction dispatch, worker attempts, stop records and reports. Backend services run probes, validate live state and execute work. |
+| [Governance](../../governance/) | `:company-authority`, `:standards-authority`, `:machine-resources` | Staffing, candidate reviews, dispositions and correction records, audit, acceptance, standards policy and exceptions, remediation and resource admission. Backend services assemble candidates, run automated reviews and coordinate promotion. |
+| [Infrastructure](../../infrastructure/) | `:ledger-io`, `:model-policy` | JSONL recovery, checksums, provider settings, profiles and token accounting. Backend `vector` still contains provider clients, routing and domain-specific output schemas. |
 
-The `api`, `domain`, `compilation`, `storage`, `service`, and `ipc` packages contain supporting boundaries and earlier platform capabilities. New behavior should attach to the authority that owns its invariant, not merely the nearest route.
+`:backend` is the application assembly root, not another domain. It depends on all 17 libraries. No library imports the backend. For example, model evidence uses policy, resources and Attention contracts; those libraries do not consume model history. Packages may span modules to preserve serialized identities. Ownership follows the module, not the historical package name.
+
+The Attention library retains `com.orchard.backend.attention`. It evaluates supplied claims and evidence without reading repositories, calling models or granting execution authority. The backend checks admitted operation orders and supplies their dependencies. Conversation code projects the objective into an authority reference and constraints before compiling build context.
+
+[Proposed agent boundary](../adrs/058-reasoning-and-bounded-inference.md#agent-boundary): agents receive assignments from Reasoning and evidence summaries from Reporting, never Attention itself. The current backend coding worker still mixes these roles; the boundary is not yet enforced.
+
+[Proposed analysis boundary](../adrs/058-reasoning-and-bounded-inference.md#analysis-boundary): [Analysis Reasoning](../../backend/src/main/kotlin/com/orchard/backend/reasoning/AnalysisReasoning.kt) consults Attention and supplies scoped paths and a bounded analysis assignment. [Relationship discovery](../../backend/src/main/kotlin/com/orchard/backend/analysis/RepositoryRelationships.kt) uses repository facts rather than an Attention frame. The backend service still coordinates model dispatch and reporting. The existing wire envelope retains its canonical projection.
+
+The machine library retains the `com.orchard.backend.resource` package for compatibility. It has no dependency on Orchard workflows, providers or UI. Callers describe demand, respect admission decisions and release leases. The backend still owns workflow authority and chooses the policy location.
+
+The policy library retains `com.orchard.backend.agent` for compatibility. Matching a profile does not authorize execution or establish success. The backend still owns workspace confinement, admitted command parsing, process execution and evidence capture.
+
+The remaining backend packages are **not** independent modules. For example, analysis uses the coding workspace gateway while coding consumes analysis plans. Attention consumes workspace and execution types while those packages consume Attention decisions. Separate those contracts before moving packages; do not create mutual Gradle dependencies or make internal helpers public just to compile.
+
+### Class-level boundary assessment (2026-12-19)
+
+The 19 production JARs contain 1,203 Orchard JVM owners across 136 Kotlin files: 499 backend owners, 204 desktop owners and 500 library owners. This counts named top-level types and Kotlin file facades, folds nested classes and Compose lambdas into their owners, and excludes generated resource accessors. JDK 25 `jdeps --multi-release 25 -verbose:class -filter:none` identified 5,363 distinct direct owner references. All 40 cross-module directions match the declared Gradle dependencies, with no module cycles. This does not measure runtime frequency, HTTP calls, reflection or serialized dependencies. Zero incoming references alone cannot justify deletion.
+
+| Owner | Direct Orchard dependencies | Interpretation |
+| --- | ---: | --- |
+| `OrchardApplicationKt` | 295 | Expected assembly and HTTP routing; keep wiring outside libraries |
+| `WorkspaceStore` | 199 | Workflow state, evidence and projection meet here; guard replay compatibility |
+| `CodingWorkerService` | 173 | Coordinates planning, mutation and verification; keep execution separate from policy |
+| `RepositoryAnalysisService` | 109 | Produces plans but also consumes worker context collection |
+
+Nine package pairs within `:backend` still reference each other. `agent` has reciprocal references with `analysis`, `attention`, `company`, `vector` and `workspace`; `analysis` with `vector` and `workspace`; `attention` with `workspace`; and `conversation` with `vector`.
+
+Direct `analysis` to backend `attention` references fell from 13 to zero, but `analysis` to `reasoning` to `attention` to `analysis` is still an indirect cycle. Analysis also references library types through model observation and quality contracts. This is not yet a standalone Analysis module.
+
+### MVP gaps by user workflow
+
+This assessment compares desktop commands with backend capabilities. A visible control or automated test is not proof of end-to-end delivery.
+
+| Workflow | Current evidence | Missing demonstration or surface |
+| --- | --- | --- |
+| Open a repository and follow a ticket | Onboarding, Inbox, board and canonical threads have desktop paths | Complete a real task from connection to verified local promotion |
+| Read and change source manually | Backend collects pinned sources and applies bounded worker edits | No desktop source tree, text search, code editor or save workflow identified |
+| Review changes and verify | Candidate review, verification evidence and promotion exist in the backend; desktop supports promotion | No interactive source diff or developer-directed test runner identified |
+| Diagnose a failure | Reports and workflow activity explain delivery state | No desktop debugger, breakpoint controls or application log viewer identified |
+| Supervise local automation | Model settings, resource limits and objective controls have UI paths; pilot status and actions exist over HTTP | No dedicated desktop pilot client identified; verify local-only operation, interruption and recovery |
+| Maintain Orchard with Orchard | Individual engineering and governance paths have controlled tests | A complete self-hosted change without an external editor or remote inference remains unproven |
+
+The first workbench gap to address is read-only navigation from a bound project to a pinned file and its revision. That provides the source context needed for later editing and diff review without granting write access.
 
 ### Frontend
 

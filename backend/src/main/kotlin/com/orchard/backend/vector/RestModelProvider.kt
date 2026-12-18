@@ -2,7 +2,6 @@ package com.orchard.backend.vector
 
 import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.resource.ModelResourceDemand
-import com.orchard.backend.workspace.WorkspaceStore
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.HttpClientEngine
@@ -140,13 +139,7 @@ class CatalogModelProvider(
 
     override suspend fun triage(prompt: String): String = generate("$triagePrompt\nUser request:\n$prompt", null, ARCHITECT_CONTEXT).text
 
-    override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String {
-        val workspaceText = buildString {
-            repeat(workspace.entityCount) { index ->
-                val entity = workspace.entityAt(index)
-                append("[${entity.type} id=${entity.id} parent=${entity.parentId} title=${entity.title}] ")
-            }
-        }
+    override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String {
         return generate(
             "$planningPrompt\nFirst-pass actionTypeId=$actionType, entityTypeId=$entityType.\nWorkspace: $workspaceText\nUser request:\n$prompt",
             null,
@@ -651,8 +644,8 @@ class ModelProviderRegistry(
 
     override suspend fun triage(prompt: String): String = primary().triage(prompt)
 
-    override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String =
-        primary().plan(prompt, actionType, entityType, workspace)
+    override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String =
+        primary().plan(prompt, actionType, entityType, workspaceText)
 
     override suspend fun proposeWorkDefinition(prompt: String): String = primary().proposeWorkDefinition(prompt)
 

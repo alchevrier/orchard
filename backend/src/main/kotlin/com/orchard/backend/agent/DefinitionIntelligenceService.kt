@@ -32,7 +32,7 @@ import com.orchard.backend.resource.ResourceAdmissionDecision
 import com.orchard.backend.workspace.COLLABORATOR_LOCAL_LLM
 import com.orchard.backend.workspace.DefinitionCollaborationStatus
 import com.orchard.backend.workspace.DefinitionExecutionProvenance
-import com.orchard.backend.workspace.ConversationCommandReference
+import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.workspace.DefinitionProposalContent
 import com.orchard.backend.workspace.MESSAGE_DEFINITION_COLLABORATION
 import com.orchard.backend.workspace.DefinitionStepContext
@@ -217,9 +217,11 @@ class DefinitionIntelligenceService(
         }
         val history = successor?.let(workspace::compilePlanningHistory).orEmpty()
         val reconciliation = greenfield?.reconciliation
+        val rejectedCall = history.lastOrNull()?.let { greenfield?.rejectedInvocation(it) }
         val discovery = if (reconciliation == null) greenfield?.discoveryBasis(history) else null
         if (successor != null && (history.any { it.workItemId != workItemId } ||
-                (discovery == null && greenfield?.correctionBasis(history) == null))) {
+                if (successor.revisionObjective != null) history.isNotEmpty()
+                else discovery == null && greenfield?.correctionBasis(history) == null)) {
             return result(ProposalGenerationStatus.INVALID_OUTPUT, "No new verified planning basis remains.")
         }
         val challenges = history.flatMap { it.prerequisites }.filter { it.decision != CapabilityDecision.SUPPORTED }
@@ -297,14 +299,22 @@ class DefinitionIntelligenceService(
                     "$GRADLE_ROOT_BUILD_PATH with the purpose of configuring that subproject, not the root project. " +
                     "Place tests under their owning subproject and plan for the admitted Gradle checks to execute them."
             }.orEmpty()
-        val revisionInstruction = if (successor == null) "" else """
+        val revisionObjective = successor?.revisionObjective
+        val revisionInstruction = if (successor == null) "" else if (revisionObjective != null) """
+            The reviewed outcome evidence supports SIMPLIFY. Revise only ${successor.affectedPaths}.
+            Remove the unnecessary ${revisionObjective.requirement.claim.capability} prerequisite, its justification and its alternative from each listed file.
+            Preserve all other dependencies, alternatives, paths, criterion indexes and checks. Return one replacement per listed file and nothing else.
+            Prior operations: ${json.encodeToString(requireNotNull(greenfield?.definition?.greenfieldDelivery).files.filter { it.path in successor.affectedPaths })}
+        """.trimIndent() else """
             Revise the admitted file plan because build evidence ${successor.failedChecks} and the inspected compile classpath contradict ${successor.missingPackage}.
             Return replacements ONLY for these affected files: ${successor.affectedPaths}. Preserve each path and the product requirements.
             Select a supported alternative, not a new dependency. If the missing package is mandatory, return an empty files array for owner review.
             Orchard retains all other files and checks, relocating only an unwired integration test under the verified test root.
             Use the compiledAlternative on its exact path. Name the verified API in that file's purpose and declare its external package.
             Compilation only proves the supplied invocation, not runtime behavior. Never infer missing historical output.
-        """.trimIndent()
+        """.trimIndent() + rejectedCall?.let {
+            "\nREVISE_IMPLEMENTATION: the compiler rejected ${json.encodeToString(it)}. Use the exact compiledAlternative as the justification."
+        }.orEmpty()
         val prompt = if (discovery != null) """
             Discover alternatives for the contradicted dependency. Do not draft files or choose a final plan.
             Infer the required behavior from admitted obligations and retained consumers. Use available artifacts or standard APIs.
@@ -458,6 +468,9 @@ class DefinitionIntelligenceService(
                     require(diagnostic == null) { requireNotNull(diagnostic) }
                     reconciliation?.verified?.let { check ->
                         val file = proposed.single { it.path == check.path }
+                        if (rejectedCall != null) require(file.justifications.any {
+                            it.prerequisite == check.packageName && it.check == check
+                        }) { "The revised dependency must use the verified invocation on its admitted path." }
                         require(check.owner.substringAfterLast('.') in file.purpose &&
                             (check.packageName !in requireNotNull(greenfield.inspection).observed.packages ||
                                 check.packageName in file.compilePackages)) {

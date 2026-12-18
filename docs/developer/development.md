@@ -27,10 +27,10 @@ Run the complete verification suite from the repository root:
 ./gradlew build --no-daemon
 ```
 
-Run backend tests:
+Run backend and standalone library tests:
 
 ```bash
-./gradlew :backend:jvmTest --no-daemon
+./gradlew jvmTest --no-daemon
 ```
 
 Run one backend test class:
@@ -57,8 +57,11 @@ Run frontend desktop tests:
 
 The test source sets are:
 
-- `backend/src/test/kotlin` via `jvmTest`;
-- `frontend/src/desktopTest/kotlin` via `desktopTest`.
+- `backend/src/test/kotlin` via `:backend:jvmTest`;
+- `<domain>/<library>/src/jvmTest/kotlin` via `:<library>:jvmTest` (for example `cognition/attention-core` uses `:attention-core:jvmTest`);
+- `workbench/frontend/src/desktopTest/kotlin` via `:frontend:desktopTest`.
+
+The [module map](architecture.md#module-boundaries) lists the directories. Gradle task paths do not include the domain.
 
 ## Run Components
 

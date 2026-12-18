@@ -6,7 +6,7 @@ import com.orchard.backend.workspace.AcceptanceCriterion
 import com.orchard.backend.workspace.ArchitectureComponent
 import com.orchard.backend.workspace.ArchitectureDecision
 import com.orchard.backend.workspace.DEFAULT_DELIVERY_WORKFLOW_ID
-import com.orchard.backend.workspace.ConversationCommandReference
+import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.workspace.DESIGN_STATUS_ADMITTED
 import com.orchard.backend.workspace.ENTITY_EPIC
 import com.orchard.backend.workspace.ENTITY_PROJECT
@@ -1274,7 +1274,7 @@ class ProjectGenesisTest {
         ProjectGenesisSubmission(
             experience = experience(),
             baseRevision = requireNotNull(current.revision).revision,
-            baseHash = current.revision.hash,
+            baseHash = requireNotNull(current.revision).hash,
         )
 
     private fun experience() = ExperienceContract(
@@ -1319,7 +1319,7 @@ class ProjectGenesisTest {
             ),
             firstEpicId = 2,
             baseRevision = requireNotNull(current.revision).revision,
-            baseHash = current.revision.hash,
+            baseHash = requireNotNull(current.revision).hash,
         )
 
     private fun blueprintSubmission(current: com.orchard.backend.workspace.ProjectGenesisView) =
@@ -1332,7 +1332,7 @@ class ProjectGenesisTest {
                 policyPackIds = listOf("builtin-toolchains-v1"),
             ),
             baseRevision = requireNotNull(current.revision).revision,
-            baseHash = current.revision.hash,
+            baseHash = requireNotNull(current.revision).hash,
         )
 
     private fun intent(
@@ -1386,7 +1386,7 @@ class ProjectGenesisTest {
             prompt: String,
             actionType: Int,
             entityType: Int,
-            workspace: WorkspaceStore,
+            workspaceText: String,
         ): String = error("unused")
 
         override suspend fun executeWorkDefinition(

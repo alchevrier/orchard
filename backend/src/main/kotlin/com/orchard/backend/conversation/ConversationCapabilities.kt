@@ -35,7 +35,7 @@ import com.orchard.backend.workspace.WorkflowMutationStatus
 import com.orchard.backend.workspace.WorkflowStartStatus
 import com.orchard.backend.workspace.WorkDefinitionStatus
 import com.orchard.backend.workspace.WorkspaceStore
-import com.orchard.backend.workspace.ConversationCommandReference
+import com.orchard.backend.api.ConversationCommandReference
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -780,7 +780,7 @@ fun defaultConversationCapabilities(
             val proposal = workspace.snapshot(MESSAGE_READY).definitionProposals
                 .singleOrNull { it.proposal.proposalId == payload.proposalId }?.proposal ?: return null
             return workspace.snapshot(MESSAGE_READY).workDefinitions
-                .singleOrNull { it.sourceProposal?.proposalId == proposal.proposalId && it.sourceProposal.proposalHash == proposal.hash }
+                .singleOrNull { it.sourceProposal?.proposalId == proposal.proposalId && it.sourceProposal?.proposalHash == proposal.hash }
                 ?.let { success("Recovered accepted work definition ${it.definitionId}.", "WORK_DEFINITION", it.definitionId.toString(), it.hash, alreadyHashed = true) }
         }
 
@@ -870,7 +870,7 @@ fun defaultConversationCapabilities(
             val proposal = workspace.snapshot(MESSAGE_READY).circuitProposals
                 .singleOrNull { it.proposal.proposalId == payload.proposalId }?.proposal ?: return null
             return workspace.snapshot(MESSAGE_READY).stagedPlans.map { it.plan }
-                .singleOrNull { it.sourceProposal?.proposalId == proposal.proposalId && it.sourceProposal.proposalHash == proposal.hash }
+                .singleOrNull { it.sourceProposal?.proposalId == proposal.proposalId && it.sourceProposal?.proposalHash == proposal.hash }
                 ?.let { success("Recovered accepted staged plan ${it.planId}.", "STAGED_DELIVERY_PLAN", it.planId.toString(), it.hash, alreadyHashed = true) }
         }
 

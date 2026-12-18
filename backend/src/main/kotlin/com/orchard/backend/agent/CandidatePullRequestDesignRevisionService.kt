@@ -5,7 +5,7 @@ import com.orchard.backend.workspace.DesignCorrectionAuthorization
 import com.orchard.backend.workspace.DesignGovernanceResult
 import com.orchard.backend.workspace.DesignSubmission
 import com.orchard.backend.workspace.WorkspaceStore
-import com.orchard.backend.workspace.loadRecoverableJsonl
+import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.workspace.stagedPlanHash
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel

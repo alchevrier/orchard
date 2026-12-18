@@ -147,6 +147,11 @@ data class WorkPackageAdequacyReport(
     val diagnostics: List<String>,
 )
 
+internal fun RepositoryExecutionPlan.activeSourceOperations(greenfield: Boolean, restrictedPaths: Set<String>) =
+    content.operations.filter { it.action != PLAN_OPERATION_VERIFY }
+        .filter { restrictedPaths.isEmpty() || it.path in restrictedPaths }
+        .let { if (greenfield) it else it.take(MAX_SOURCE_OPERATIONS_PER_WORK_PACKAGE) }
+
 fun compileExecutableWorkPackage(
     packageId: Long,
     revision: Int,
@@ -160,10 +165,7 @@ fun compileExecutableWorkPackage(
     if (greenfield) require(plan.matchesGreenfieldDelivery(definition)) {
         "The execution plan differs from the admitted initial file set."
     }
-    val sourceOperations = plan.content.operations
-        .filter { it.action != PLAN_OPERATION_VERIFY }
-        .filter { restrictedPaths.isEmpty() || it.path in restrictedPaths }
-        .let { if (greenfield) it else it.take(MAX_SOURCE_OPERATIONS_PER_WORK_PACKAGE) }
+    val sourceOperations = plan.activeSourceOperations(greenfield, restrictedPaths)
     if (greenfield) {
         require(repositoryRevision == plan.baseRevision) { "The initial file set requires its pinned scaffold revision." }
         val citations = plan.content.evidence.associateBy { it.path }
@@ -219,7 +221,7 @@ fun compileExecutableWorkPackage(
             paths = ownershipPaths,
             likelyImplementationPaths = likelyPaths,
             createPaths = sourceOperations.filter { it.action == PLAN_OPERATION_CREATE }.map { it.path }.distinct().sorted(),
-            allowedActions = allowedWorkPackageActions(sourceOperations),
+            allowedActions = allowedWorkPackageActions(sourceOperations.map { it.action }),
             requiredImplementationPaths = likelyPaths,
             compliantEvidencePaths = compliantEvidencePaths,
         ),
@@ -286,6 +288,8 @@ fun recompileExecutableWorkPackage(
             paths = paths,
             likelyImplementationPaths = prior.ownership.likelyImplementationPaths.filter { it in paths },
             createPaths = prior.ownership.createPaths.filter { it in paths },
+            allowedActions = allowedWorkPackageActions(prior.operations.operations.filter { it.path in paths }.map { it.action })
+                .filter { it in prior.ownership.allowedActions },
             requiredImplementationPaths = prior.ownership.requiredImplementationPaths.filter { it in paths },
             compliantEvidencePaths = prior.ownership.compliantEvidencePaths.filter { it in paths },
         )
@@ -432,11 +436,11 @@ fun executableWorkPackageHash(packageAuthority: ExecutableWorkPackage): String =
     workPackageJson.encodeToString(packageAuthority.copy(hash = ""))
 )
 
-private fun allowedWorkPackageActions(sourceOperations: List<ExecutionPlanOperation>): List<String> = buildSet {
+internal fun allowedWorkPackageActions(actions: List<String>): List<String> = buildSet {
     add(WORK_PACKAGE_ACTION_READ_SOURCE)
     add(WORK_PACKAGE_ACTION_RUN_CHECK)
-    sourceOperations.forEach { operation ->
-        when (operation.action) {
+    actions.forEach { action ->
+        when (action) {
             PLAN_OPERATION_CREATE -> add(WORK_PACKAGE_ACTION_CREATE_FILE)
             PLAN_OPERATION_MODIFY -> add(WORK_PACKAGE_ACTION_REWRITE_FILE)
             PLAN_OPERATION_DELETE -> add(WORK_PACKAGE_ACTION_DELETE_FILE)

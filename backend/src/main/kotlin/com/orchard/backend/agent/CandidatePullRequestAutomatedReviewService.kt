@@ -85,7 +85,9 @@ class CandidatePullRequestAutomatedReviewService(
         }.singleOrNull { it.profileId == defaultProfile.id }
         val profile = effectiveModelExecutionProfile(defaultProfile, profileOverride)
         val reviewProfile = profile.copy(outputBudgetTokens = minOf(profile.outputBudgetTokens, REVIEW_OUTPUT_TOKEN_LIMIT))
-        val envelope = CandidateAutomatedReviewEnvelope(kind, requireNotNull(REVIEW_FOCUS[kind]), pullRequest)
+        val focus = listOfNotNull(REVIEW_FOCUS.getValue(kind),
+            if (kind == CANDIDATE_REVIEW_INTEGRATION) pullRequest.runtimeReviewQuestion() else null)
+        val envelope = CandidateAutomatedReviewEnvelope(kind, focus.joinToString(" "), pullRequest)
         val permittedEvidenceHashes = pullRequest.evidence.map { it.outputHash }.distinct().sorted()
         val prompt = "$SYSTEM_PROMPT\n\n" +
             "Permitted correctionTarget values: ${REVIEW_CORRECTION_TARGETS.joinToString("|")}.\n" +
@@ -102,6 +104,11 @@ class CandidatePullRequestAutomatedReviewService(
         )
         val output = runCatching {
             lease.use {
+                if (!candidateRequiresAutomatedReview(pullRequest, dispositionService?.dispositions(pullRequest.pullRequestId)?.lastOrNull()) ||
+                    reviewService.reviews(pullRequest.pullRequestId).any { it.kind == kind }) {
+                    return CandidateAutomatedReviewTickResult(CandidateAutomatedReviewTickStatus.IDLE,
+                        pullRequest.pullRequestId, kind, "Review assignment retired before inference.")
+                }
                 provider.executeCircuitSynthesis(prompt, reviewProfile.outputBudgetTokens, reviewProfile.inputBudgetTokens + reviewProfile.outputBudgetTokens)
             }
         }.getOrElse { error ->
@@ -133,13 +140,6 @@ Every evidenceHashes entry must be an exact permitted SHA-256 value, and correct
 Do not admit designs, accept candidates, promote code, or request actions outside the declared correction targets.
 """
         const val REVIEW_OUTPUT_TOKEN_LIMIT = 512
-        val REVIEW_CORRECTION_TARGETS = listOf(
-            REVIEW_CORRECTION_CANDIDATE_REPAIR,
-            REVIEW_CORRECTION_WORK_PACKAGE_RECOMPILE,
-            REVIEW_CORRECTION_DESIGN_REVISION,
-            REVIEW_CORRECTION_CLARIFICATION,
-            REVIEW_CORRECTION_ESCALATION,
-        )
         val REVIEW_FOCUS = linkedMapOf(
             CANDIDATE_REVIEW_CODE to "Assess correctness, safety, maintainability, compatibility, and test adequacy from the candidate evidence.",
             CANDIDATE_REVIEW_INTENT to "Assess whether observable behavior satisfies the admitted outcome and constraints represented by the candidate claims.",

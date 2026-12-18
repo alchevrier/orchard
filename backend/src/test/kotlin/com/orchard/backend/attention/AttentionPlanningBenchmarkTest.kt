@@ -61,10 +61,10 @@ class AttentionPlanningBenchmarkTest {
 
         assertFalse(score.complete)
         assertEquals(
-            listOf("backend/src/main/kotlin/com/orchard/backend/agent/CandidatePullRequestStore.kt: expected READ_SOURCE, proposed MODIFY"),
+            listOf("governance/company-authority/src/jvmMain/kotlin/com/orchard/backend/agent/CandidatePullRequestStore.kt: expected READ_SOURCE, proposed MODIFY"),
             score.actionMismatches,
         )
-        assertEquals(listOf("backend/src/main/kotlin/com/orchard/backend/agent/CandidatePullRequestStore.kt"), score.missingVerificationMethods)
+        assertEquals(listOf("governance/company-authority/src/jvmMain/kotlin/com/orchard/backend/agent/CandidatePullRequestStore.kt"), score.missingVerificationMethods)
         assertEquals(listOf("backend/src/main/kotlin/com/orchard/backend/Unrelated.kt"), score.unexpectedPaths)
     }
 
@@ -94,9 +94,9 @@ class AttentionPlanningBenchmarkTest {
         val score = scoreAttentionPlanningProposal(task, AttentionPlanningProposal("Plan delivery.", operations))
 
         assertFalse(score.complete)
-        assertEquals(listOf("backend/src/main/kotlin/com/orchard/backend/agent/CandidatePullRequestDispositionStore.kt"), score.duplicatePaths)
+        assertEquals(listOf("governance/company-authority/src/jvmMain/kotlin/com/orchard/backend/agent/CandidatePullRequestDispositionStore.kt"), score.duplicatePaths)
         assertEquals(
-            listOf("backend/src/main/kotlin/com/orchard/backend/agent/CandidatePullRequestStore.kt: expected REQ-LINEAGE/PERSISTENCE/EVIDENCE_ONLY, proposed REQ-SECURITY/SECURITY/ACTIONABLE"),
+            listOf("governance/company-authority/src/jvmMain/kotlin/com/orchard/backend/agent/CandidatePullRequestStore.kt: expected REQ-LINEAGE/PERSISTENCE/EVIDENCE_ONLY, proposed REQ-SECURITY/SECURITY/ACTIONABLE"),
             score.correlationMismatches,
         )
     }

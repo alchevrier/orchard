@@ -63,6 +63,7 @@ import com.orchard.backend.conversation.OBJECTIVE_PAUSED
 import com.orchard.backend.conversation.OBJECTIVE_READY
 import com.orchard.backend.conversation.OBJECTIVE_SUPERSEDED
 import com.orchard.backend.config.OrchardOperationMode
+import com.orchard.backend.analysis.completedBy
 import com.orchard.backend.resource.MachineResourceConfiguration
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ResourceAdmissionDecision
@@ -311,6 +312,9 @@ class PilotService(
             codingFeedbackContinuation = { plan -> codingWorker?.availableFeedbackContinuation(plan) },
             codingPostRunFeedback = { run, plan, blocked -> codingWorker?.postRunGradleFeedback(run, plan, blocked) },
             compileReview = { run, plan, retry -> codingWorker?.compileCapabilityReview(run, plan, retry) },
+            reviewedSuccessor = { run, plan -> codingWorker?.reviewedSuccessor(run, plan) },
+            verificationBlocker = { run, plan -> codingWorker?.verificationBlocker(run, plan) },
+            environmentBlocker = { run, plan -> codingWorker?.environmentBlocker(run, plan) },
             projectScopeId = projectId,
         )
         if (status.compileReview != null) return compileTrace(status, status.compileReview, trace)
@@ -487,6 +491,9 @@ internal fun compilePilotStatus(
     codingPostRunFeedback: (WorkflowRunView, RepositoryExecutionPlan, CodingWorkerAttempt) -> PostRunGradleFeedback? = { _, _, _ -> null },
     compileReview: (WorkflowRunView, RepositoryExecutionPlan, CodingWorkerAttempt) -> CompileCapabilityReview? = { _, _, _ -> null },
     projectScopeId: Int? = null,
+    reviewedSuccessor: (WorkflowRunView, RepositoryExecutionPlan) -> com.orchard.backend.workspace.CompileSuccessor? = { _, _ -> null },
+    verificationBlocker: (WorkflowRunView, RepositoryExecutionPlan) -> String? = { _, _ -> null },
+    environmentBlocker: (WorkflowRunView, RepositoryExecutionPlan) -> String? = { _, _ -> null },
 ): PilotStatus {
     val activeRuns = snapshot.workflowRuns.filter {
         it.state !in TERMINAL_RUN_STATES && (projectScopeId == null || it.context.projectId == projectScopeId)
@@ -499,9 +506,26 @@ internal fun compilePilotStatus(
     val successorWorkItemIds = snapshot.definitionProposals.filter {
         it.proposal.content.successorOfRunId == selectedRun?.runId && it.acceptedDefinitionId != null
     }.map { it.proposal.workItemId }
-    val run = activeRuns.lastOrNull { it.context.workItemId in successorWorkItemIds } ?: selectedRun
-    val attempt = run?.let { selected -> analysisAttempts.lastOrNull { it.runId == selected.runId } }
+    fun reviewAction(candidate: WorkflowRunView, planHash: String, capability: String): PilotAction? {
+        val genesis = snapshot.projectGenesis.singleOrNull { it.projectId == candidate.context.projectId }?.revision
+        if (genesis == null || !genesis.admitted ||
+            genesis.hash != candidate.workDefinition?.definition?.greenfieldDelivery?.basis?.genesisHash) return null
+        return candidate.pendingPurposeReview(planHash, capability)
+    }
+    // A completed delivery may still have an optional review. Never make it eligible for coding again.
+    var revision: com.orchard.backend.workspace.CompileSuccessor? = null
+    val run = activeRuns.lastOrNull { it.context.workItemId in successorWorkItemIds } ?: selectedRun ?:
+        snapshot.workflowRuns.lastOrNull { it.context.projectId == projectScopeId }?.takeIf { completed ->
+            if (completed.state != RUN_STATE_DONE || completed.purposeObservations.isEmpty()) return@takeIf false
+            val prior = analysisPlans.lastOrNull { it.runId == completed.runId } ?: return@takeIf false
+            val objective = completed.currentPurposeObjective(prior.hash) ?: return@takeIf false
+            if (reviewAction(completed, prior.hash, objective.requirement.claim.capability) != null) return@takeIf true
+            if (!codingRunning(completed.runId)) revision = reviewedSuccessor(completed, prior)
+            revision != null
+        }
     val plan = run?.let { selected -> analysisPlans.lastOrNull { it.runId == selected.runId } }
+    val attempt = run?.let { selected -> analysisAttempts.lastOrNull { it.runId == selected.runId } }
+        ?.takeUnless { plan != null && it.completedBy(plan) }
     val codingAttempt = plan?.let { accepted ->
         codingAttempts.lastOrNull {
             it.runId == accepted.runId && it.executionPlanId == accepted.planId && it.executionPlanHash == accepted.hash
@@ -509,6 +533,8 @@ internal fun compilePilotStatus(
     }
     val codingInProgress = run?.let { codingRunning(it.runId) } == true
     val dependencyObjective = plan?.let { run.currentPurposeObjective(it.hash) }
+    val purposeReview = if (dependencyObjective != null && !codingInProgress && attempt?.state != ANALYSIS_ATTEMPT_RUNNING)
+        reviewAction(run, plan.hash, dependencyObjective.requirement.claim.capability) else null
     val review = if (dependencyObjective == null && !codingInProgress && attempt?.state != ANALYSIS_ATTEMPT_RUNNING &&
         run != null && plan != null && codingAttempt?.state == CODING_ATTEMPT_RETRY_AUTHORIZED
     ) compileReview(run, plan, codingAttempt) else null
@@ -519,6 +545,9 @@ internal fun compilePilotStatus(
     } else emptyList()
     val operation = when {
         codingInProgress -> PilotOperationStatus("CODING_ATTEMPT", CODING_EXECUTION_CLAIMED, diagnostic = "The coding worker owns this run.")
+        purposeReview != null -> PilotOperationStatus("DEPENDENCY_REVIEW", "ACTION_REQUIRED", diagnostic = purposeReview.reason)
+        revision != null -> PilotOperationStatus("DEPENDENCY_REVISION", "ACTION_REQUIRED",
+            diagnostic = "Reviewed evidence supports a separately admitted simplification.")
         dependencyObjective != null -> PilotOperationStatus("DEPENDENCY_REVIEW", "BLOCKED",
             diagnostic = "${dependencyObjective.action}: ${dependencyObjective.requirement.claim.capability} requires updated Attention.")
         review != null -> PilotOperationStatus("CODING_ATTEMPT", CODING_ATTEMPT_BLOCKED, codingAttempt?.attemptId, review.diagnostic)
@@ -529,17 +558,17 @@ internal fun compilePilotStatus(
     }
     val evidence = compileEvidence(run)
     val coordinateSuccessor = run?.let { selected -> snapshot.definitionProposals.lastOrNull { it.proposal.content.successorOfRunId == selected.runId } }
-    val actions = if (dependencyObjective != null) {
-        emptyList<PilotAction>() to listOf(PilotAction("retry-coding-worker", "POST",
+    val actions = if (dependencyObjective != null && revision == null) {
+        listOfNotNull(purposeReview) to listOf(PilotAction("retry-coding-worker", "POST",
             "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", "The current assignment is superseded."))
-    } else if (review != null && run != null) {
-        val inspect = review.inspectionBasis?.takeIf { review.inspectionHash == null }?.let { basis ->
+    } else if ((review != null || revision != null) && run != null) {
+        val inspect = review?.inspectionBasis?.takeIf { review.inspectionHash == null }?.let { basis ->
             PilotAction("inspect-compile-classpath", "POST", "/api/coding-worker/runs/${run.runId}/compile-inspection",
                 "DETERMINISTIC", "Inspect the promoted Gradle scaffold offline without spending the coding retry.",
                 buildJsonObject { put("basis", basis) })
         }
         val successor = coordinateSuccessor?.takeIf {
-            it.proposal.content.definition.greenfieldDelivery?.successor?.sourcePlanHash == review.executionPlanHash
+            it.proposal.content.definition.greenfieldDelivery?.successor?.sourcePlanHash == plan?.hash
         }
         val sourceDesign = run.context.acceptanceContract?.design
         val original = snapshot.designRevisions.singleOrNull { it.design.hash == sourceDesign?.hash }?.design
@@ -551,7 +580,12 @@ internal fun compilePilotStatus(
         }
         val next = when {
             inspect != null -> inspect
-            coordinateSuccessor == null && review.reconciliationBasis != null -> PilotAction(
+            coordinateSuccessor == null && revision != null -> PilotAction(
+                "propose-dependency-successor", "POST", "/api/coding-worker/runs/${run.runId}/compile-successor",
+                "MODEL_DEFINITION", "Propose removal of the reviewed dependency only. The original delivery stays complete.",
+                buildJsonObject { put("basis", requireNotNull(revision).basisHash) },
+            )
+            coordinateSuccessor == null && review?.reconciliationBasis != null -> PilotAction(
                 "discover-compile-alternatives", "POST", "/api/coding-worker/runs/${run.runId}/compile-successor",
                 "MODEL_DEFINITION", "Discover candidate API checks and verify them offline before requesting a revised plan.",
                 buildJsonObject { put("basis", review.reconciliationBasis) },
@@ -574,8 +608,8 @@ internal fun compilePilotStatus(
             )
             correctionDesign != null && correctionDesign.status != com.orchard.backend.workspace.DESIGN_STATUS_ADMITTED -> null
             successor != null -> PilotAction("start-compile-successor", "POST", "/api/work-items/${successor.proposal.workItemId}/runs",
-                "DETERMINISTIC", "Start the separately admitted correction without rewriting the failed run.")
-            coordinateSuccessor == null && review.successor != null -> PilotAction(
+                "DETERMINISTIC", "Start the separately admitted correction without rewriting the original run.")
+            coordinateSuccessor == null && review?.successor != null -> PilotAction(
                 "propose-compile-successor", "POST", "/api/coding-worker/runs/${run.runId}/compile-successor",
                 "MODEL_DEFINITION", "Ask the definition planner to revise only contradicted operations under the verified scaffold.",
                 buildJsonObject { put("basis", requireNotNull(review.proposalBasis)) },
@@ -583,7 +617,8 @@ internal fun compilePilotStatus(
             else -> null
         }
         listOfNotNull(next) to listOf(
-            PilotAction("retry-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY", review.diagnostic),
+            PilotAction("retry-coding-worker", "POST", "/api/coding-worker/runs/${run.runId}/tick", "MODEL_DELIVERY",
+                review?.diagnostic ?: "The original delivery is complete."),
         )
     } else compileActions(
         run,
@@ -614,9 +649,15 @@ internal fun compilePilotStatus(
             }
         },
     )
+    val codingAction = actions.first.singleOrNull { it.id == "run-coding-worker" || it.id == "retry-coding-worker" }
+    val verification = if (codingAction != null && run != null && plan != null) verificationBlocker(run, plan) else null
+    val blocker = verification ?: if (codingAction != null && run != null && plan != null) environmentBlocker(run, plan) else null
     val state = when {
         run == null -> "IDLE"
         codingInProgress || attempt?.state == ANALYSIS_ATTEMPT_RUNNING -> "RUNNING"
+        blocker != null -> "BLOCKED"
+        purposeReview != null -> "ACTION_REQUIRED"
+        revision != null && actions.first.isNotEmpty() -> "ACTION_REQUIRED"
         dependencyObjective != null -> "BLOCKED"
         attempt?.state == ANALYSIS_ATTEMPT_BLOCKED -> "BLOCKED"
         review != null && actions.first.isNotEmpty() -> "ACTION_REQUIRED"
@@ -645,14 +686,16 @@ internal fun compilePilotStatus(
                 pinnedRevision,
             )
         },
-        currentOperation = operation,
+        currentOperation = if (blocker == null) operation else PilotOperationStatus(
+            if (verification != null) "VERIFICATION_INVESTIGATION" else "ENVIRONMENT_INVESTIGATION", "BLOCKED",
+            diagnostic = blocker),
         compileReview = review,
         dependencyObjective = dependencyObjective,
         model = compileModel(attempt, providerCycle),
         evidence = evidence,
         resources = resources?.toPilotStatus(),
-        authorizedActions = actions.first,
-        disallowedActions = actions.second,
+        authorizedActions = if (blocker == null) actions.first else actions.first - requireNotNull(codingAction),
+        disallowedActions = if (blocker == null) actions.second else actions.second + requireNotNull(codingAction).copy(reason = blocker),
         atlasDomains = PilotStateAtlas.domains.map { it.id },
         observedAt = now.toString(),
         postRunFeedback = if (state == "BLOCKED" && run != null && plan != null && codingAttempt?.state == CODING_ATTEMPT_BLOCKED) {
@@ -740,6 +783,30 @@ private fun compileModel(
         promptEvalCount = events.asReversed().firstNotNullOfOrNull { it.promptEvalCount },
         evalCount = events.asReversed().firstNotNullOfOrNull { it.evalCount },
     )
+}
+
+private fun WorkflowRunView.pendingPurposeReview(planHash: String, capability: String): PilotAction? {
+    val revision = evidence.lastOrNull()?.revision ?: return null
+    val records = evidence.filter { it.revision == revision }.associateBy { it.evidenceId }
+    val current = purposeObservations.asReversed().filter { it.planHash == planHash && it.evidenceId in records }
+        .distinctBy { it.contractHash to it.claimId }
+    for (observation in current) {
+        val pair = observation.pair ?: continue
+        val absence = pair.absenceEvidenceId ?: continue
+        if (observation.objective?.requirement?.claim?.capability != capability ||
+            purposeReviews.any { it.pair == pair } || records[pair.evidenceId]?.passed != true ||
+            records[absence]?.passed != true) continue
+        return PilotAction("review-purpose-pair", "POST", "/api/workflow-runs/$runId/purpose-reviews",
+            "HUMAN_AUTHORITY", "Review whether ${pair.claimId} passed without $capability. This does not authorize edits.",
+            buildJsonObject {
+                put("contractHash", pair.contractHash)
+                put("claimId", pair.claimId)
+                put("revision", revision)
+                put("evidenceId", pair.evidenceId)
+                put("absenceEvidenceId", absence)
+            }, listOf("accepted", "authority"))
+    }
+    return null
 }
 
 private fun compileEvidence(run: WorkflowRunView?): PilotEvidenceStatus {

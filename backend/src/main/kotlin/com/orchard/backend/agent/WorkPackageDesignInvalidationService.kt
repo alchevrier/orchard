@@ -4,7 +4,7 @@ import com.orchard.backend.analysis.ExecutableWorkPackageStore
 import com.orchard.backend.workspace.DESIGN_STATUS_ADMITTED
 import com.orchard.backend.workspace.DesignAuthorityReference
 import com.orchard.backend.workspace.WorkspaceStore
-import com.orchard.backend.workspace.loadRecoverableJsonl
+import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.workspace.stagedPlanHash
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel

@@ -16,10 +16,11 @@ import com.orchard.backend.agent.codingWorkerExecutions
 import com.orchard.backend.agent.focusedContextExcerpt
 import com.orchard.backend.agent.contextFileExcerpt
 import com.orchard.backend.agent.repositoryContextAdequacyDiagnostic
-import com.orchard.backend.attention.AnalysisAttentionFrame
-import com.orchard.backend.attention.analysisAttentionCandidateDiagnostic
-import com.orchard.backend.attention.bindRepositoryAnalysisAttentionContext
-import com.orchard.backend.attention.compileRepositoryAnalysisAttentionFrame
+import com.orchard.backend.reasoning.AnalysisReasoning
+import com.orchard.backend.reasoning.RepositoryAnalysisTaskContext
+import com.orchard.backend.reasoning.RepositoryForbiddenLiteralFact
+import com.orchard.backend.workspace.admittedOutcomeDesign
+import com.orchard.backend.workspace.matchesOutcomeAuthority
 import com.orchard.backend.company.CompanyControlService
 import com.orchard.backend.company.CompanyMutationStatus
 import com.orchard.backend.company.RISK_HIGH
@@ -111,44 +112,6 @@ private data class RequiredEvidencePathGroup(
 )
 
 @Serializable
-private data class RepositoryAnalysisTaskContext(
-    val runId: Long,
-    val title: String,
-    val content: String,
-    val requestedOutcome: String,
-    val currentBehavior: String,
-    val requiredBehavior: String,
-    val nonGoals: List<String>,
-    val constraints: List<String>,
-    val reproduction: String,
-    val regressionCriterion: String,
-    val recalledEvidence: List<String>,
-)
-
-@Serializable
-internal data class RepositoryForbiddenLiteralFact(
-    val path: String,
-    val literal: String,
-    val count: Int,
-)
-
-@Serializable
-private data class RepositoryAnalysisEnvelope(
-    val executionProfileId: String,
-    val baseRevision: String,
-    val attention: com.orchard.backend.attention.CanonicalAttentionProjection,
-    val task: RepositoryAnalysisTaskContext,
-    val repositoryContext: CodingRepositoryContext,
-    val allowedDispositions: List<String>,
-    val requiredOutputSchema: String,
-    val forbiddenLiteralFacts: List<RepositoryForbiddenLiteralFact>,
-    val priorRejectedAnalysisDiagnostic: String?,
-    val priorRejectedCodingPlanDiagnostic: String?,
-    val requiredAcceptanceCriteria: List<String>,
-    val requiredVerificationCommands: List<String>,
-)
-
-@Serializable
 internal data class RepositoryAnalysisCandidate(
     val disposition: String,
     val summary: String,
@@ -176,6 +139,12 @@ internal fun normalizeRepositoryAnalysisCandidateJson(text: String, json: Json):
     }
     return if (normalized == root) text else JsonObject(normalized).toString()
 }
+
+internal fun RepositoryAnalysisAttempt.completedBy(plan: RepositoryExecutionPlan): Boolean =
+    state == ANALYSIS_ATTEMPT_RUNNING && runId == plan.runId && baseRevision == plan.baseRevision &&
+        promptHash == plan.provenance.promptHash && executionProfileId == plan.provenance.executionProfileId &&
+        providerFingerprint == plan.provenance.bindingFingerprint &&
+        !Instant.parse(plan.acceptedAt).isBefore(Instant.parse(recordedAt))
 
 class RepositoryAnalysisService(
     private val workspace: WorkspaceStore,
@@ -216,6 +185,7 @@ class RepositoryAnalysisService(
                 val latest = attempts.lastOrNull { it.runId == run.runId && it.baseRevision == baseRevision }
                     ?: return@forEach
                 if (latest.state == ANALYSIS_ATTEMPT_RUNNING) {
+                    if (planStore.load().any(latest::completedBy)) return@forEach
                     attemptStore.appendNext { attemptId ->
                         RepositoryAnalysisAttempt(
                             attemptId = attemptId,
@@ -347,7 +317,10 @@ class RepositoryAnalysisService(
         workspacePath,
         plan.baseRevision,
         currentRevision,
-        (plan.content.operations.map { it.path } + plan.content.evidence.map { it.path }).distinct(),
+        // The verification working directory "." is not a source dependency.
+        (plan.content.operations.filterNot { it.action == PLAN_OPERATION_VERIFY && it.path == "." }.map { it.path } +
+            plan.content.evidence.map { it.path } + plan.content.scopeCoverage.flatMap { it.evidencePaths } +
+            plan.provenance.sourceRelationships.endpointPaths()).distinct(),
     )
 
     suspend fun tick(): RepositoryAnalysisTickResult {
@@ -583,11 +556,12 @@ class RepositoryAnalysisService(
             val provenance = snapshot.definitionProposals.singleOrNull {
                 it.proposal.proposalId == source.proposalId && it.proposal.hash == source.proposalHash
             }?.proposal?.provenance ?: return blocked("The initial file plan is missing its model proposal provenance.")
-            val dispatchMatches = if (initial.successor == null) run.context.circuitDispatchId == initial.basis.dispatchId else {
+            val successor = initial.successor
+            val dispatchMatches = if (successor == null) run.context.circuitDispatchId == initial.basis.dispatchId else {
                 run.context.circuitDispatchId == null && run.context.workspaceReservation?.mode == "ISOLATED" &&
-                    workspace.compileSuccessorContext(run.context.workItemId, initial.successor)?.let { it.diagnostic(initial) == null } == true &&
-                    snapshot.workflowRuns.any { it.runId == initial.successor.sourceRunId &&
-                        it.context.circuitDispatchId == initial.basis.dispatchId && it.workDefinition?.hash == initial.successor.sourceDefinitionHash }
+                    workspace.compileSuccessorContext(run.context.workItemId, successor)?.let { it.diagnostic(initial) == null } == true &&
+                    snapshot.workflowRuns.any { it.runId == successor.sourceRunId &&
+                        it.context.circuitDispatchId == initial.basis.dispatchId && it.workDefinition?.hash == successor.sourceDefinitionHash }
             }
             if (currentRevision != initial.basis.repositoryRevision || baseRevision != currentRevision ||
                 !dispatchMatches ||
@@ -656,13 +630,13 @@ class RepositoryAnalysisService(
                 onFailure = { RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.STORAGE_UNAVAILABLE, runId, diagnostic = it.message.orEmpty()) },
             )
         }
-        val analysisAttention = compileRepositoryAnalysisAttentionFrame(
+        val reasoning = AnalysisReasoning(
             DefaultModelExecutionProfiles.broadRepositoryAnalysis.id,
             baseRevision,
             definition,
             definition.definition.scope.indices.filter { requiresSourceOperation(definition.definition.scope[it]) }.toSet(),
         )
-        val attentionRoots = analysisAttention.correlations.flatMap { it.coordinatePaths }.toSet()
+        val attentionRoots = reasoning.roots
         val graphTraceId = intelligenceGraph?.let {
             newRepositoryIntelligenceTraceId("graph-local-analysis", run.context.projectId, baseRevision, run.runId)
         }
@@ -712,7 +686,7 @@ class RepositoryAnalysisService(
                 diagnostic = blocked.diagnostic,
             )
         }
-        val query = analysisQuery(run, analysisAttention)
+        val query = analysisQuery(run, reasoning.query)
         val configuredSelectors = effectiveRepositoryEvidenceSelectors(run)
         val graphPaths = graphSelection?.selectedPaths
         val selectors = graphPaths?.let { paths -> configuredSelectors.filter { selector ->
@@ -730,11 +704,9 @@ class RepositoryAnalysisService(
                 val default = DefaultModelExecutionProfiles.broadRepositoryAnalysis
                 effectiveModelExecutionProfile(default, profileSettingsStore.load().singleOrNull { it.profileId == default.id }).inputBudgetTokens * 70 / 100
             }.getOrElse { return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.STORAGE_UNAVAILABLE, run.runId, diagnostic = it.message.orEmpty()) }
-            val failedFrame = bindRepositoryAnalysisAttentionContext(analysisAttention, emptyMap(), failedContext.files.mapTo(hashSetOf()) { it.path })
             val required = attentionRoots + graphPaths.orEmpty()
-            val report = com.orchard.backend.attention.compileContextQualityReport(
-                json.encodeToJsonElement(AnalysisAttentionFrame.serializer(), failedFrame).jsonObject, failedContext, required, null, failedAllowance,
-            ).let { it.copy(adequacy = com.orchard.backend.attention.ContextQualityStatus.FAIL, diagnostics = it.diagnostics + diagnostic) }
+            val report = reasoning.failedReport(json, failedContext, required, failedAllowance)
+                .let { it.copy(adequacy = com.orchard.backend.attention.ContextQualityStatus.FAIL, diagnostics = it.diagnostics + diagnostic) }
             return blockAttempt(run.runId, baseRevision, null, RepositoryAnalysisTickStatus.CONTEXT_UNAVAILABLE, diagnostic,
                 contextSelection = repositoryAnalysisContextSelection(failedContext, required, failedAllowance, emptySet()).copy(qualityReport = report))
         }
@@ -773,22 +745,17 @@ class RepositoryAnalysisService(
             return unavailableContext(it.message.orEmpty())
         }
         val relatedPathsByScope = intelligenceGraph?.let { graph ->
-            analysisAttention.correlations.associate { correlation ->
-                correlation.scope.id to graphLocalRepositoryAnalysisSelection(
+            reasoning.relatedPaths { scope, paths ->
+                graphLocalRepositoryAnalysisSelection(
                     graph,
-                    listOf(correlation.scope.text),
-                    coordinatePaths = correlation.coordinatePaths.filter { path -> coordinateResolutions.any { it.path == path } },
+                    listOf(scope),
+                    coordinatePaths = paths.filter { path -> coordinateResolutions.any { it.path == path } },
                 ).let { selection -> selection.selectedPaths + selection.omittedPaths }
             }
         }.orEmpty()
         val selectedPathsBySelector = requiredRepositoryPathsBySelector(selectors, collectedContext)
-        val collectedAttention = bindRepositoryAnalysisAttentionContext(
-            analysisAttention,
-            selectedPathsBySelector,
-            collectedContext.files.mapTo(hashSetOf()) { it.path },
-            relatedPathsByScope,
-        )
-        val correlatedPaths = collectedAttention.correlations.flatMap { it.evidencePaths }.toSet()
+        val bound = reasoning.Bound(collectedContext, selectedPathsBySelector, relatedPathsByScope)
+        val correlatedPaths = bound.evidenceByScope.values.flatten().toSet()
         val context = collectedContext.copy(
             files = collectedContext.files.filter { it.path in correlatedPaths },
             omittedFileCount = collectedContext.omittedFileCount + collectedContext.files.count { it.path !in correlatedPaths },
@@ -851,6 +818,38 @@ class RepositoryAnalysisService(
         if (currentPlan != null && rejectedCodingPlanDiagnostic == null) {
             return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.IDLE, run.runId)
         }
+        val acceptedScope = definition.definition.scope
+        val initialPaths = correctionPaths?.toSet() ?: boundedRepositoryAnalysisPaths(acceptedScope, selectors, context)
+        val anchors = if (correctionPaths == null) initialPaths + attentionRoots else initialPaths
+        val relationships = deriveRepositoryRelationships(baseRevision, bound.evidenceByScope, context, anchors, intelligenceGraph)
+        val relationshipPaths = relationships.endpointPaths()
+        val analysisPaths = initialPaths + relationshipPaths
+        val review = if (relationships.isEmpty()) null else {
+            if (analysisPaths.size > MAX_ANALYSIS_CONTEXT_PATHS || relationships.size > MAX_ANALYSIS_CONTEXT_PATHS) {
+                return unavailableContext("INVESTIGATE: narrow the scope of ${relationships.size} source references before analysis.", context)
+            }
+            val pinned = try {
+                workspaceGateway.collectIntelligenceContext(workspacePath, baseRevision, relationshipPaths)
+            } catch (error: java.io.IOException) {
+                return unavailableContext("Cannot read pinned relationship evidence: ${error.message}", context)
+            } catch (error: IllegalArgumentException) {
+                return unavailableContext("Invalid pinned relationship evidence: ${error.message}", context)
+            } catch (error: IllegalStateException) {
+                return unavailableContext("Pinned relationship evidence unavailable: ${error.message}", context)
+            }
+            bound.reviewRelationships(relationships, context, pinned)
+        }
+        review?.diagnostic(baseRevision)?.let { return unavailableContext(it, context) }
+        val designReference = admittedDesignOverride ?: run.context.acceptanceContract?.design
+        val design = designReference?.let {
+            snapshot.admittedOutcomeDesign(it) ?: return RepositoryAnalysisTickResult(
+                RepositoryAnalysisTickStatus.ARCHITECT_DECISION_REQUIRED, run.runId,
+                diagnostic = "The pinned outcome design is no longer admitted.")
+        }
+        val genesis = snapshot.projectGenesis.singleOrNull { it.projectId == run.context.projectId }?.revision?.takeIf { it.admitted }
+        val brief = bound.propose(anchors, genesis, design, review)
+            ?: return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.ARCHITECT_DECISION_REQUIRED, run.runId,
+                diagnostic = "No authorized analysis question remains in Attention.")
         val defaultProfile = DefaultModelExecutionProfiles.broadRepositoryAnalysis
         val profileOverride = runCatching { profileSettingsStore.load() }.getOrElse {
             return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.STORAGE_UNAVAILABLE, run.runId)
@@ -880,26 +879,14 @@ class RepositoryAnalysisService(
             ?: assignment?.let { companyControl?.provider(it) }
             ?: runCatching { ModelProfileResolver.resolve(profile, modelProviders) }.getOrNull()
             ?: return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.NO_COMPATIBLE_MODEL, run.runId)
-        val acceptedScope = run.workDefinition?.definition?.scope.orEmpty()
-        val analysisPaths = correctionPaths?.toSet() ?: boundedRepositoryAnalysisPaths(acceptedScope, selectors, context)
         val binding = provider.bindingProfile()
         val requiredEvidenceAnchors = com.orchard.backend.agent.repositoryEvidenceAnchors(context, analysisPaths)
         val contextTransformations = mutableListOf<com.orchard.backend.attention.ContextTransformation>()
         val inputAllowance = if (correctionPaths == null) profile.inputBudgetTokens * 70 / 100 else profile.inputBudgetTokens
         val budgetPolicy = if (correctionPaths == null) "analysis-input-allocation-v1:70-percent" else "focused-correction-input-v1:100-percent"
-        fun outputDomainFor(candidate: CodingRepositoryContext) = com.orchard.backend.attention.compileAnalysisOutputDomain(
-            bindRepositoryAnalysisAttentionContext(collectedAttention, selectedPathsBySelector, candidate.files.mapTo(hashSetOf()) { it.path }, relatedPathsByScope),
-            candidate,
-        )
-        fun envelopeFor(candidate: CodingRepositoryContext) = RepositoryAnalysisEnvelope(
+        fun envelopeFor(candidate: CodingRepositoryContext) = brief.encodeEnvelope(
+            json,
             profile.id,
-            baseRevision,
-            com.orchard.backend.attention.canonicalAttentionProjection(json.encodeToJsonElement(AnalysisAttentionFrame.serializer(), bindRepositoryAnalysisAttentionContext(
-                collectedAttention,
-                selectedPathsBySelector,
-                candidate.files.mapTo(hashSetOf()) { it.path },
-                relatedPathsByScope,
-            )).jsonObject, candidate),
             taskContext(run),
             candidate,
             DISPOSITIONS,
@@ -914,12 +901,12 @@ class RepositoryAnalysisService(
             run.workDefinition?.definition?.acceptanceCriteria?.map { it.verification }.orEmpty(),
         )
         fun promptFor(candidate: CodingRepositoryContext): String =
-            "$systemPrompt\n${com.orchard.backend.vector.ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE.instructionFor(outputDomainFor(candidate))}\n\nAuthoritative repository analysis envelope:\n${json.encodeToString(envelopeFor(candidate))}"
+            "$systemPrompt\n${com.orchard.backend.vector.ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE.instructionFor(brief.outputDomain(candidate))}\n\nAuthoritative repository analysis envelope:\n${envelopeFor(candidate)}"
         val minimumEnvelopeAccounting = accountModelInput(promptFor(context.copy(files = context.files.filter { it.path in analysisPaths }.map {
             it.copy(content = "", matchedDeclarations = emptyList())
         })), binding)
         fun selectionFor(candidate: CodingRepositoryContext, admitted: Boolean = false): RepositoryAnalysisContextSelection {
-            val components = json.parseToJsonElement(json.encodeToString(envelopeFor(candidate))).jsonObject
+            val components = json.parseToJsonElement(envelopeFor(candidate)).jsonObject
                 .mapValues { (_, value) -> accountModelOutput(value.toString(), binding) } +
                 ("systemInstructions" to accountModelOutput(systemPrompt, binding))
             return repositoryAnalysisContextSelection(
@@ -934,11 +921,8 @@ class RepositoryAnalysisService(
                 minimumEnvelopeAccounting = minimumEnvelopeAccounting,
                 qualityPolicy = "complete-kotlin-declarations-v1",
                 evidenceDiagnostics = listOfNotNull(repositoryContextAdequacyDiagnostic(candidate)),
-                qualityReport = com.orchard.backend.attention.compileContextQualityReport(
-                    json.encodeToJsonElement(AnalysisAttentionFrame.serializer(), bindRepositoryAnalysisAttentionContext(
-                        collectedAttention, selectedPathsBySelector, candidate.files.mapTo(hashSetOf()) { it.path }, relatedPathsByScope,
-                    )).jsonObject,
-                    candidate, analysisPaths, accountModelInput(promptFor(candidate), binding), inputAllowance,
+                qualityReport = brief.qualityReport(
+                    json, candidate, analysisPaths, accountModelInput(promptFor(candidate), binding), inputAllowance,
                     requiredEvidenceAnchors, contextTransformations.toList(),
                 ),
             )
@@ -968,7 +952,11 @@ class RepositoryAnalysisService(
             analysisPaths,
             contentCompactor = { content, maxBytes -> focusedContextExcerpt(content, queryTokens, maxBytes) },
             fileContentCompactor = { file, maxBytes -> contextFileExcerpt(file, queryTokens, maxBytes) },
-            contextAdequacy = { repositoryContextAdequacyDiagnostic(it) == null && com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(evidenceAnchors, it) == null },
+            contextAdequacy = { candidate ->
+                repositoryContextAdequacyDiagnostic(candidate) == null &&
+                    com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(evidenceAnchors, candidate) == null &&
+                    brief.relationshipAssignment?.retainedBy(candidate) != false
+            },
             tokenCounter = { accountModelInput(it, binding).totalTokens },
             onCandidate = { stage, candidate, fits, adequate -> contextTransformations += com.orchard.backend.attention.ContextTransformation(
                 stage, candidate.files.sumOf { it.content.encodeToByteArray().size }, candidate.files.map { it.path }, fits, adequate,
@@ -989,10 +977,14 @@ class RepositoryAnalysisService(
             } else "The minimum repository evidence envelope exceeds the tokenizer-counted analysis allowance of $inputAllowance tokens, including provider overhead reserve.",
             contextSelection = selectionFor(context),
         )
-        val envelope = envelopeFor(boundedContext)
-        val envelopeJson = json.encodeToString(envelope)
+        val envelopeJson = envelopeFor(boundedContext)
         val prompt = promptFor(boundedContext)
         val promptTokens = accountModelInput(prompt, binding).totalTokens
+        if (workspaceGateway.currentRevision(workspacePath) != baseRevision ||
+            !workspace.snapshot(MESSAGE_READY).matchesOutcomeAuthority(run.context.projectId, genesis, designReference)) {
+            return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.PLAN_STALE, run.runId,
+                diagnostic = "Repository or outcome authority changed before analysis; refresh pinned evidence.")
+        }
         val admission = resourceController.acquire(
             provider.resourceDemand(profile, promptTokens),
             ModelWorkPriority.DELIVERY,
@@ -1028,7 +1020,7 @@ class RepositoryAnalysisService(
                     prompt,
                     minOf(profile.outputBudgetTokens, REPOSITORY_ANALYSIS_CANDIDATE_OUTPUT_TOKENS),
                     profile.inputBudgetTokens + profile.outputBudgetTokens,
-                    outputDomainFor(boundedContext),
+                    brief.outputDomain(boundedContext),
                 )
             }
         } catch (exception: CancellationException) {
@@ -1080,10 +1072,7 @@ class RepositoryAnalysisService(
         val attentionDiagnostic = decodedOutput?.getOrNull()?.let {
             com.orchard.backend.vector.ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE.diagnostic(
                 json.encodeToJsonElement(RepositoryAnalysisCandidate.serializer(), it).jsonObject,
-            ) ?: analysisAttentionCandidateDiagnostic(
-                bindRepositoryAnalysisAttentionContext(collectedAttention, selectedPathsBySelector, boundedContext.files.mapTo(hashSetOf()) { file -> file.path }, relatedPathsByScope),
-                it.sourcePaths, it.evidence.map { citation -> citation.path },
-            )
+            ) ?: brief.diagnostic(boundedContext, it.sourcePaths, it.evidence.map { citation -> citation.path })
         }
         val output = decodedOutput?.getOrNull()?.takeIf { attentionDiagnostic == null }?.let {
             compileRepositoryAnalysisCandidate(
@@ -1231,6 +1220,7 @@ class RepositoryAnalysisService(
                         manifestKey = intelligenceGraph?.effectiveManifestKey(),
                         graphContextTrace = graphSelection?.takeIf { correctionPaths == null && graphPaths != null }?.toTrace(),
                         coordinateResolutions = coordinateResolutions,
+                        sourceRelationships = relationships,
                     ),
                     admittedDesign = admittedDesignOverride ?: run.context.acceptanceContract?.design,
                 )
@@ -1400,16 +1390,15 @@ class RepositoryAnalysisService(
         }
     }
 
-    private fun analysisQuery(run: WorkflowRunView, attention: AnalysisAttentionFrame? = null): String = buildString {
-        if (attention == null) {
+    private fun analysisQuery(run: WorkflowRunView, focus: List<String>? = null): String = buildString {
+        if (focus == null) {
             appendLine(run.context.title)
             appendLine(run.context.content)
             appendLine(run.workDefinition?.definition?.scope.orEmpty().joinToString(" "))
             run.workDefinition?.definition?.acceptanceCriteria.orEmpty().forEach { appendLine(it.verification) }
             run.context.recalledEpisodes.forEach { appendLine("${it.problem} ${it.resolution} ${it.evidenceSummary}") }
         } else {
-            appendLine(attention.objective.text)
-            attention.correlations.forEach { appendLine(it.scope.text) }
+            focus.forEach { appendLine(it) }
         }
         run.workDefinition?.definition?.let {
             appendLine(it.currentBehavior)
@@ -1790,7 +1779,7 @@ internal fun completedCandidateRequiresSuccessor(
         execution.claim.executionPlanHash == currentPlan.hash &&
         execution.claim.workPackageId != null &&
         execution.result?.status == CODING_EXECUTION_COMPLETED &&
-        execution.result.revision == currentRevision
+        execution.result?.revision == currentRevision
 }
 
 internal fun focusedCorrectionContextPaths(plan: RepositoryAnalysisPlanContent): List<String> {
@@ -1834,8 +1823,7 @@ internal fun failedCandidatePlanRequiresRevision(
 ): Boolean = codingWorkerExecutions(codingWorkerEvents).any { execution ->
     execution.claim.executionPlanId == currentPlan.planId &&
         execution.claim.executionPlanHash == currentPlan.hash &&
-        execution.result?.status == CODING_EXECUTION_FAILED &&
-        execution.result.revision != null &&
+        execution.failedRevision != null &&
         externalVerificationModule(execution) == null
 }
 
@@ -1843,7 +1831,7 @@ private fun failedCandidateExecution(
     baseRevision: String,
     codingWorkerEvents: List<CodingWorkerEvent>,
 ) = codingWorkerExecutions(codingWorkerEvents).asReversed().firstOrNull { execution ->
-    execution.result?.status == CODING_EXECUTION_FAILED && execution.result.revision == baseRevision
+    execution.failedRevision == baseRevision
 }
 
 private fun RepositoryExecutionPlan.adoptsExternalVerificationFailure(

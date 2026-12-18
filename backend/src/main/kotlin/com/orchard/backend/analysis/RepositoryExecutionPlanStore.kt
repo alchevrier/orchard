@@ -2,7 +2,7 @@
 
 package com.orchard.backend.analysis
 
-import com.orchard.backend.workspace.loadRecoverableJsonl
+import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.workspace.stagedPlanHash
 import com.orchard.backend.workspace.DesignAuthorityReference
 import com.orchard.backend.workspace.DefinitionProposalReference
@@ -93,6 +93,8 @@ data class AnalysisExecutionProvenance(
     val coordinateResolutions: List<RepositoryCoordinateResolution> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val initialFilePlanSource: DefinitionProposalReference? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val sourceRelationships: List<RepositoryRelationship> = emptyList(),
 )
 
 internal fun RepositoryExecutionPlan.matchesGreenfieldDelivery(definition: WorkDefinitionManifest): Boolean {
@@ -339,6 +341,10 @@ private fun validateRepositoryExecutionPlan(plan: RepositoryExecutionPlan, previ
             coordinate.path in trace.anchorPaths && coordinate.nodeId in trace.selectedNodeIds
         }) { "Execution plan coordinate provenance is inconsistent" }
     }
+    require(plan.provenance.sourceRelationships.all {
+        it.scopeId.isNotBlank() && validPath(it.source) && validPath(it.target) && it.source != it.target &&
+            it.graphRelation?.isBlank() != true
+    }) { "Execution plan relationship provenance is invalid" }
     require(plan.provenance.modelExecutionId > 0 && plan.hash == repositoryExecutionPlanHash(plan)) {
         "Execution plan authority hash is invalid"
     }

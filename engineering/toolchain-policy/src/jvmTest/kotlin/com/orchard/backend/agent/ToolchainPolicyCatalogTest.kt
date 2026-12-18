@@ -1,0 +1,93 @@
+package com.orchard.backend.agent
+
+import java.nio.file.Files
+import kotlin.io.path.createTempDirectory
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+
+class ToolchainPolicyCatalogTest {
+    @Test
+    fun `external toolchain pack validation rejects repository escape detectors`() {
+        val repository = createTempDirectory("orchard-policy-repository-")
+        val policyDirectory = createTempDirectory("orchard-invalid-toolchain-packs-")
+        Files.writeString(
+                policyDirectory.resolve("invalid.json"),
+                """
+                {
+                    "schemaVersion": 1,
+                    "packId": "community.invalid",
+                    "packVersion": 1,
+                    "profiles": [{
+                        "id": "escape",
+                        "allFiles": ["../outside"],
+                        "commands": {
+                            "BUILD": { "executable": "./verify", "arguments": ["build"] }
+                        }
+                    }]
+                }
+                """.trimIndent(),
+        )
+
+        assertFailsWith<IllegalArgumentException> {
+                FileToolchainPolicyCatalog(policyDirectory).resolve(repository)
+        }
+    }
+
+    @Test
+    fun `external toolchain pack wins an equal-priority match explicitly`() {
+        val repository = createTempDirectory("orchard-policy-repository-")
+        val gradle = repository.resolve("gradlew")
+        Files.writeString(gradle, "#!/bin/sh\nexit 0\n")
+        gradle.toFile().setExecutable(true)
+        val policyDirectory = createTempDirectory("orchard-priority-toolchain-packs-")
+        Files.writeString(
+                policyDirectory.resolve("override.json"),
+                """
+                {
+                    "schemaVersion": 1,
+                    "packId": "community.gradle-policy",
+                    "packVersion": 1,
+                    "profiles": [{
+                        "id": "gradle-wrapper",
+                        "priority": 100,
+                        "allFiles": ["gradlew"],
+                        "commands": {
+                            "BUILD": { "executable": "./gradlew", "arguments": ["community-build"] }
+                        }
+                    }]
+                }
+                """.trimIndent(),
+        )
+
+        val policy = requireNotNull(FileToolchainPolicyCatalog(policyDirectory).resolve(repository))
+
+        assertEquals("community.gradle-policy", policy.packId)
+        assertEquals(listOf("community-build"), policy.commands.getValue("BUILD").arguments)
+    }
+
+    @Test
+    fun `external toolchain pack file size is bounded before decoding`() {
+        val repository = createTempDirectory("orchard-policy-repository-")
+        val policyDirectory = createTempDirectory("orchard-oversized-toolchain-packs-")
+        Files.writeString(policyDirectory.resolve("oversized.json"), " ".repeat(256 * 1024 + 1))
+
+        assertFailsWith<IllegalArgumentException> {
+                FileToolchainPolicyCatalog(policyDirectory).resolve(repository)
+        }
+    }
+
+    @Test
+    fun `malformed hot-loaded pack is distinct from a valid catalog with no match`() {
+        val repository = createTempDirectory("orchard-policy-repository-")
+        val policyDirectory = createTempDirectory("orchard-malformed-toolchain-packs-")
+        val catalog = FileToolchainPolicyCatalog(policyDirectory)
+        assertNull(catalog.resolve(repository))
+        Files.writeString(policyDirectory.resolve("partial.json"), "{\"schemaVersion\":1")
+
+        assertFailsWith<IllegalStateException> {
+            catalog.resolve(repository)
+        }
+    }
+}

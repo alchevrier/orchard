@@ -377,6 +377,127 @@ class CompanyCircuitTest {
     }
 
     @Test
+    fun `pilot scheduler and worker retire the same missing procedure before coding`() = runTest {
+        val state = createTempDirectory("orchard-procedure-")
+        val bindings = FileRepositoryBindingStore(state)
+        val workspace = workspace(state, bindings)
+        createProjectAndEpic(workspace)
+        admitGenesis(workspace)
+        val staff = ScenarioStaffModel(oversizedCodingBatch = true)
+        val company = CompanyControlService(workspace, listOf(staff), FileCompanyControlStore(state), bindings)
+        assertEquals(CompanyCircuitStatus.STARTED, CompanyCircuitService(workspace, company,
+            createTempDirectory("orchard-procedure-projects-")).start(1).status)
+        val local = LocalCodingWorkspaceGateway()
+        var authorized = false
+        var observed = false
+        val gateway = object : CodingWorkspaceGateway by local {
+            override fun observeWorkerAccess(workspacePath: String, path: String, action: String) =
+                if (observed) local.observeWorkerAccess(workspacePath, path, action)
+                else com.orchard.backend.attention.WorkerAccess(null, "worker permissions unavailable")
+
+            override fun resolveToolchainPolicy(workspacePath: String) = local.resolveToolchainPolicy(workspacePath)?.let {
+                if (authorized) it else it.copy(commands = it.commands - "TEST")
+            }
+        }
+        val plans = TransientRepositoryExecutionPlanStore()
+        val attempts = com.orchard.backend.analysis.FileRepositoryAnalysisAttemptStore(state)
+        val analysis = RepositoryAnalysisService(workspace, listOf(staff), plans,
+            gateway, companyControl = company, attemptStore = attempts)
+        val plan = assertNotNull(analysis.tick().plan)
+        val worker = CodingWorkerService(workspace, listOf(staff), workspaceGateway = gateway,
+            companyControl = company, repositoryAnalysis = analysis)
+        val pilot = com.orchard.backend.pilot.PilotService(workspace, analysis, codingWorker = worker)
+        val blocked = pilot.status()
+        assertEquals("BLOCKED", blocked.state)
+        assertEquals("VERIFICATION_INVESTIGATION", blocked.currentOperation?.type)
+        assertTrue(blocked.authorizedActions.isEmpty())
+        assertTrue(worker.eligibleRunIds().isEmpty())
+        val result = worker.tick(plan.runId)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, result.status)
+        assertEquals(blocked.currentOperation?.diagnostic, result.diagnostic)
+        assertTrue("TEST" in assertNotNull(result.diagnostic))
+        assertTrue(worker.executions().isEmpty() && worker.attempts().isEmpty())
+        val restarted = RepositoryAnalysisService(workspace, listOf(staff), plans, gateway, companyControl = company,
+            attemptStore = com.orchard.backend.analysis.FileRepositoryAnalysisAttemptStore(state))
+        assertEquals(analysis.attempts().single(), restarted.attempts().single())
+        assertEquals(RepositoryAnalysisTickStatus.IDLE, restarted.tick(plan.runId).status)
+        assertEquals(1, staff.analysisPrompts.size)
+        authorized = true
+        val unavailable = pilot.status()
+        assertEquals("ENVIRONMENT_INVESTIGATION", unavailable.currentOperation?.type)
+        assertTrue(unavailable.authorizedActions.isEmpty() && worker.eligibleRunIds().isEmpty())
+        val denied = worker.tick(plan.runId)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, denied.status)
+        assertEquals(unavailable.currentOperation?.diagnostic, denied.diagnostic)
+        assertTrue(worker.executions().isEmpty() && worker.attempts().isEmpty())
+        observed = true
+        assertEquals("run-coding-worker", pilot.status().authorizedActions.single().id)
+        assertEquals(listOf(plan.runId), worker.eligibleRunIds())
+        assertTrue(staff.codingPrompts.isEmpty())
+        worker.tick(plan.runId)
+        val input = Json.parseToJsonElement(staff.codingPrompts.single().substringAfter("Authoritative coding execution envelope:\n")).jsonObject
+        val knowledge = input.getValue("verificationKnowledge").jsonObject
+        fun outcomes(envelope: kotlinx.serialization.json.JsonObject) =
+            envelope.getValue("attention").jsonObject.getValue("frame").jsonObject.getValue("outcome").jsonObject
+        val analyst = Json.parseToJsonElement(staff.analysisPrompts.single()
+            .substringAfter("Authoritative repository analysis envelope:\n")).jsonObject
+        for (envelope in listOf(analyst, input)) {
+            val outcome = outcomes(envelope)
+            val environment = outcome.getValue("environment").jsonObject
+            assertTrue(environment.getValue("deliveredRuntime").jsonPrimitive.content.startsWith("UNVERIFIED"))
+            assertEquals(envelope === input, environment["workerAccessHash"] is kotlinx.serialization.json.JsonObject)
+            val open = outcome.getValue("open").jsonArray.map { it.jsonObject }
+            val assignment = envelope.getValue("assignment").jsonObject
+            val tasks = assignment.getValue("openIndexes").jsonArray.map { it.jsonPrimitive.content.toInt() }
+            val runtime = outcome.getValue("runtimeIndexes").jsonArray.map { it.jsonPrimitive.content.toInt() }
+            assertEquals(open.indices.toList(), (tasks + runtime).sorted())
+            assertTrue(runtime.any { open[it].getValue("subject").jsonPrimitive.content.startsWith("failure:") })
+            assertTrue(tasks.any { open[it].getValue("subject").jsonPrimitive.content == "design assumption" })
+            assertTrue(open.any { it.getValue("subject").jsonPrimitive.content.startsWith("design security:") })
+            assertTrue(open.any { it.getValue("subject").jsonPrimitive.content.startsWith("failure:") })
+            assertTrue(open.any { it.getValue("subject").jsonPrimitive.content == "design assumption" })
+            assertTrue(open.none { it.getValue("subject").jsonPrimitive.content == "work package" })
+        }
+        assertTrue(knowledge.getValue("knownMethods").jsonArray.any { it.jsonPrimitive.content == "TEST" })
+        assertEquals(worker.executions().single().claim.toolchainPolicyHash, knowledge.getValue("policyHash").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `permission change during context collection retires the coding assignment before inference`() = runTest {
+        val state = createTempDirectory("orchard-permission-change-")
+        val bindings = FileRepositoryBindingStore(state)
+        val workspace = workspace(state, bindings)
+        createProjectAndEpic(workspace)
+        admitGenesis(workspace)
+        val staff = ScenarioStaffModel()
+        val company = CompanyControlService(workspace, listOf(staff), FileCompanyControlStore(state), bindings)
+        assertEquals(CompanyCircuitStatus.STARTED, CompanyCircuitService(workspace, company,
+            createTempDirectory("orchard-permission-projects-")).start(1).status)
+        val local = LocalCodingWorkspaceGateway()
+        val analysis = RepositoryAnalysisService(workspace, listOf(staff), TransientRepositoryExecutionPlanStore(),
+            local, companyControl = company)
+        val plan = assertNotNull(analysis.tick().plan)
+        val gateway = object : CodingWorkspaceGateway by local {
+            override fun collectPlanContext(workspacePath: String, repositoryRevision: String, paths: List<String>,
+                query: String, maxSerializedBytes: Int): CodingRepositoryContext {
+                val context = local.collectPlanContext(workspacePath, repositoryRevision, paths, query, maxSerializedBytes)
+                val file = Path.of(workspacePath).resolve("build.gradle.kts")
+                val mode = Files.getPosixFilePermissions(file)
+                val groupRead = java.nio.file.attribute.PosixFilePermission.GROUP_READ
+                Files.setPosixFilePermissions(file, if (groupRead in mode) mode - groupRead else mode + groupRead)
+                assertEquals(plan.baseRevision, local.currentRevision(workspacePath))
+                return context
+            }
+        }
+        val worker = CodingWorkerService(workspace, listOf(staff), workspaceGateway = gateway,
+            companyControl = company, repositoryAnalysis = analysis)
+        val result = worker.tick(plan.runId)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, result.status, result.diagnostic)
+        assertTrue("filesystem access changed" in assertNotNull(result.execution?.result?.diagnostic))
+        assertTrue(staff.codingPrompts.isEmpty())
+    }
+
+    @Test
     fun `governed coding rejects oversized typed batch before repository mutation`() = runTest {
         val state = createTempDirectory("orchard-typed-batch-")
         val projects = createTempDirectory("orchard-typed-projects-")
@@ -650,13 +771,7 @@ class CompanyCircuitTest {
         }
     }
 
-    @Test
-    fun `analysis dispatch preserves every admitted coordinate when source is deferred by budget`() = runTest {
-        val state = createTempDirectory("orchard-large-scope-state-")
-        val projects = createTempDirectory("orchard-large-scope-projects-")
-        val bindings = FileRepositoryBindingStore(state)
-        val workspace = workspace(state, bindings)
-        val paths = (1..100).map { "src/Owner$it.kt" }
+    private fun admitSourceScope(workspace: WorkspaceStore, paths: List<String>) {
         createProjectAndEpic(workspace)
         admitGenesis(workspace)
         workspace.beginBatch()
@@ -674,6 +789,98 @@ class CompanyCircuitTest {
             acceptanceCriteria = listOf(com.orchard.backend.workspace.AcceptanceCriterion("The architect can observe one complete governed journey.", "./gradlew test --no-daemon")),
         ))
         assertEquals(com.orchard.backend.workspace.WorkDefinitionStatus.RECORDED, definitionResult.status)
+    }
+
+    @Test
+    fun `analysis verifies unfamiliar references before asking about their impact`() = runTest {
+        val state = createTempDirectory("orchard-reference-")
+        val bindings = FileRepositoryBindingStore(state)
+        val workspace = workspace(state, bindings)
+        val paths = listOf("src/Journey.flux", "rules/Promotion.orbit")
+        admitSourceScope(workspace, paths)
+        val files = listOf(CodingContextFile(paths.first(), "journey uses \"rules/Promotion.orbit\""),
+            CodingContextFile(paths.last(), "promote when observed"))
+        val prompts = mutableListOf<String>()
+        val model = object : ModelProvider by RejectingAnalysisModel() {
+            override suspend fun executeRepositoryAnalysis(
+                prompt: String, maxOutputTokens: Int, contextWindowTokens: Int,
+                outputDomain: com.orchard.backend.vector.RepositoryAnalysisOutputDomain,
+            ): ModelGeneration {
+                prompts += prompt
+                val output = Json.encodeToString(RepositoryAnalysisCandidate(
+                    disposition = DISPOSITION_PARTIALLY_IMPLEMENTED,
+                    summary = "The journey references the promotion rule; observation must precede promotion.",
+                    evidence = files.map { RepositoryEvidenceCitation(it.path, observation = it.content, contentHash = it.contentHash) },
+                    reuse = paths, preservedInvariants = listOf("Keep the promotion rule."),
+                    nonGoals = listOf("Do not add another rule."), sourcePaths = listOf(paths.first()),
+                ))
+                return ModelGeneration(output, 1, 1)
+            }
+        }
+        val company = CompanyControlService(workspace, listOf(model), FileCompanyControlStore(state), bindings)
+        assertEquals(CompanyCircuitStatus.STARTED, CompanyCircuitService(workspace, company,
+            createTempDirectory("orchard-reference-projects-")).start(1).status)
+        val run = workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+        val root = Path.of(requireNotNull(run.context.workspaceReservation).path)
+        files.forEach {
+            Files.createDirectories(root.resolve(it.path).parent)
+            Files.writeString(root.resolve(it.path), it.content)
+        }
+        fun git(vararg args: String) {
+            val process = ProcessBuilder("git", "-C", root.toString(), "-c", "user.name=Orchard Test", "-c",
+                "user.email=orchard@example.test", *args).redirectErrorStream(true).start()
+            assertTrue(process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(0, process.exitValue(), process.inputStream.bufferedReader().use { it.readText() })
+        }
+        git("add", "--", *paths.toTypedArray())
+        git("commit", "-m", "Pin unfamiliar sources")
+        val local = LocalCodingWorkspaceGateway()
+        var stale = true
+        val gateway = object : CodingWorkspaceGateway by local {
+            override fun collectAnalysisContext(workspacePath: String, query: String, selectors: List<com.orchard.backend.workspace.RepositoryEvidenceSelector>) =
+                CodingRepositoryContext(files.map { file ->
+                    val selected = if (stale && file == files.last()) CodingContextFile(file.path, "stale") else file
+                    selected.copy(matchedEvidenceSelectorIds = selectors.filter { file.path in it.pathGlobs }.map { it.selectorId })
+                }, 0)
+        }
+        val analysis = RepositoryAnalysisService(workspace, listOf(model), TransientRepositoryExecutionPlanStore(),
+            gateway, companyControl = company)
+        val blocked = analysis.tick(run.runId)
+        assertEquals(RepositoryAnalysisTickStatus.CONTEXT_UNAVAILABLE, blocked.status, blocked.diagnostic)
+        assertTrue("INVESTIGATE" in blocked.diagnostic && paths.all(blocked.diagnostic::contains), blocked.diagnostic)
+        assertTrue(prompts.isEmpty())
+        stale = false
+        assertEquals(RepositoryAnalysisTickStatus.RETRY_AUTHORIZED, analysis.authorizeRetry(run.runId).status)
+        val result = analysis.tick(run.runId)
+        assertEquals(RepositoryAnalysisTickStatus.PLAN_CREATED, result.status, result.diagnostic)
+        assertEquals(paths.last(), assertNotNull(result.plan).provenance.sourceRelationships.single().target)
+        assertEquals(RepositoryAnalysisTickStatus.IDLE, analysis.tick(run.runId).status)
+        val envelope = Json.parseToJsonElement(prompts.single().substringAfter("Authoritative repository analysis envelope:\n")).jsonObject
+        val assignment = envelope.getValue("relationshipAssignment").jsonObject
+        val observation = assignment.getValue("observations").jsonArray.single().jsonObject
+        assertEquals(paths.first(), observation.getValue("source").jsonPrimitive.content)
+        assertEquals(paths.last(), observation.getValue("target").jsonPrimitive.content)
+        assertEquals("scope-1", observation.getValue("scopeId").jsonPrimitive.content)
+        assertTrue("constraint" in assignment.getValue("question").jsonPrimitive.content)
+        Files.writeString(root.resolve("unrelated.txt"), "unrelated")
+        git("add", "--", "unrelated.txt")
+        git("commit", "-m", "Change unrelated input")
+        assertEquals(result.plan, analysis.currentPlan(run.runId))
+        Files.writeString(root.resolve(paths.last()), "promotion rule changed")
+        git("commit", "-am", "Change referenced policy")
+        assertEquals(null, analysis.currentPlan(run.runId))
+        assertEquals(RepositoryAnalysisTickStatus.CONTEXT_UNAVAILABLE, analysis.tick(run.runId).status)
+        assertEquals(1, prompts.size)
+    }
+
+    @Test
+    fun `analysis dispatch preserves every admitted coordinate when source is deferred by budget`() = runTest {
+        val state = createTempDirectory("orchard-large-scope-state-")
+        val projects = createTempDirectory("orchard-large-scope-projects-")
+        val bindings = FileRepositoryBindingStore(state)
+        val workspace = workspace(state, bindings)
+        val paths = (1..100).map { "src/Owner$it.kt" }
+        admitSourceScope(workspace, paths)
         val model = RejectingAnalysisModel()
         val company = CompanyControlService(workspace, listOf(model), FileCompanyControlStore(state), bindings)
         val started = CompanyCircuitService(workspace, company, projects).start(1)
@@ -1458,6 +1665,7 @@ class CompanyCircuitTest {
         assertEquals(workPackages.load().single().packageId, secondAttempt.claim.workPackageId)
         assertEquals(workPackages.load().single().hash, secondAttempt.claim.workPackageHash)
         val firstPullRequest = worker.pullRequests().single()
+        assertTrue(firstPullRequest.runtimeObligations.any { "denied access" in it.support })
         assertEquals(secondAttempt.result?.revision, firstPullRequest.candidateRevision)
         assertEquals(workPackages.load().single().hash, firstPullRequest.workPackageHash)
         assertTrue(firstPullRequest.evidence.all { it.passed })
@@ -1824,7 +2032,7 @@ class CompanyCircuitTest {
 
     private object StaffModel : ModelProvider {
         override suspend fun triage(prompt: String): String = "{}"
-        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = "{}"
+        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = "{}"
         override fun bindingProfile() = ModelBindingProfile(
             bindingId = "test:staff",
             provider = "test",
@@ -1841,7 +2049,7 @@ class CompanyCircuitTest {
 
         override suspend fun triage(prompt: String): String = "{}"
 
-        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = "{}"
+        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = "{}"
 
         override fun bindingProfile() = ModelBindingProfile(
             bindingId = "test:rejecting-analysis",
@@ -1868,7 +2076,7 @@ class CompanyCircuitTest {
 
         override suspend fun triage(prompt: String): String = "{}"
 
-        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = "{}"
+        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = "{}"
 
         override fun bindingProfile() = ModelBindingProfile(
             bindingId = "test:cancelling-analysis",
@@ -1905,7 +2113,7 @@ class CompanyCircuitTest {
 
         override suspend fun triage(prompt: String): String = "{}"
 
-        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = "{}"
+        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = "{}"
 
         override suspend fun executeCodingPatch(
             prompt: String,

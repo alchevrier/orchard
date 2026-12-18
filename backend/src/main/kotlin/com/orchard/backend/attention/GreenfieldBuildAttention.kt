@@ -3,7 +3,6 @@ package com.orchard.backend.attention
 import com.orchard.backend.agent.GradleScaffoldCompileEvidence
 import com.orchard.backend.agent.GradleScaffoldCompileRequirement
 import com.orchard.backend.agent.gradleScaffoldCompileRequirement
-import com.orchard.backend.conversation.ConversationObjectiveRevision
 import com.orchard.backend.agent.gradleApiLinkageFailure
 import com.orchard.backend.workspace.AcceptanceCriterion
 import com.orchard.backend.workspace.ArchitectureComponent
@@ -84,7 +83,8 @@ data class GreenfieldBuildFailure(
 )
 
 internal fun compileGreenfieldBuildAttention(
-    objective: ConversationObjectiveRevision,
+    objective: AttentionAuthorityReference,
+    constraints: List<String>,
     workItemId: Int,
     basis: GreenfieldBuildBasis,
     javaPrerequisite: GreenfieldJavaPrerequisite?,
@@ -140,8 +140,8 @@ internal fun compileGreenfieldBuildAttention(
         genesisHash = genesis.hash,
         definitionHash = context.basis.definitionHash,
         repositoryRevision = context.head.commitHash,
-        objective = AttentionAuthorityReference("CONVERSATION_OBJECTIVE", objective.objectiveId.toString(), objective.hash, objective.outcome),
-        constraints = (objective.constraints + (definition.constraints - genesis.decisions.map { it.decision }.toSet())).distinct(),
+        objective = objective,
+        constraints = (constraints + (definition.constraints - genesis.decisions.map { it.decision }.toSet())).distinct(),
         activeBuild = activeBuild,
         deferredDelivery = DeferredGreenfieldDeliveryAttention(
             requiresClaimId = activeBuild.claimId,

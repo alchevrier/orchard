@@ -1,5 +1,6 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.agent.GradleScaffoldCompileEvidence
 import com.orchard.backend.agent.GradleCapabilityReceipt
 import com.orchard.backend.agent.capabilityMethodHash
@@ -116,9 +117,11 @@ internal data class DependencyObservation(
     val trial: DependencyTrial,
 ) {
     val hash: String get() = stagedPlanHash(Json.encodeToString(this))
+    fun applicableTo(receipt: GradleCapabilityReceipt): Boolean =
+        methodHash == omissionMethodHash && inspectionHash == receipt.hash
+
     fun matches(receipt: GradleCapabilityReceipt, reason: DependencyJustification): Boolean =
-        methodHash == omissionMethodHash && inspectionHash == receipt.hash &&
-            prerequisite == reason.prerequisite && check == reason.check
+        applicableTo(receipt) && prerequisite == reason.prerequisite && check == reason.check
 }
 
 class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptStore {

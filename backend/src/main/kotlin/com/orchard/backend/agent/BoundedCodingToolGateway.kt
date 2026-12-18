@@ -37,8 +37,7 @@ internal fun boundedCodingToolBehaviorDiagnostic(batch: BoundedCodingToolBatch):
             return "${operation.action} ${operation.path} introduces assertTrue with a nullable condition; assert the nullable value explicitly before testing its property."
         }
         if (operation.action != BOUNDED_TOOL_REPLACE_LITERAL &&
-            ASSERT_NOT_NULL_CALL.containsMatchIn(proposedText) &&
-            !KOTLIN_TEST_ASSERT_NOT_NULL_IMPORT.containsMatchIn(proposedText)
+            missingKotlinAssertNotNullImport(operation.path, proposedText)
         ) {
             return "${operation.action} ${operation.path} introduces assertNotNull without importing kotlin.test.assertNotNull."
         }
@@ -152,11 +151,12 @@ fun CodingWorkspaceGateway.applyBoundedToolBatch(
     return applyAndCommit(workspacePath, CodingPatchProposal(batch.summary, proposalOperations), executionId)
 }
 
+internal fun missingKotlinAssertNotNullImport(path: String, content: String): Boolean =
+    (path.endsWith(".kt") || path.endsWith(".kts")) &&
+        ASSERT_NOT_NULL_CALL.containsMatchIn(content) && !KOTLIN_TEST_ASSERT_NOT_NULL_IMPORT.containsMatchIn(content)
+
 internal fun materializeRequiredTestImports(path: String, content: String): String {
-    if (!isCandidateTestSourcePath(path) ||
-        !ASSERT_NOT_NULL_CALL.containsMatchIn(content) ||
-        KOTLIN_TEST_ASSERT_NOT_NULL_IMPORT.containsMatchIn(content)
-    ) return content
+    if (!isCandidateTestSourcePath(path) || !missingKotlinAssertNotNullImport(path, content)) return content
     val imports = Regex("(?m)^import .+$").findAll(content).toList()
     if (imports.isNotEmpty()) {
         val lastImport = imports.last()

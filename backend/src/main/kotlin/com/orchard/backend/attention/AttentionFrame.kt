@@ -10,6 +10,7 @@ import com.orchard.backend.analysis.PLAN_OPERATION_MODIFY
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.analysis.WorkPackageCheck
 import com.orchard.backend.analysis.WorkPackageEvidenceCitation
+import com.orchard.backend.workspace.DesignRevision
 import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.ProjectGenesisRevision
 import com.orchard.backend.workspace.WorkDefinitionManifest
@@ -24,6 +25,12 @@ const val ATTENTION_FRAME_VERSION = 1
 const val ATTENTION_DISPOSITION_ACTIONABLE = "ACTIONABLE"
 const val ATTENTION_DISPOSITION_EVIDENCE_ONLY = "EVIDENCE_ONLY"
 const val ATTENTION_DISPOSITION_ANALYSIS_CANDIDATE = "ANALYSIS_CANDIDATE"
+
+internal fun RepositoryExecutionPlan.attentionGraph(requirements: List<AttentionRequirement>): AttentionDependencyGraph {
+    val dependencies = content.operations.associate { it.order to it.dependsOnOrders }
+    require(dependencies.size == content.operations.size) { "Duplicate admitted operation." }
+    return AttentionDependencyGraph(dependencies, requirements)
+}
 
 @Serializable
 enum class AttentionScopeKind {
@@ -97,6 +104,8 @@ data class AttentionFrame(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val dependencies: List<AttentionOperation> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val outcome: OutcomeAttention? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     val hash: String = "",
 )
 
@@ -127,6 +136,8 @@ data class AnalysisAttentionFrame(
     val objective: AttentionAuthorityReference,
     val correlations: List<AnalysisAttentionCorrelation>,
     val allowedActions: List<String> = listOf("READ_SOURCE", "PROPOSE_ANALYSIS"),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val outcome: OutcomeAttention? = null,
     val hash: String = "",
 )
 
@@ -234,6 +245,9 @@ fun compileCodingAttentionFrame(
     failedCheck: EvidenceRecord? = null,
     compileCapabilities: AttentionAuthorityReference? = null,
     evaluation: AttentionEvaluation? = null,
+    design: DesignRevision? = null,
+    environment: EnvironmentKnowledge? = null,
+    protection: ProtectedFiles? = null,
 ): AttentionFrame {
     require(projectPurpose == null || projectPurpose.admitted) { "Attention project purpose must be admitted." }
     val activeOrders = workPackage.operations.operations.map { it.order }.distinct().sorted()
@@ -339,6 +353,7 @@ fun compileCodingAttentionFrame(
         failedCheck = failedCheck?.toAttentionReference(),
         compileCapabilities = compileCapabilities,
         dependencies = evaluation?.project(activeOrders).orEmpty(),
+        outcome = codingOutcomeAttention(plan, workPackage, projectPurpose, design, environment, protection),
     )
     return draft.copy(hash = attentionFrameHash(draft))
 }
@@ -356,8 +371,16 @@ fun verifyCodingAttentionFrame(
     failedCheck: EvidenceRecord? = null,
     compileCapabilities: AttentionAuthorityReference? = null,
     evaluation: AttentionEvaluation? = null,
+    design: DesignRevision? = null,
+    environment: EnvironmentKnowledge? = null,
+    protection: ProtectedFiles? = null,
+    observedRevision: String = workPackage.repositoryRevision,
 ): AttentionAdequacyReport {
     val diagnostics = buildList {
+        if (protection != null && protection.revision != observedRevision) add("Protected file evidence is stale.")
+        val expectedOutcome = codingOutcomeAttention(plan, workPackage, projectPurpose, design, environment, protection)
+        if (frame.outcome != expectedOutcome) add("Attention changes outcome or protection obligations.")
+        expectedOutcome.authorityBlocker?.let { add(it) }
         if (frame.compileCapabilities != compileCapabilities) add("Attention does not match the current compile capabilities.")
         if (frame.failedCheck != failedCheck?.toAttentionReference()) add("Attention does not match the current failed check.")
         if (frame.formatVersion != ATTENTION_FRAME_VERSION) add("Unsupported attention-frame version ${frame.formatVersion}.")

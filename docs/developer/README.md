@@ -15,23 +15,36 @@ Use [ADRs](../adrs/) for rationale and the [Roadmap](../../ROADMAP.md) for inten
 
 ## Repository Map
 
+Use the [eight MVP domains](../../ROADMAP.md#mvp-architecture-and-consolidation-rules) and [module ownership table](architecture.md#module-boundaries) before choosing a location. The backend still hosts the integrated services.
+
+[Proposed ADR 058](../adrs/058-reasoning-and-bounded-inference.md#existing-implementation-and-migration) maps existing decision logic to Attention, Reasoning and bounded inference. It describes responsibilities, not a new service.
+
 ```text
 backend/
   src/main/kotlin/com/orchard/backend/
     OrchardApplication.kt       composition root, routes, workers
     agent/                      coding worker and repository gateway
-    analysis/                   repository execution plans
+    analysis/                   repository relationships and execution plans
+    attention/                  domain obligations, evidence adapters and model context
+    reasoning/                  repository analysis scope, assignments and model envelopes
     company/                    staffing, company circuit, audit, promotion
-    conversation/               durable conversation authority and conductor
+    conversation/               conductor and project setup
     config/                     local path model
-    domain/                     core product models
-    resource/                   machine capacity admission
-    standards/                  standards, overlays, exceptions, scans, campaigns, resolution
-    vector/                     model providers, profiles, inference
-    workspace/                  workspace authorities and persistence
+    pilot/                      operator status and permitted actions
+    report/                     project and repository reporting
+    standards/                  conformance scans, campaigns and resolution
+    vector/                     inference adapters and output schemas
+    workspace/                  live snapshots, admission, workflow coordination and recovery
   src/main/resources/default-system-prompts/
   src/test/kotlin/
-frontend/
+workspace/                      command-contracts, local-repositories, project-state
+engineering/                    toolchain-policy, jvm-test-evidence
+cognition/                      attention-core
+knowledge/                      model-evidence, repository-evidence
+autopilot/                      conversation-authority, delivery-planning, execution-history, project-reports
+governance/                     company-authority, standards-authority, machine-resources
+infrastructure/                 ledger-io, model-policy
+workbench/frontend/
   src/desktopMain/kotlin/
     Main.kt
     com/orchard/frontend/

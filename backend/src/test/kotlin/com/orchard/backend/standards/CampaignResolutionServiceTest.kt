@@ -340,7 +340,7 @@ class CampaignResolutionServiceTest {
 
     private class FixedResolutionModel(private val output: String) : ModelProvider {
         override suspend fun triage(prompt: String): String = error("Unsupported")
-        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("Unsupported")
+        override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("Unsupported")
         override fun bindingProfile() = ModelBindingProfile(
             bindingId = "test:resolution",
             provider = "test",

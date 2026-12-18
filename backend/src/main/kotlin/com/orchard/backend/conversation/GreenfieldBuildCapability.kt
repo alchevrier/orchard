@@ -10,9 +10,11 @@ import com.orchard.backend.agent.GradleScriptLineIssue
 import com.orchard.backend.agent.executeGradleScaffoldCompile
 import com.orchard.backend.agent.isUnresolvedFileTreeIsNotEmpty
 import com.orchard.backend.agent.locateGradleScriptErrors
+import com.orchard.backend.attention.AttentionAuthorityReference
 import com.orchard.backend.attention.GREENFIELD_BUILD_CHECK
 import com.orchard.backend.attention.GreenfieldBuildAttentionFrame
 import com.orchard.backend.attention.GreenfieldBuildCheck
+import com.orchard.backend.attention.GreenfieldJavaPrerequisite
 import com.orchard.backend.attention.activeReleaseJavaCompilerMajor
 import com.orchard.backend.attention.compileGreenfieldBuildAttention
 import com.orchard.backend.attention.javaPrerequisite
@@ -33,6 +35,16 @@ const val CAPABILITY_PROMOTE_GREENFIELD_BUILD = "PROMOTE_GREENFIELD_BUILD"
 internal val buildSetupCapabilities = setOf(CAPABILITY_PREPARE_GREENFIELD_BUILD, CAPABILITY_PROMOTE_GREENFIELD_BUILD)
 internal const val MAX_GREENFIELD_BUILD_ATTEMPTS = 3
 internal const val MAX_GREENFIELD_BUILD_FILES = 12
+
+internal fun ConversationObjectiveRevision.buildAttention(
+    workItemId: Int,
+    basis: GreenfieldBuildBasis,
+    javaPrerequisite: GreenfieldJavaPrerequisite?,
+    allowPublicBuildResearch: Boolean,
+) = compileGreenfieldBuildAttention(
+    AttentionAuthorityReference("CONVERSATION_OBJECTIVE", objectiveId.toString(), hash, outcome),
+    constraints, workItemId, basis, javaPrerequisite, allowPublicBuildResearch,
+)
 
 @Serializable
 data class GreenfieldBuildFile(val path: String, val content: String)
@@ -179,8 +191,8 @@ class GreenfieldBuildCapability(
         val javaPrerequisite = basis.javaPrerequisite(observeReleaseCompiler)
         javaPrerequisite?.blocker()?.let { throw IllegalArgumentException(it) }
         val frame = if (javaPrerequisite != null || proposal.attentionFrameHash != null) {
-            compileGreenfieldBuildAttention(
-                requireNotNull(objective), proposal.workItemId, basis, javaPrerequisite, allowPublicBuildResearch,
+            requireNotNull(objective).buildAttention(
+                proposal.workItemId, basis, javaPrerequisite, allowPublicBuildResearch,
             ).also {
                 require(proposal.attentionFrameHash == it.hash) {
                     "The build Attention frame no longer matches the admitted objective, delivery definition, prerequisites, or evidence."
@@ -194,7 +206,7 @@ class GreenfieldBuildCapability(
                 greenfieldBuildPatchHash(feedback.originalFiles) == receipt.patchHash) {
                 "The feedback continuation must match the exhausted receipt, approved frame, and original edits."
             }
-            val checkout = requireNotNull(repositories.verifiedGreenfieldBuildWorkspace(receipt)) {
+            val checkout = requireNotNull(repositories.verifiedGreenfieldBuildWorkspace(receipt.commandId, receipt.candidateRevision)) {
                 "The failed candidate checkout no longer matches the feedback receipt."
             }
             feedback.recoveryApiObservation?.let { observation ->

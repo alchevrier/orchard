@@ -110,7 +110,7 @@ class FileRepositoryAnalysisAttemptStore(private val directory: Path) : Reposito
     }
 
     private fun loadUnlocked(): List<RepositoryAnalysisAttempt> = mutableListOf<RepositoryAnalysisAttempt>().also { attempts ->
-        com.orchard.backend.workspace.loadRecoverableJsonl(path, "repository-analysis-attempts") { line, recordNumber ->
+        com.orchard.backend.ledger.loadRecoverableJsonl(path, "repository-analysis-attempts") { line, recordNumber ->
             val envelope = json.decodeFromString<RepositoryAnalysisAttemptEnvelope>(line)
             require(envelope.version == FORMAT_VERSION) { "Unsupported repository analysis attempt format ${envelope.version}" }
             require(envelope.checksum == stagedPlanHash(json.encodeToString(envelope.value))) {

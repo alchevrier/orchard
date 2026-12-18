@@ -3,7 +3,7 @@ package com.orchard.backend
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.workspace.ACTION_CREATE
 import com.orchard.backend.workspace.DEFAULT_DELIVERY_WORKFLOW_ID
-import com.orchard.backend.workspace.ConversationCommandReference
+import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.workspace.ENTITY_EPIC
 import com.orchard.backend.workspace.ENTITY_PROJECT
 import com.orchard.backend.workspace.ENTITY_STORY
@@ -1066,7 +1066,9 @@ class WorkspaceRepositoryTest {
         assertEquals(RepositoryBindStatus.BOUND, store.bindRepository(1, repositoryDirectory.toString()).status)
         assertEquals(DEFINITION_READY, store.submitWorkDefinition(4, readyDefinition()).snapshot.workDefinitions.single().assessment.status)
 
-        val conversationCommand = ConversationCommandReference(51, "c".repeat(64), "START_WORKFLOW")
+        val storedReference = """{"commandId":51,"commandHash":"${"c".repeat(64)}","capabilityId":"START_WORKFLOW"}"""
+        val conversationCommand = Json.decodeFromString<ConversationCommandReference>(storedReference)
+        assertEquals(storedReference, Json.encodeToString(conversationCommand))
         val started = store.startWorkflow(4, conversationCommand)
 
         assertEquals(WorkflowStartStatus.CREATED, started.status)

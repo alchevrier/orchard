@@ -638,7 +638,7 @@ class ProjectReportService(
             return true
         }
         val status = events.singleOrNull {
-            it.revision?.reportId == report.reportId && it.revision.revision == diagnostic.revision
+            it.revision?.reportId == report.reportId && it.revision?.revision == diagnostic.revision
         }?.items?.singleOrNull()?.itemKey?.removePrefix("baseline-").orEmpty()
         val currentTime = Instant.parse(now())
         val retryAt = nextBaselineAttemptAt[projectId]

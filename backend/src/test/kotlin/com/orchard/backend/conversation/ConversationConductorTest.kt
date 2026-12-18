@@ -151,7 +151,7 @@ class ConversationConductorTest {
         var executionPrompt = ""
         val provider = object : ModelProvider {
             override suspend fun triage(prompt: String): String = error("unused")
-            override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String = error("unused")
+            override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
             override fun bindingProfile() = ModelBindingProfile(
                 "local-model",
                 "ollama-local",

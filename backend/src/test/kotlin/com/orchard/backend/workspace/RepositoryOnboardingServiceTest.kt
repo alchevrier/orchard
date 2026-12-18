@@ -1,5 +1,6 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.api.ConversationCommandReference
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.nio.file.Files
@@ -58,7 +59,7 @@ class RepositoryOnboardingServiceTest {
         val served = root.resolve("served")
         Files.createDirectories(served)
         run(root, "git", "clone", "--bare", source.toString(), served.resolve("sample.git").toString())
-        run(served.resolve("sample.git"), "git", "update-server-info")
+        run(served, "git", "--git-dir=sample.git", "update-server-info")
         val server = serve(served)
         try {
             val url = "http://127.0.0.1:${server.address.port}/sample.git"

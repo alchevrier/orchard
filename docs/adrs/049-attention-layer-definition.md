@@ -280,6 +280,8 @@ Conversation and UI surfaces may display the current attention state as a projec
 
 ## Boundaries
 
+[Proposed ADR 058](058-reasoning-and-bounded-inference.md) distinguishes maintaining relevant relationships from reasoning about the next move. Attention constrains the comparison; neither responsibility grants execution authority.
+
 - Attention is not transformer attention, human cognition, autonomous prioritization, or a guarantee of model correctness.
 - Attention does not create requirements, approve designs, authorize access, implement code, run tests, produce evidence, accept candidates, merge changes, or promote releases.
 - The model remains a bounded proposer and implementer within admitted operations.

@@ -17,7 +17,7 @@ import com.orchard.backend.vector.effectiveModelExecutionProfile
 import com.orchard.backend.vector.estimateModelTokens
 import com.orchard.backend.vector.modelBindingFingerprint
 import com.orchard.backend.workspace.CircuitExecutionProvenance
-import com.orchard.backend.workspace.ConversationCommandReference
+import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.workspace.CircuitProposalContent
 import com.orchard.backend.workspace.CircuitProposalStatus
 import com.orchard.backend.workspace.CircuitSynthesisContext

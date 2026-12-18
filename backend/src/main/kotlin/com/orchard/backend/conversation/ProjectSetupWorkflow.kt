@@ -8,7 +8,6 @@ import com.orchard.backend.agent.GradleRecoveryApiObservation
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
 import com.orchard.backend.agent.observeGradleRecoveryApi
 import com.orchard.backend.attention.activeReleaseJavaCompilerMajor
-import com.orchard.backend.attention.compileGreenfieldBuildAttention
 import com.orchard.backend.attention.javaPrerequisite
 import com.orchard.backend.vector.ModelOutputContract
 import com.orchard.backend.workspace.ENTITY_EPIC
@@ -137,8 +136,8 @@ class ProjectSetupWorkflow(
             val javaPrerequisite = build.javaPrerequisite(observeReleaseCompiler)
             return (payload["baseRevision"] as? JsonPrimitive)?.contentOrNull == build.context.head.commitHash &&
                 (payload["previousReceiptHash"] as? JsonPrimitive)?.contentOrNull == build.latest?.hash &&
-                (frameHash == null && javaPrerequisite == null || frameHash == compileGreenfieldBuildAttention(
-                    objective, workItemId, build, javaPrerequisite, allowPublicBuildResearch,
+                (frameHash == null && javaPrerequisite == null || frameHash == objective.buildAttention(
+                    workItemId, build, javaPrerequisite, allowPublicBuildResearch,
                 ).hash)
         }
         if (state.step == ProjectSetupStep.PROMOTE_BUILD) {
@@ -330,7 +329,7 @@ class ProjectSetupWorkflow(
         val javaPrerequisite = build.javaPrerequisite(observeReleaseCompiler)
         if (javaPrerequisite?.blocker() != null) return null
         val latest = build.latest
-        val frame = compileGreenfieldBuildAttention(objective, workItemId, build, javaPrerequisite, allowPublicBuildResearch)
+        val frame = objective.buildAttention(workItemId, build, javaPrerequisite, allowPublicBuildResearch)
         if (feedback != null) {
             if (!feedback.acceptsBasis(build) || latest == null || !latest.checkoutVerified ||
                 latest.baseRevision != context.head.commitHash || latest.exitCode == 0 ||

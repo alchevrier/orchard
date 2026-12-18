@@ -52,7 +52,7 @@ The service must still reject invalid or semantically incomplete output. Prompt 
 
 ## Add a Toolchain Policy Pack
 
-Toolchain policy packs live under `~/.orchard/policy-packs/toolchains/` and are loaded by `FileToolchainPolicyCatalog` through `LocalCodingWorkspaceGateway`.
+The `:toolchain-policy` library packages the [built-in profiles](../../engineering/toolchain-policy/src/jvmMain/resources/default-policy-packs/toolchains-v1.json). `FileToolchainPolicyCatalog` also loads external packs under `~/.orchard/policy-packs/toolchains/`. The backend's `LocalCodingWorkspaceGateway` uses the catalog; the library never executes commands.
 
 A pack should define recognized repository/toolchain evidence and allowlisted verification behavior without enabling arbitrary shell execution. Preserve canonical path checks, working-directory containment, timeouts, and captured evidence hashes.
 

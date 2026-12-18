@@ -31,14 +31,28 @@ gradle.projectsEvaluated { build ->
                 return
             }
             def filtered = classpath.findAll { !omitted.contains(it) }.collect { it.absolutePath }.join(File.pathSeparator)
-            def source = new File(directory, "ApiCheck${i}.java")
-            def result = build.rootProject.providers.exec {
-                executable compiler
-                args target + ["-proc:none", "-encoding", "UTF-8", "-classpath", filtered ?: directory.path,
-                    "-sourcepath", directory.path, "-d", directory.path, source.path]
-                ignoreExitValue = true
-            }.result.get()
-            outcomes.add(result.exitValue == 0 ? "SUPPORTED" : result.exitValue == 1 ? "CONTRADICTED" : "UNRESOLVED")
+            def candidate = new File(directory, "candidate.txt")
+            def sources = [new File(directory, "ApiCheck${i}.java")]
+            if (candidate.exists()) {
+                sources = main.source.files.toList()
+                def paths = sources.collect { build.rootProject.relativePath(it) }
+                if (!main.enabled || !paths.containsAll(candidate.readLines("UTF-8"))) {
+                    outcomes.add("UNRESOLVED")
+                    return
+                }
+            }
+            def output = candidate.exists() ? new File(directory, "classes") : directory
+            try {
+                def result = build.rootProject.providers.exec {
+                    executable compiler
+                    args target + ["-proc:none", "-encoding", "UTF-8", "-classpath", filtered ?: directory.path,
+                        "-sourcepath", directory.path, "-d", output.path] + sources.collect { it.absolutePath }
+                    ignoreExitValue = true
+                }.result.get()
+                outcomes.add(result.exitValue == 0 ? "SUPPORTED" : result.exitValue == 1 ? "CONTRADICTED" : "UNRESOLVED")
+            } finally {
+                if (candidate.exists()) output.deleteDir()
+            }
         }
         new File(directory, "controls.txt").setText(outcomes.join("\n"), "UTF-8")
     }

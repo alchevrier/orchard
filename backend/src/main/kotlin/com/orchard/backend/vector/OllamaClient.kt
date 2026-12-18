@@ -1,7 +1,6 @@
 package com.orchard.backend.vector
 
 import com.orchard.backend.attention.GreenfieldBuildCheck
-import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.resource.ModelResourceDemand
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -25,7 +24,7 @@ import io.ktor.utils.io.readUTF8Line
 
 interface ModelProvider : AutoCloseable {
     suspend fun triage(prompt: String): String
-    suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String
+    suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String
     suspend fun proposeWorkDefinition(prompt: String): String = error("Work-definition proposals are unsupported")
     fun modelIdentity(): String = "unknown"
     fun bindingProfile(): ModelBindingProfile = ModelBindingProfile(
@@ -117,13 +116,7 @@ class OllamaClient(
 
     override suspend fun triage(prompt: String): String = generate("$triagePrompt\nUser request:\n$prompt").text
 
-    override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspace: WorkspaceStore): String {
-        val workspaceText = buildString {
-            repeat(workspace.entityCount) { index ->
-                val entity = workspace.entityAt(index)
-                append("[${entity.type} id=${entity.id} parent=${entity.parentId} title=${entity.title}] ")
-            }
-        }
+    override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String {
         return generate(
             "$planningPrompt\nFirst-pass actionTypeId=$actionType, entityTypeId=$entityType.\n" +
                 "Workspace: $workspaceText\nUser request:\n$prompt"

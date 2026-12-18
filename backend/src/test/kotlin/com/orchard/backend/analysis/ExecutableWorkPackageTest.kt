@@ -184,10 +184,19 @@ class ExecutableWorkPackageTest {
     @Test
     fun `compile correction selects only named test paths`() {
         val base = workPackage("fun answer() = 1\n")
+        val testPath = "frontend/src/desktopTest/kotlin/ExampleTest.kt"
+        val mainPath = "frontend/src/desktopMain/kotlin/Example.kt"
+        val operation = base.operations.operations.single()
         val prior = base.copy(
             ownership = base.ownership.copy(
-                paths = listOf("frontend/src/desktopTest/kotlin/ExampleTest.kt", "frontend/src/desktopMain/kotlin/Example.kt"),
+                paths = listOf(testPath, mainPath),
+                requiredImplementationPaths = listOf(testPath, mainPath),
+                createPaths = listOf(mainPath),
+                allowedActions = base.ownership.allowedActions + WORK_PACKAGE_ACTION_CREATE_FILE,
             ),
+            operations = WorkPackageOperationAuthority(listOf(
+                operation.copy(path = testPath), operation.copy(order = 2, path = mainPath, action = PLAN_OPERATION_CREATE),
+            )),
             hash = "",
         ).let { it.copy(hash = executableWorkPackageHash(it)) }
         val correction = CandidatePullRequestCorrection(
@@ -216,6 +225,9 @@ class ExecutableWorkPackageTest {
             listOf("frontend/src/desktopTest/kotlin/ExampleTest.kt"),
             compileFailureCorrectionPaths(prior, correction),
         )
+        val narrowed = recompileExecutableWorkPackage(2, 2, prior, correction)
+        assertEquals(base.ownership.allowedActions, narrowed.ownership.allowedActions)
+        assertTrue(narrowed.ownership.createPaths.isEmpty())
     }
 
     @Test
