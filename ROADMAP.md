@@ -881,7 +881,7 @@ These directions are intentionally not scheduled:
 
 ## Completed Baseline
 
-The README contains the detailed delivered history. The current architectural line is:
+See the [milestone history](docs/milestone-history.md) for detailed delivery notes. The current architectural line is:
 
 | Milestone | Outcome | State |
 | --- | --- | --- |

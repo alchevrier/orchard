@@ -34,7 +34,8 @@ Start with the [Developer Documentation](developer/README.md) when you want to b
 - [Reasoning and Bounded Inference ADR](adrs/058-reasoning-and-bounded-inference.md): proposed distinction between maintaining relevant context, choosing the next move and delegating inference.
 - [Roadmap](../ROADMAP.md): dependency-ordered product intent, milestone states, and exit evidence.
 - [Post-MVP research: learning from engineering experience](research/learning-from-engineering-experience.md): system mapping, synthesis, challenge-driven recollection and a proposed frozen-model experiment. Not an implementation decision.
-- [README](../README.md): current status, quick start, and delivered milestone history.
+- [README](../README.md): MVP, current status and quick start.
+- [Milestone history](milestone-history.md): delivery notes, controlled proofs and historical limits.
 
 ## Documentation Authority
 
