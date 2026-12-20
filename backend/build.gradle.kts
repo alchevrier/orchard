@@ -18,6 +18,7 @@ kotlin {
             resources.srcDir("src/main/resources")
             dependencies {
                 implementation(project(":attention-core"))
+                implementation(project(":coding-agent"))
                 implementation(project(":command-contracts"))
                 implementation(project(":company-authority"))
                 implementation(project(":conversation-authority"))

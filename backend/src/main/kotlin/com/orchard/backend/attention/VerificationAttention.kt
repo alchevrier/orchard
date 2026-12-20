@@ -1,6 +1,7 @@
 package com.orchard.backend.attention
 
 import com.orchard.backend.agent.ResolvedToolchainPolicy
+import com.orchard.backend.agent.VerificationKnowledge
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.workspace.CRITERION_HUMAN
 import com.orchard.backend.workspace.EvidenceRequirement
@@ -30,13 +31,6 @@ internal data class VerificationInvestigation(
     val diagnostic: String get() = "INVESTIGATE: $question Target: ${paths.take(4)} at $revision. " +
         "Pinned sources: $sources. Known methods: $knownMethods. Required: $requiredEvidence $authority"
 }
-
-@Serializable
-internal data class VerificationKnowledge(
-    val policyHash: String,
-    val knownMethods: List<String>,
-    val assignment: String = "Resolve only the active implementation gap. Orchard runs these checks; no result is implied.",
-)
 
 internal data class VerificationAttention(
     val evaluation: AttentionEvaluation,

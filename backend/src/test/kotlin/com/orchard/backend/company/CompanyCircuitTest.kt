@@ -91,6 +91,7 @@ import io.ktor.server.testing.testApplication
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -441,11 +442,25 @@ class CompanyCircuitTest {
             envelope.getValue("attention").jsonObject.getValue("frame").jsonObject.getValue("outcome").jsonObject
         val analyst = Json.parseToJsonElement(staff.analysisPrompts.single()
             .substringAfter("Authoritative repository analysis envelope:\n")).jsonObject
-        for (envelope in listOf(analyst, input)) {
+        assertFalse("attention" in input)
+        val codingTask = input.getValue("assignment").jsonObject
+        val codingEnvironment = input.getValue("report").jsonObject.getValue("environment").jsonObject
+        assertTrue(codingEnvironment.getValue("workerAccessHash").jsonPrimitive.content.isNotBlank())
+        assertTrue(codingEnvironment.getValue("deliveredRuntime").jsonPrimitive.content.startsWith("UNVERIFIED"))
+        val obligations = codingTask.getValue("obligations").jsonArray
+        val runtimeConstraints = codingTask.getValue("runtimeConstraints").jsonArray
+        assertTrue(runtimeConstraints.any { it.jsonObject.getValue("subject").jsonPrimitive.content.startsWith("failure:") })
+        assertTrue(obligations.any { it.jsonObject.getValue("subject").jsonPrimitive.content == "design assumption" })
+        assertTrue(obligations.none { it in runtimeConstraints })
+        val reported = requireNotNull(workspace.modelExecutions().last().qualityReport?.references)
+        val supplied = Json.decodeFromJsonElement(CodingRepositoryContext.serializer(), input.getValue("repositoryContext"))
+        val original = com.orchard.backend.attention.resolveCanonicalAttention(reported, supplied).getValue("outcome").jsonObject
+        assertEquals(original.getValue("open").jsonArray.toSet(), (obligations + runtimeConstraints).toSet())
+        analyst.let { envelope ->
             val outcome = outcomes(envelope)
             val environment = outcome.getValue("environment").jsonObject
             assertTrue(environment.getValue("deliveredRuntime").jsonPrimitive.content.startsWith("UNVERIFIED"))
-            assertEquals(envelope === input, environment["workerAccessHash"] is kotlinx.serialization.json.JsonObject)
+            assertFalse(environment["workerAccessHash"] is kotlinx.serialization.json.JsonObject)
             val open = outcome.getValue("open").jsonArray.map { it.jsonObject }
             val assignment = envelope.getValue("assignment").jsonObject
             val tasks = assignment.getValue("openIndexes").jsonArray.map { it.jsonPrimitive.content.toInt() }
@@ -495,6 +510,37 @@ class CompanyCircuitTest {
         assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, result.status, result.diagnostic)
         assertTrue("filesystem access changed" in assertNotNull(result.execution?.result?.diagnostic))
         assertTrue(staff.codingPrompts.isEmpty())
+    }
+
+    @Test
+    fun `coding assignment loses authority when policy disappears during inference`() = runTest {
+        val state = createTempDirectory("orchard-policy-change-")
+        val bindings = FileRepositoryBindingStore(state)
+        val workspace = workspace(state, bindings)
+        createProjectAndEpic(workspace)
+        admitGenesis(workspace)
+        val staff = ScenarioStaffModel(validFirstEdit = true)
+        val company = CompanyControlService(workspace, listOf(staff), FileCompanyControlStore(state), bindings)
+        assertEquals(CompanyCircuitStatus.STARTED, CompanyCircuitService(workspace, company,
+            createTempDirectory("orchard-policy-projects-")).start(1).status)
+        val local = LocalCodingWorkspaceGateway()
+        val gateway = object : CodingWorkspaceGateway by local {
+            override fun resolveToolchainPolicy(workspacePath: String) =
+                if (staff.codingPrompts.isEmpty()) local.resolveToolchainPolicy(workspacePath) else null
+        }
+        val analysis = RepositoryAnalysisService(workspace, listOf(staff), TransientRepositoryExecutionPlanStore(),
+            gateway, companyControl = company)
+        val plan = assertNotNull(analysis.tick().plan)
+        val path = workspace.snapshot(MESSAGE_READY).workflowRuns.single().context.repository.path
+        val before = Files.readString(Path.of(path).resolve("build.gradle.kts"))
+        val worker = CodingWorkerService(workspace, listOf(staff), workspaceGateway = gateway,
+            companyControl = company, repositoryAnalysis = analysis)
+        val result = worker.tick(plan.runId)
+        assertEquals(1, staff.codingCallCount)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, result.status, result.execution?.result?.diagnostic)
+        assertEquals("Toolchain policy changed before candidate mutation.", result.execution?.result?.diagnostic)
+        assertEquals(plan.baseRevision, local.currentRevision(path))
+        assertEquals(before, Files.readString(Path.of(path).resolve("build.gradle.kts")))
     }
 
     @Test
@@ -563,7 +609,16 @@ class CompanyCircuitTest {
         val codingResult = worker.tick()
         assertEquals(CodingWorkerTickStatus.INVALID_PROPOSAL, codingResult.status, codingResult.execution?.result?.diagnostic)
         val envelope = Json.parseToJsonElement(staff.codingPrompts.single().substringAfter("Authoritative coding execution envelope:\n")).jsonObject
-        val projection = Json.decodeFromJsonElement(com.orchard.backend.attention.CanonicalAttentionProjection.serializer(), envelope.getValue("attention"))
+        assertFalse("attention" in envelope)
+        assertTrue(envelope.getValue("report").jsonObject.getValue("readOnlyPaths").jsonArray.any {
+            it.jsonPrimitive.content == "README.md"
+        })
+        assertTrue(envelope.getValue("assignment").jsonObject.getValue("edits").jsonArray.none {
+            it.jsonObject.getValue("path").jsonPrimitive.content == "README.md"
+        })
+        assertEquals(setOf("REPLACE_LITERAL", "REWRITE_FILE"),
+            envelope.getValue("allowedActions").jsonArray.map { it.jsonPrimitive.content }.toSet())
+        val projection = requireNotNull(workspace.modelExecutions().last().qualityReport?.references)
         val context = Json.decodeFromJsonElement(CodingRepositoryContext.serializer(), envelope.getValue("repositoryContext"))
         val frame = com.orchard.backend.attention.resolveCanonicalAttention(projection, context)
         assertTrue(context.files.any { it.path == "README.md" })
@@ -1632,7 +1687,8 @@ class CompanyCircuitTest {
         assertEquals(workPackages.load().single().hash, worker.executions().single().claim.workPackageHash)
         assertEquals(1, staff.codingCallCount)
         val codingEnvelope = Json.parseToJsonElement(staff.codingPrompts.single().substringAfter("Authoritative coding execution envelope:\n")).jsonObject
-        val codingProjection = Json.decodeFromJsonElement(com.orchard.backend.attention.CanonicalAttentionProjection.serializer(), codingEnvelope.getValue("attention"))
+        assertFalse("attention" in codingEnvelope)
+        val codingProjection = requireNotNull(workspace.modelExecutions().last().qualityReport?.references)
         val codingContext = Json.decodeFromJsonElement(CodingRepositoryContext.serializer(), codingEnvelope.getValue("repositoryContext"))
         val codingFrame = com.orchard.backend.attention.resolveCanonicalAttention(codingProjection, codingContext)
         val codingDefinition = requireNotNull(workspace.snapshot(MESSAGE_READY).workflowRuns.single().workDefinition)
@@ -1642,7 +1698,7 @@ class CompanyCircuitTest {
         val codingQuality = requireNotNull(codingObservation.qualityReport)
         assertTrue(codingObservation.schemaValid)
         assertEquals(com.orchard.backend.attention.ContextQualityStatus.FAIL, codingQuality.downstream)
-        assertEquals(codingProjection, codingQuality.references)
+        assertEquals(codingDefinition.hash, codingEnvelope.getValue("assignment").jsonObject.getValue("definitionHash").jsonPrimitive.content)
         assertEquals(codingFrame.getValue("hash").jsonPrimitive.content, codingObservation.attentionFrameHash)
         assertEquals(codingObservation.attentionFrameHash, codingQuality.frameHash)
         assertEquals(codingContext.files.map { it.path }, codingQuality.evidence.map { it.path })
@@ -2096,7 +2152,10 @@ class CompanyCircuitTest {
         }
     }
 
-    private class ScenarioStaffModel(private val oversizedCodingBatch: Boolean = false) : ModelProvider {
+    private class ScenarioStaffModel(
+        private val oversizedCodingBatch: Boolean = false,
+        private val validFirstEdit: Boolean = false,
+    ) : ModelProvider {
         private var codingCalls = 0
         private var auditCalls = 0
         private var analysisCalls = 0
@@ -2151,7 +2210,7 @@ class CompanyCircuitTest {
             val expectedRevision = envelope.getValue("currentRevision").jsonPrimitive.content
             val operations = if (codingCalls == 1 && oversizedCodingBatch) {
                 List(13) { BoundedCodingToolOperation(BOUNDED_TOOL_REWRITE_FILE, "build.gradle.kts", content = content) }
-            } else if (codingCalls == 1) {
+            } else if (codingCalls == 1 && !validFirstEdit) {
                 listOf(
                     BoundedCodingToolOperation(BOUNDED_TOOL_REWRITE_FILE, "build.gradle.kts", content = content),
                     BoundedCodingToolOperation(BOUNDED_TOOL_REWRITE_FILE, "README.md", content = "Unauthorized scope expansion.\n"),

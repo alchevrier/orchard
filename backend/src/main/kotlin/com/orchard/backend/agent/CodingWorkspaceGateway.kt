@@ -48,21 +48,6 @@ const val CODING_FILE_REPLACE = "REPLACE"
 private const val MAX_REJECTED_ANCHOR_PREVIEW_CHARS = 512
 
 @Serializable
-data class CodingContextFile(
-    val path: String,
-    val content: String,
-    val contentHash: String = sha256Content(content),
-    val matchedDeclarations: List<String> = emptyList(),
-    val matchedEvidenceSelectorIds: List<String> = emptyList(),
-)
-
-@Serializable
-data class CodingRepositoryContext(
-    val files: List<CodingContextFile>,
-    val omittedFileCount: Int,
-)
-
-@Serializable
 data class CodingFileOperation(
     val action: String,
     val path: String,

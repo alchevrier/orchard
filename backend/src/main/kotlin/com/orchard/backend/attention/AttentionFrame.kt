@@ -73,7 +73,9 @@ data class TaskCodeCorrelation(
     val evidence: List<WorkPackageEvidenceCitation>,
     val expectedBehavior: List<String>,
     val verificationCriteria: List<String>,
-)
+) {
+    val evidencePaths: List<String> get() = evidence.map { it.path }
+}
 
 @Serializable
 data class AttentionFrame(
@@ -234,6 +236,32 @@ data class AttentionProposedOperation(
     val action: String,
     val path: String,
 )
+
+internal class VerifiedCodingScope private constructor(
+    val frame: AttentionFrame,
+    private val plan: RepositoryExecutionPlan,
+) {
+    fun paths(revision: String) = codingAttentionContextPaths(frame, plan, revision)
+
+    fun diagnostic(context: CodingRepositoryContext, revision: String) =
+        codingAttentionContextDiagnostic(frame, plan, context.files.mapTo(hashSetOf()) { it.path }, revision)
+
+    companion object {
+        fun compile(
+            stepId: String, itemId: Int, plan: RepositoryExecutionPlan, work: ExecutableWorkPackage,
+            purpose: ProjectGenesisRevision?, correction: EvidenceRecord?, compileFacts: AttentionAuthorityReference?,
+            evaluation: AttentionEvaluation?, design: DesignRevision?, environment: EnvironmentKnowledge?,
+            protection: ProtectedFiles?, currentRevision: String,
+        ): VerifiedCodingScope {
+            val frame = compileCodingAttentionFrame(stepId, itemId, plan, work, attentionScopeKinds(plan),
+                purpose, correction, compileFacts, evaluation, design, environment, protection)
+            val adequacy = verifyCodingAttentionFrame(frame, plan, work, purpose, correction, compileFacts,
+                evaluation, design, environment, protection, currentRevision)
+            require(adequacy.adequate) { "Attention admission failed: ${adequacy.diagnostics.joinToString(" ")}" }
+            return VerifiedCodingScope(frame, plan)
+        }
+    }
+}
 
 fun compileCodingAttentionFrame(
     workflowStepId: String,
@@ -494,7 +522,7 @@ fun codingAttentionContextPaths(
         "Attention context does not match the accepted execution plan."
     }
     val correlatedPaths = frame.correlations.flatMap { correlation ->
-        correlation.ownerPaths + correlation.evidence.map { it.path }
+        correlation.ownerPaths + correlation.evidencePaths
     }
     val prerequisitePaths = frame.slice.prerequisiteOperationOrders.map { order ->
         requireNotNull(plan.content.operations.singleOrNull { it.order == order }) {

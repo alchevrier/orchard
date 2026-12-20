@@ -68,20 +68,15 @@ fun compileContextQualityReport(
     )
 }
 
-fun envelopeContextQualityReport(
-    envelope: JsonObject,
+internal fun codingContextQualityReport(
+    frame: JsonObject,
+    context: CodingRepositoryContext,
     accounting: com.orchard.backend.vector.ModelTokenAccounting,
     inputAllowanceTokens: Int,
-    downstream: ContextQualityStatus,
-): ContextQualityReport? {
-    val attention = envelope["attention"] as? JsonObject ?: return null
-    val context = Json.decodeFromJsonElement(CodingRepositoryContext.serializer(), envelope.getValue("repositoryContext"))
-    val projection = Json.decodeFromJsonElement(CanonicalAttentionProjection.serializer(), attention)
-    val frame = resolveCanonicalAttention(projection, context)
+): ContextQualityReport {
     return compileContextQualityReport(frame, context, context.files.mapTo(hashSetOf()) { it.path }, accounting, inputAllowanceTokens,
         transformations = listOf(ContextTransformation("final-provider-serialization", context.files.sumOf { it.content.encodeToByteArray().size }, context.files.map { it.path },
             accounting.capacityEstablished && accounting.totalTokens <= inputAllowanceTokens, com.orchard.backend.agent.repositoryContextAdequacyDiagnostic(context) == null)))
-        .copy(downstream = downstream)
 }
 
 fun canonicalAttentionProjection(frame: JsonObject, context: CodingRepositoryContext): CanonicalAttentionProjection {

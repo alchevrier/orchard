@@ -6,29 +6,6 @@ import com.orchard.backend.analysis.WORK_PACKAGE_ACTION_DELETE_FILE
 import com.orchard.backend.analysis.WORK_PACKAGE_ACTION_REWRITE_FILE
 import com.orchard.backend.analysis.WORK_PACKAGE_ACTION_RUN_CHECK
 import com.orchard.backend.analysis.verifyExecutableWorkPackage
-import kotlinx.serialization.Serializable
-
-const val BOUNDED_TOOL_CREATE_FILE = "CREATE_FILE"
-const val BOUNDED_TOOL_DELETE_FILE = "DELETE_FILE"
-const val BOUNDED_TOOL_REPLACE_LITERAL = "REPLACE_LITERAL"
-const val BOUNDED_TOOL_REWRITE_FILE = "REWRITE_FILE"
-
-@Serializable
-data class BoundedCodingToolOperation(
-    val action: String,
-    val path: String,
-    val content: String? = null,
-    val expectedLiteral: String? = null,
-    val replacement: String? = null,
-    val expectedCount: Int? = null,
-)
-
-@Serializable
-data class BoundedCodingToolBatch(
-    val summary: String,
-    val expectedRevision: String,
-    val operations: List<BoundedCodingToolOperation>,
-)
 
 internal fun boundedCodingToolBehaviorDiagnostic(batch: BoundedCodingToolBatch): String? {
     batch.operations.filter { isCandidateTestSourcePath(it.path) }.forEach { operation ->

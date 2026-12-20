@@ -15,9 +15,9 @@ import com.orchard.backend.analysis.activeSourceOperations
 import com.orchard.backend.attention.compileEnvironmentAttention
 import com.orchard.backend.attention.EnvironmentAttention
 import com.orchard.backend.analysis.compactRepositoryContextToBudget
-import com.orchard.backend.attention.AttentionFrame
+import com.orchard.backend.reasoning.CodingBrief
+import com.orchard.backend.attention.VerifiedCodingScope
 import com.orchard.backend.attention.AttentionDecision
-import com.orchard.backend.attention.AttentionProposedOperation
 import com.orchard.backend.attention.AttemptBasis
 import com.orchard.backend.attention.PERSISTENCE_BUDGET_EXHAUSTED
 import com.orchard.backend.attention.PERSISTENCE_CONTINUE
@@ -27,19 +27,11 @@ import com.orchard.backend.attention.PersistenceDecision
 import com.orchard.backend.attention.PersistenceStopStore
 import com.orchard.backend.attention.PersistenceStopRecord
 import com.orchard.backend.attention.TransientPersistenceStopStore
-import com.orchard.backend.attention.attentionOperationDiagnostic
-import com.orchard.backend.attention.attentionScopeKinds
 import com.orchard.backend.attention.attemptBasisFingerprint
-import com.orchard.backend.attention.codingAttentionContextPaths
-import com.orchard.backend.attention.codingAttentionContextDiagnostic
-import com.orchard.backend.attention.codingAttentionContextQuery
-import com.orchard.backend.attention.assignment
 import com.orchard.backend.attention.protectedPaths
-import com.orchard.backend.attention.compileCodingAttentionFrame
 import com.orchard.backend.attention.AttentionAuthorityReference
 import com.orchard.backend.attention.evaluatePersistence
 import com.orchard.backend.attention.newPersistenceStopRecord
-import com.orchard.backend.attention.verifyCodingAttentionFrame
 import com.orchard.backend.company.CompanyControlService
 import com.orchard.backend.company.CompanyMutationStatus
 import com.orchard.backend.company.RISK_HIGH
@@ -74,7 +66,6 @@ import com.orchard.backend.attention.compileVerificationAttention
 import com.orchard.backend.workspace.admittedOutcomeDesign
 import com.orchard.backend.workspace.matchesOutcomeAuthority
 import com.orchard.backend.analysis.endpointPaths
-import com.orchard.backend.attention.VerificationKnowledge
 import com.orchard.backend.attention.policyKind
 import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.EvidenceSubmission
@@ -223,12 +214,9 @@ private data class CodingWorkerModelEnvelope(
     val currentRevision: String,
     val run: CodingWorkerRunAuthority,
     val executionPlan: RepositoryExecutionPlan? = null,
-    val attention: com.orchard.backend.attention.CanonicalAttentionProjection? = null,
-    val persistence: PersistenceDecision? = null,
     val priorRejectedCodingDiagnostic: String? = null,
     val repositoryContext: CodingRepositoryContext,
     val verificationKnowledge: VerificationKnowledge? = null,
-    val assignment: com.orchard.backend.attention.ModelAssignment? = null,
 )
 
 @Serializable
@@ -1022,7 +1010,8 @@ class CodingWorkerService(
                 trials = workspace.dependencyTrials(inspection),
                 challenges = workspace.outcomeChallenges(run.context.projectId, it.basis))
         }
-        val attention = workPackage?.let { packageAuthority ->
+        val revisionLink = delivery?.successor?.takeIf { it.revisionObjective != null }
+        val brief = workPackage?.let { packageAuthority ->
             val plan = requireNotNull(executionPlan)
             run.currentPurposeObjective(plan.hash, packageAuthority.operations.operations.map { it.order })?.let {
                 return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED,
@@ -1033,42 +1022,17 @@ class CodingWorkerService(
                 val facts = it.planningFacts()
                 AttentionAuthorityReference("GRADLE_COMPILE", it.buildHash, facts.receiptHash, Json.encodeToString(facts))
             }
-            val frame = runCatching {
-                compileCodingAttentionFrame(
-                    CODING_WORKFLOW_STEP_ID,
-                    run.context.workItemId,
-                    plan,
-                    packageAuthority,
-                    attentionScopeKinds(plan),
-                    projectPurpose,
-                    correction,
-                    compileFacts,
-                    evaluation,
-                    outcomeDesign,
-                    environment?.knowledge,
-                    protection,
-                )
-            }.getOrElse { error ->
-                return CodingWorkerTickResult(
-                    CodingWorkerTickStatus.PLAN_BLOCKED,
-                    diagnostic = "Attention compilation failed: ${error.message.orEmpty()}",
-                )
+            try {
+                val scope = VerifiedCodingScope.compile(CODING_WORKFLOW_STEP_ID, run.context.workItemId, plan, packageAuthority,
+                    projectPurpose, correction, compileFacts, evaluation, outcomeDesign, environment?.knowledge,
+                    protection, requireNotNull(currentRevision))
+                CodingBrief.prepare(scope, revisionLink?.affectedPaths)
+            } catch (error: IllegalArgumentException) {
+                return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED,
+                    diagnostic = error.message ?: "Attention compilation failed.")
             }
-            val adequacy = verifyCodingAttentionFrame(frame, plan, packageAuthority, projectPurpose, correction, compileFacts,
-                evaluation, outcomeDesign, environment?.knowledge, protection, requireNotNull(currentRevision))
-            if (!adequacy.adequate) {
-                return CodingWorkerTickResult(
-                    CodingWorkerTickStatus.PLAN_BLOCKED,
-                    diagnostic = "Attention admission failed: ${adequacy.diagnostics.joinToString(" ")}",
-                )
-            }
-            frame
         }
-        val modelAssignment = attention?.let {
-            it.outcome?.assignment(coding = true) ?: return CodingWorkerTickResult(
-                CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = "No supported coding assignment remains in Attention.")
-        }
-        val persistence = if (attention != null) {
+        val persistence = if (brief != null) {
             val link = run.workDefinition?.definition?.greenfieldDelivery?.successor
             val sourceRun = link?.let { prior ->
                 val source = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == prior.sourceRunId }
@@ -1082,7 +1046,7 @@ class CodingWorkerService(
                 run = run,
                 plan = requireNotNull(executionPlan),
                 packageAuthority = requireNotNull(workPackage),
-                attention = attention,
+                frameHash = brief.frameHash,
                 executions = executions,
                 modelExecutions = workspace.modelExecutions(run.context.workItemId) +
                     sourceRun?.let { workspace.modelExecutions(it.context.workItemId) }.orEmpty(),
@@ -1177,10 +1141,9 @@ class CodingWorkerService(
             "No valid toolchain policy matches the reserved repository.",
         )
 
-        val contextQuery = attention?.let(::codingAttentionContextQuery) ?: codingContextQuery(run, executionPlan)
-        val revisionLink = delivery?.successor?.takeIf { it.revisionObjective != null }
+        val contextQuery = brief?.query ?: codingContextQuery(run, executionPlan)
         val reviewedFiles = if (revisionLink == null) emptyList() else {
-            val paths = requireNotNull(attention).ownershipPaths.toList()
+            val paths = requireNotNull(brief).ownershipPaths
             val revision = requireNotNull(revisionLink.revisionObjective).requirement.claim.environment
             val reviewed = workspaceGateway.collectIntelligenceContext(workspacePath, revision, paths)
             if (reviewed.omittedFileCount != 0 || reviewed.files.map { it.path }.toSet() != paths.toSet() ||
@@ -1197,9 +1160,7 @@ class CodingWorkerService(
             BoundedCodingToolOperation(action, file.path, file.content)
         }
         val sourceRevision = if (greenfieldCoding && pinnedTreeMatches) requireNotNull(executionPlan).baseRevision else currentRevision
-        val contextPaths = attention?.let {
-            codingAttentionContextPaths(it, requireNotNull(executionPlan), requireNotNull(sourceRevision))
-        } ?: codingPlanContextPaths(executionPlan)
+        val contextPaths = brief?.contextPaths(requireNotNull(sourceRevision)) ?: codingPlanContextPaths(executionPlan)
         val sourceFreeScaffold = contextPaths.isEmpty() && executionPlan?.provenance?.initialFilePlanSource != null &&
             sourceRevision == executionPlan.baseRevision
         fun outputContract(retryDiagnostic: String?): ModelOutputContract = when {
@@ -1209,40 +1170,32 @@ class CodingWorkerService(
                 retryDiagnostic?.contains("appears truncated; use bounded replacements") == true -> ModelOutputContract.BOUNDED_LITERAL_REPLACEMENTS
             else -> ModelOutputContract.BOUNDED_CODING_TOOL_BATCH
         }
-        fun envelope(
-            repositoryContext: CodingRepositoryContext,
-            retryDiagnostic: String? = priorRejectedCodingDiagnostic,
-        ) = CodingWorkerModelEnvelope(
+        fun agent(context: CodingRepositoryContext, diagnostic: String?) = brief?.let {
+            CodingAgent(requireNotNull(currentRevision), it.assignment, it.report, context, verification?.knowledge,
+                CodingAttempts(requireNotNull(persistence).attemptsUsed),
+                diagnostic, BOUNDED_TOOL_BATCH_SCHEMA)
+        }
+        fun legacyEnvelope(repositoryContext: CodingRepositoryContext, retryDiagnostic: String?) = json.encodeToString(CodingWorkerModelEnvelope(
             executionProfile = profile,
             workflowStepId = CODING_WORKFLOW_STEP_ID,
-            allowedActions = workPackage?.ownership?.allowedActions
-                ?: listOf(CODING_FILE_WRITE, CODING_FILE_REPLACE, CODING_FILE_DELETE),
+            allowedActions = listOf(CODING_FILE_WRITE, CODING_FILE_REPLACE, CODING_FILE_DELETE),
             forbiddenActions = listOf("EXECUTE_COMMAND", "APPROVE_CRITERION", "COMPLETE_WORKFLOW", "PUSH", "MERGE"),
-            requiredOutputSchema = if (workPackage == null) CODING_PROPOSAL_SCHEMA else BOUNDED_TOOL_BATCH_SCHEMA,
+            requiredOutputSchema = CODING_PROPOSAL_SCHEMA,
             currentRevision = requireNotNull(currentRevision),
             run = codingWorkerRunProjection(run),
-            executionPlan = if (workPackage == null) executionPlan?.let(::codingExecutionPlanProjection) else null,
-            attention = attention?.let {
-                com.orchard.backend.attention.canonicalAttentionProjection(
-                    json.encodeToJsonElement(AttentionFrame.serializer(), it) as kotlinx.serialization.json.JsonObject, repositoryContext,
-                )
-            },
-            persistence = persistence,
+            executionPlan = executionPlan?.let(::codingExecutionPlanProjection),
             priorRejectedCodingDiagnostic = retryDiagnostic,
             repositoryContext = repositoryContext,
             verificationKnowledge = verification?.knowledge,
-            assignment = modelAssignment,
-        )
+        ))
         fun prompt(
             repositoryContext: CodingRepositoryContext,
             retryDiagnostic: String? = priorRejectedCodingDiagnostic,
         ): String {
-            val envelopeJson = json.encodeToString(envelope(repositoryContext, retryDiagnostic))
-            val promptPolicy = if (workPackage == null) systemPrompt else BOUNDED_TOOL_SYSTEM_PROMPT
-            val literalOnlyMarker = workPackage?.ownership?.paths
-                ?.takeIf { it.isNotEmpty() && it.all(::isCandidateTestSourcePath) }
-                ?.let { "\nREQUIRE_LITERAL_REPLACEMENTS" }
-                .orEmpty()
+            val instruction = outputContract(retryDiagnostic).instruction
+            val coder = agent(repositoryContext, retryDiagnostic)
+                ?: return "$systemPrompt\n$instruction$gradleSetupPrompt\n\nAuthoritative coding execution envelope:\n${legacyEnvelope(repositoryContext, retryDiagnostic)}"
+            val paths = requireNotNull(workPackage).ownership.paths
             val filePlan = if (greenfieldCoding) requireNotNull(workPackage).operations.operations.filter {
                 revisionLink == null || it.path in revisionLink.affectedPaths
             }.joinToString(
@@ -1258,7 +1211,7 @@ class CodingWorkerService(
                 } else ""
                 "${it.action} ${it.path}: ${it.instruction}$registration"
             } else ""
-            return "$promptPolicy$literalOnlyMarker\n${outputContract(retryDiagnostic).instruction}\nAttention is a canonical projection: frame contains relationships, sources maps references to repositoryContext.files fileIndex or deferred path, authorities resolves authorityRef, and hashes resolves hashRef. sourceHashRef resolves the supplied file hash. Only supplied source references establish behavior. A deferred path does not grant mutation authority; an absent destination may be created only when its actionable correlation authorizes CREATE_FILE.$gradleSetupPrompt$filePlan\n\nAuthoritative coding execution envelope:\n$envelopeJson"
+            return coder.prompt(instruction, paths.isNotEmpty() && paths.all(::isCandidateTestSourcePath), gradleSetupPrompt + filePlan)
         }
         val emptyInputAccounting = accountModelInput(prompt(CodingRepositoryContext(emptyList(), 0)), binding)
         if (!emptyInputAccounting.capacityEstablished) {
@@ -1311,26 +1264,25 @@ class CodingWorkerService(
             CodingWorkerTickStatus.APPLICATION_FAILED,
             "Accepted execution-plan paths are missing from the pinned coding context.",
         )
-        attention?.let { frame ->
-            codingAttentionContextDiagnostic(frame, requireNotNull(executionPlan), repositoryContext.files.mapTo(hashSetOf()) { it.path }, requireNotNull(sourceRevision))
-        }?.let { diagnostic ->
+        brief?.contextDiagnostic(repositoryContext, requireNotNull(sourceRevision))?.let { diagnostic ->
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.APPLICATION_FAILED, diagnostic)
         }
         val groundedRetryDiagnostic = sourceGroundedRetryDiagnostic(priorRejectedCodingDiagnostic, repositoryContext)
-        val envelope = envelope(repositoryContext, groundedRetryDiagnostic)
-        val envelopeJson = json.encodeToString(envelope)
+        val envelopeJson = agent(repositoryContext, groundedRetryDiagnostic)?.envelope()
+            ?: legacyEnvelope(repositoryContext, groundedRetryDiagnostic)
         val prompt = prompt(repositoryContext, groundedRetryDiagnostic)
         val inputAccounting = accountModelInput(prompt, binding)
         if (inputAccounting.totalTokens > profile.inputBudgetTokens) {
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.INVALID_PROPOSAL, "Coding context exceeds the model input budget.")
         }
+        val qualityReport = brief?.qualityReport(json, repositoryContext, inputAccounting, profile.inputBudgetTokens)
         val admission = resourceController.acquire(
             modelProvider.resourceDemand(profile, inputAccounting.totalTokens),
             ModelWorkPriority.DELIVERY,
         )
         val lease = admission.lease
         if (lease == null) {
-            val execution = recordModelExecution(profile, binding, run, envelopeJson, attention?.hash, prompt, null, 0, false, admission.evidence)
+            val execution = recordModelExecution(profile, binding, run, envelopeJson, qualityReport, prompt, null, 0, false, admission.evidence)
             return finish(
                 claim,
                 CODING_EXECUTION_DEFERRED,
@@ -1340,9 +1292,16 @@ class CodingWorkerService(
                 retryAfter = Instant.now().plus(TRANSIENT_RETRY_DELAY).toString(),
             )
         }
+        fun assignmentChanged(): Boolean =
+            (workPackage != null && !workspace.snapshot(MESSAGE_READY).matchesOutcomeAuthority(
+                run.context.projectId, projectPurpose, workPackage.design.admittedDesign)) ||
+                delivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)?.hash != inspection?.hash ||
+                (revisionLink != null && workspace.compileSuccessorContext(run.context.workItemId, revisionLink) == null) ||
+                (brief != null && delivery != null && (workspace.currentPurposeObjective(
+                    runId, requireNotNull(executionPlan).hash, brief.activeOrders) != null || !brief.current(currentPrerequisites())))
         val startedAt = System.nanoTime()
         val requiredGreenfieldPaths = if (greenfieldCoding)
-            revisionLink?.affectedPaths?.toSet() ?: requireNotNull(attention).ownershipPaths.toSet() else null
+            revisionLink?.affectedPaths?.toSet() ?: requireNotNull(brief).ownershipPaths.toSet() else null
         val generation = try {
             lease.use {
                 val currentPolicy = resolvePolicy(workspacePath) {
@@ -1352,18 +1311,7 @@ class CodingWorkerService(
                 environmentDrift()?.let {
                     return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED, it)
                 }
-                if (currentPolicy != toolchainPolicy ||
-                    (workPackage != null && !workspace.snapshot(MESSAGE_READY).matchesOutcomeAuthority(
-                        run.context.projectId, projectPurpose, workPackage.design.admittedDesign)) ||
-                    delivery?.basis?.buildReceiptHash?.let(workspace::gradleInspection)?.hash != inspection?.hash ||
-                    delivery?.successor?.let { successor ->
-                        successor.revisionObjective != null && workspace.compileSuccessorContext(run.context.workItemId, successor) == null
-                    } == true ||
-                    (attention != null && delivery != null && workspace.currentPurposeObjective(
-                        runId, requireNotNull(executionPlan).hash, attention.slice.activeOperationOrders) != null) ||
-                    (attention != null && delivery != null &&
-                        currentPrerequisites()?.project(attention.slice.activeOperationOrders) != attention.dependencies)
-                ) {
+                if (currentPolicy != toolchainPolicy || assignmentChanged()) {
                     return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED,
                         "Attention evidence changed before inference; recompile the affected operations.")
                 }
@@ -1378,7 +1326,7 @@ class CodingWorkerService(
             }
         } catch (exception: CancellationException) {
             val execution = recordModelExecution(
-                profile, binding, run, envelopeJson, attention?.hash, prompt, null, elapsedMillis(startedAt), false, admission.evidence
+                profile, binding, run, envelopeJson, qualityReport, prompt, null, elapsedMillis(startedAt), false, admission.evidence
             )
             finish(
                 claim,
@@ -1390,7 +1338,7 @@ class CodingWorkerService(
             throw exception
         } catch (error: Exception) {
             val execution = recordModelExecution(
-                profile, binding, run, envelopeJson, attention?.hash, prompt, null, elapsedMillis(startedAt), false, admission.evidence
+                profile, binding, run, envelopeJson, qualityReport, prompt, null, elapsedMillis(startedAt), false, admission.evidence
             )
             return finish(
                 claim,
@@ -1407,7 +1355,7 @@ class CodingWorkerService(
             runCatching { strictOutputJson.decodeFromString<CodingPatchProposal>(generation.text) }
         } else null
         val toolBatchDecode = if (outputWithinBudget && workPackage != null) {
-            runCatching { strictOutputJson.decodeFromString<BoundedCodingToolBatch>(generation.text) }
+            runCatching { CodingAgent.decodeCandidate(generation.text) }
         } else null
         val proposal = proposalDecode?.getOrNull()
         val proposedBatch = toolBatchDecode?.getOrNull()
@@ -1421,17 +1369,15 @@ class CodingWorkerService(
             if (revisionSources.any { file -> edits.any { it.path == file.path && it.content == file.content } }) {
                 return@let "The simplification returned the unchanged reviewed implementation."
             }
-            outputContract(groundedRetryDiagnostic).diagnostic(strictOutputJson.encodeToJsonElement(BoundedCodingToolBatch.serializer(), batch) as kotlinx.serialization.json.JsonObject) ?: attentionOperationDiagnostic(
-                requireNotNull(attention),
-                batch.operations.map { AttentionProposedOperation(it.action, it.path) },
-            ) ?: boundedCodingToolBehaviorDiagnostic(batch)
+            outputContract(groundedRetryDiagnostic).diagnostic(strictOutputJson.encodeToJsonElement(BoundedCodingToolBatch.serializer(), batch) as kotlinx.serialization.json.JsonObject)
+                ?: requireNotNull(brief).operationDiagnostic(batch) ?: boundedCodingToolBehaviorDiagnostic(batch)
         }
         val modelExecution = recordModelExecution(
             profile,
             binding,
             run,
             envelopeJson,
-            attention?.hash,
+            qualityReport,
             prompt,
             generation,
             elapsedMillis(startedAt),
@@ -1550,17 +1496,25 @@ class CodingWorkerService(
                 )
             }
         }
-        if (!runStillActionable(run) || revisionLink != null &&
-            workspace.compileSuccessorContext(run.context.workItemId, revisionLink) == null) return finish(
+        if (!runStillActionable(run) || assignmentChanged()) return finish(
             claim,
             CODING_EXECUTION_BLOCKED,
             CodingWorkerTickStatus.APPLICATION_FAILED,
-            "The workflow run changed or closed before candidate mutation.",
+            "The workflow run or assignment changed before candidate mutation.",
             modelExecution.executionId,
             proposalHash,
         )
         environmentDrift()?.let {
             return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED, it, modelExecution.executionId, proposalHash)
+        }
+        if (brief != null) {
+            val currentPolicy = resolvePolicy(workspacePath) {
+                return finish(claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED, it, modelExecution.executionId, proposalHash)
+            }
+            if (currentPolicy != toolchainPolicy) return finish(
+                claim, CODING_EXECUTION_BLOCKED, CodingWorkerTickStatus.PLAN_BLOCKED,
+                "Toolchain policy changed before candidate mutation.", modelExecution.executionId, proposalHash,
+            )
         }
         val candidate = runCatching {
             if (toolBatch != null) {
@@ -1682,9 +1636,7 @@ class CodingWorkerService(
                             candidate,
                             evidence,
                             parentPullRequestId = priorPullRequests.lastOrNull { it.runId == run.runId }?.pullRequestId,
-                            runtimeObligations = requireNotNull(attention?.outcome).let { outcome ->
-                                outcome.runtimeIndexes.map { outcome.open[it] }.distinct()
-                            },
+                            runtimeObligations = requireNotNull(brief).runtimeObligations,
                             protectedFilesHash = candidateProtection?.fact?.reference,
                         )
                     }.also { created ->
@@ -2142,7 +2094,7 @@ class CodingWorkerService(
         binding: ModelBindingProfile,
         run: WorkflowRunView,
         envelopeJson: String,
-        attentionFrameHash: String?,
+        qualityReport: com.orchard.backend.attention.ContextQualityReport?,
         prompt: String,
         generation: ModelGeneration?,
         latencyMillis: Long,
@@ -2157,14 +2109,12 @@ class CodingWorkerService(
             workItemId = run.context.workItemId,
             envelopeHash = sha256(envelopeJson),
             promptHash = sha256(prompt),
-            attentionFrameHash = attentionFrameHash,
+            attentionFrameHash = qualityReport?.frameHash,
             outputHash = generation?.text?.let(::sha256),
             inputTokens = generation?.promptTokens ?: accountModelInput(prompt, binding).totalTokens,
             inputAccounting = accountModelInput(prompt, binding),
-            qualityReport = com.orchard.backend.attention.envelopeContextQualityReport(
-                json.parseToJsonElement(envelopeJson) as kotlinx.serialization.json.JsonObject,
-                accountModelInput(prompt, binding), profile.inputBudgetTokens,
-                downstream ?: when {
+            qualityReport = qualityReport?.copy(
+                downstream = downstream ?: when {
                     generation == null -> com.orchard.backend.attention.ContextQualityStatus.NOT_ATTEMPTED
                     schemaValid -> com.orchard.backend.attention.ContextQualityStatus.UNKNOWN
                     else -> com.orchard.backend.attention.ContextQualityStatus.FAIL
@@ -2473,18 +2423,6 @@ class CodingWorkerService(
             return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         }
 
-        private val BOUNDED_TOOL_SYSTEM_PROMPT = """
-            You are Orchard's bounded implementation worker.
-
-            Return exactly one compact JSON object matching bounded-coding-tool-batch-v1:
-            {"summary":"short implementation description","expectedRevision":"40-character current revision from the envelope","operations":[{"action":"REWRITE_FILE|CREATE_FILE|DELETE_FILE|REPLACE_LITERAL","path":"authorized relative path","content":null,"expectedLiteral":null,"replacement":null,"expectedCount":null}]}
-
-            Treat attention as the authoritative correlation between the admitted objective, active slice, code owners, and verification. Every emitted operation must reverse-trace to an ACTIONABLE attention correlation with the same path; EVIDENCE_ONLY correlations never grant mutation authority. Preserve attention constraints, invariants, and non-goals. Implement the required behavior without redesigning it. Use only paths inside attention.ownershipPaths and only top-level allowedActions. REWRITE_FILE is valid only when content is a non-null complete resulting UTF-8 file; never emit a REWRITE_FILE with null content. For localized edits, prefer REPLACE_LITERAL, which requires non-null expectedLiteral, replacement, and exact expectedCount. CREATE_FILE is valid only when top-level allowedActions contains CREATE_FILE. Use expectedRevision from the current repository context. Do not emit exact source anchors, commands, Markdown, approvals, evidence, Git actions, or claims that checks passed.
-            The operations array must contain only operation objects. Every array element must be an object with an action and path; never put a string, source excerpt, explanation, or nested array in operations. Do not append prose before or after the JSON object. Before responding, validate that the complete response is one parseable JSON object, that operations is an array of objects, and that every operation matches one of the allowed payload shapes.
-            Keep summary short, omit optional JSON whitespace, and include no fields beyond the schema. Prefer the smallest complete set of localized replacements; do not repeat unchanged source or include explanations inside operation fields.
-            When changing a test to introduce an assertion that requires an import, such as kotlin.test.assertNotNull, use one complete REWRITE_FILE for that authorized test path containing both the import and the assertion. Do not use REPLACE_LITERAL for such a change because it cannot preserve compilation by itself.
-            If a prior rejection says a WRITE appears truncated, do not emit WRITE or REWRITE_FILE for that path. Emit only bounded REPLACE_LITERAL operations with exact anchors from the current source. A source anchor is one contiguous substring: copy expectedLiteral exactly from one quoted source window and never combine separate windows, prefixes, or suffixes.
-        """.trimIndent()
     }
 }
 
@@ -2553,7 +2491,7 @@ internal fun codingPersistenceDecision(
     run: WorkflowRunView,
     plan: RepositoryExecutionPlan,
     packageAuthority: ExecutableWorkPackage,
-    attention: AttentionFrame,
+    frameHash: String,
     executions: List<CodingWorkerExecutionView>,
     modelExecutions: List<com.orchard.backend.workspace.ModelExecutionObservation>,
     budget: PersistenceBudget,
@@ -2570,7 +2508,7 @@ internal fun codingPersistenceDecision(
         run.runId,
         plan.hash,
         packageAuthority.repositoryRevision,
-        attention.hash,
+        frameHash,
         latestFailure,
         feedbackContinuationAttemptId,
     )
@@ -2585,7 +2523,7 @@ internal fun codingPersistenceDecision(
             execution.claim.runId,
             execution.claim.executionPlanHash ?: plan.hash,
             packageAuthority.repositoryRevision,
-            model.attentionFrameHash ?: attention.hash,
+            model.attentionFrameHash ?: frameHash,
             result.diagnostic,
             execution.claim.feedbackContinuationAttemptId,
         )

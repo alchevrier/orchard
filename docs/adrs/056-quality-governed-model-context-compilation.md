@@ -6,6 +6,8 @@ Proposed
 
 Implementation completion verified on 2026-10-09: `:backend:adrCompletionGate` passed all 14 integrated acceptance criteria with no failed or skipped backend tests. The decision remains Proposed pending explicit adoption; gate success does not itself grant architecture authority.
 
+**Current bounded coding requests:** since the [ADR 058 agent separation](058-reasoning-and-bounded-inference.md#agent-boundary), the canonical projection in the quality report is private audit evidence, not the model input. The model receives an assignment, report, source context and execution constraints. Prompt and envelope hashes identify the actual request. The historical gate result predates this change.
+
 Clarifies completion of the Attention integration described by [ADR 048](048-deterministic-attention-compilation.md) and [ADR 049](049-attention-layer-definition.md), refines the budgeting boundary in [ADR 028](028-context-bounded-model-profiles.md), and extends [ADR 029](029-user-configurable-model-apertures.md), [ADR 051](051-resource-bounded-persistence-and-stop-authority.md), [ADR 054](054-commit-pinned-repository-intelligence-manifests.md), and [ADR 055](055-coordinate-aware-work-definition-admission.md). It does not supersede their authority, provenance, resource, or historical-record invariants or introduce an Attention replacement. Integration repairs and proposed additional quality guarantees are distinguished below. The dated implementation sections record delivered behavior and its limits; broader quality guarantees remain proposed.
 
 ## Context

@@ -118,6 +118,7 @@ import java.nio.file.Path
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -657,8 +658,9 @@ class ProjectSetupWorkflowTest {
                     assertEquals(CodingWorkerTickStatus.INVALID_PROPOSAL, next.status, next.diagnostic)
                     val refreshed = codingEnvelope(prompts.last())
                     assertEquals("2", refreshed.getValue("persistence").jsonObject.getValue("attemptsUsed").jsonPrimitive.content)
-                    assertTrue("compileCapabilities" in refreshed.getValue("attention").jsonObject.getValue("frame").jsonObject)
-                    val dependencies = refreshed.getValue("attention").jsonObject.getValue("frame").jsonObject.getValue("dependencies")
+                    assertFalse("attention" in refreshed)
+                    assertTrue("compileCapabilities" in refreshed.getValue("report").jsonObject)
+                    val dependencies = refreshed.getValue("report").jsonObject.getValue("prerequisites")
                     assertTrue("VERIFIED_DISCOVERY" in dependencies.toString())
                     assertTrue("java.net.URI" in dependencies.toString())
                     assertTrue(fixture.model.initialFiles.single().purpose in prompts.last())
@@ -682,9 +684,9 @@ class ProjectSetupWorkflowTest {
             val refreshed = codingEnvelope(prompts.last())
             val diagnostic = refreshed.getValue("priorRejectedCodingDiagnostic").jsonPrimitive.content
             assertTrue(revision in diagnostic && "missing dependency" in diagnostic && "rejected source at $source" in diagnostic, diagnostic)
-            fun frame(prompt: String) = codingEnvelope(prompt).getValue("attention").jsonObject.getValue("frame").jsonObject
-            assertNull(frame(prompts.first())["failedCheck"])
-            assertNotNull(frame(prompts.last())["failedCheck"])
+            fun failedCheck(prompt: String) = codingEnvelope(prompt).getValue("report").jsonObject.getValue("failedCheck")
+            assertEquals("null", failedCheck(prompts.first()).toString())
+            assertTrue(revision in failedCheck(prompts.last()).jsonPrimitive.content)
             assertEquals(2, prompts.size)
         }
     }
@@ -2306,8 +2308,10 @@ class ProjectSetupWorkflowTest {
             val suppliedFiles = envelope.getValue("repositoryContext").jsonObject.getValue("files").jsonArray
                 .associate { it.jsonObject.getValue("path").jsonPrimitive.content to it.jsonObject.getValue("contentHash").jsonPrimitive.content }
             assertEquals(plan.content.evidence.associate { it.path to it.contentHash }, suppliedFiles)
-            val attention = envelope.getValue("attention").jsonObject
-            val destinations = attention.getValue("sources").jsonObject.values.mapNotNull { it.jsonObject["path"]?.jsonPrimitive?.content }
+            assertFalse("attention" in envelope)
+            val destinations = envelope.getValue("assignment").jsonObject.getValue("edits").jsonArray
+                .filter { edit -> edit.jsonObject.getValue("allowedActions").jsonArray.any { it.jsonPrimitive.content == "CREATE_FILE" } }
+                .map { it.jsonObject.getValue("path").jsonPrimitive.content }
             assertEquals(createPaths.toSet(), destinations.toSet())
             assertTrue(envelope.getValue("allowedActions").jsonArray.any { it.jsonPrimitive.content == "CREATE_FILE" })
         }
