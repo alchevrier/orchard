@@ -1,5 +1,7 @@
 # Architecture
 
+This page describes the current implementation. Compare it with the [target architecture](target-architecture.md) for the MVP.
+
 ## Runtime Shape
 
 Orchard is a local desktop application with one backend process and one Compose Desktop process.

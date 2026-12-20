@@ -41,6 +41,7 @@ For LM Studio or another configured OpenAI-compatible provider, pass `--skip-oll
 
 ## Documentation
 
+- [Target architecture](docs/developer/target-architecture.md) — explore the eight domains, their modules and how manual and delegated work fit together.
 - [User guide](docs/user-guide/README.md) — configure, operate and recover Orchard.
 - [Developer guide](docs/developer/README.md) — find the owning domain, build and test changes.
 - [Documentation portal](docs/README.md) — architecture decisions, reference guides and [milestone history](docs/milestone-history.md).

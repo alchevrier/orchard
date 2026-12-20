@@ -6,6 +6,8 @@ Start with the [MVP and consolidation rules](../../ROADMAP.md#mvp-architecture-a
 
 ## Repository Map
 
+See the [target architecture](target-architecture.md) for the intended flow from a request to a verified change. Each domain README links to its modules and their source entry points.
+
 Choose the domain that owns the behavior. The [module map](architecture.md#module-boundaries) describes what has moved and what remains in the [backend](../../backend/), which assembles the application.
 
 | Domain | Responsibility |
