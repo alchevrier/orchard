@@ -6,8 +6,28 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class ToolchainPolicyCatalogTest {
+    @Test
+    fun `method discovery considers only matching profiles without merging commands or using a stale selection`() {
+        val repository = createTempDirectory("orchard-methods-")
+        Files.createFile(repository.resolve("project.marker"))
+        fun profile(id: String, kind: String, marker: String = "project.marker") =
+            ToolchainProfile(id, allFiles = listOf(marker), commands = mapOf(kind to VerificationCommand("verify")))
+        val catalog = FileToolchainPolicyCatalog(builtInPack = ToolchainPolicyPack(1, "local", 2, listOf(
+            profile("active", "BUILD"), profile("elsewhere", "TEST", "other.marker"),
+            profile("checks", "TEST"), profile("other", "ACCEPTANCE"),
+            profile("new", "TEST", "new.marker").copy(priority = 1),
+        )))
+        val selected = requireNotNull(catalog.resolve(repository))
+        val source = catalog.methodSources(repository, selected, "TEST").single()
+        assertTrue(source.startsWith("local@2/checks:TEST#"))
+        assertEquals(setOf("BUILD"), selected.commands.keys)
+        Files.createFile(repository.resolve("new.marker"))
+        assertFailsWith<IllegalStateException> { catalog.methodSources(repository, selected, "TEST") }
+    }
+
     @Test
     fun `external toolchain pack validation rejects repository escape detectors`() {
         val repository = createTempDirectory("orchard-policy-repository-")

@@ -290,28 +290,36 @@ class CodingWorkerService(
 
     fun eligibleRunIds(): List<Long> = candidateRuns(codingWorkerExecutions(workerStore.loadEvents())).map { it.runId }
 
-    private inline fun resolvePolicy(path: String, unavailable: (String) -> Nothing): ResolvedToolchainPolicy? =
+    private inline fun <T> readVerificationInputs(unavailable: (String) -> Nothing, read: () -> T): T =
         try {
-            workspaceGateway.resolveToolchainPolicy(path)
+            read()
         } catch (error: IllegalStateException) {
-            unavailable("Toolchain policy catalog is unreadable: ${error.message}")
+            unavailable("Verification inputs are unreadable: ${error.message}")
         } catch (error: IllegalArgumentException) {
-            unavailable("Toolchain policy is invalid: ${error.message}")
+            unavailable("Verification inputs are invalid: ${error.message}")
         } catch (error: java.io.IOException) {
-            unavailable("Toolchain policy catalog is unavailable: ${error.message}")
+            unavailable("Verification inputs are unavailable: ${error.message}")
         }
 
-    private fun verificationAttention(run: WorkflowRunView, plan: RepositoryExecutionPlan?, policy: ResolvedToolchainPolicy?) =
-        compileVerificationAttention(run, plan, policy) { revision, paths ->
-            workspaceGateway.collectIntelligenceContext(requireNotNull(run.context.workspaceReservation).path, revision, paths)
-                .files.associate { it.path to it.contentHash }
+    private inline fun resolvePolicy(path: String, unavailable: (String) -> Nothing): ResolvedToolchainPolicy? =
+        readVerificationInputs(unavailable) { workspaceGateway.resolveToolchainPolicy(path) }
+
+    private inline fun verificationAttention(
+        run: WorkflowRunView, plan: RepositoryExecutionPlan?, policy: ResolvedToolchainPolicy?, unavailable: (String) -> Nothing,
+    ) = readVerificationInputs(unavailable) {
+        val path = requireNotNull(run.context.workspaceReservation).path
+        compileVerificationAttention(run, plan, policy, methodSources = { kind ->
+            workspaceGateway.verificationMethodSources(path, requireNotNull(policy), kind)
+        }) { revision, paths ->
+            workspaceGateway.collectIntelligenceContext(path, revision, paths).files.associate { it.path to it.contentHash }
         }
+    }
 
     internal fun verificationBlocker(run: WorkflowRunView, plan: RepositoryExecutionPlan?): String? {
         if (run.workDefinition == null) return null
         val path = run.context.workspaceReservation?.path ?: return null
         val policy = resolvePolicy(path) { return it }
-        return verificationAttention(run, plan, policy).investigation?.diagnostic
+        return verificationAttention(run, plan, policy) { return it }.investigation?.diagnostic
     }
 
     private fun correctionPaths(run: WorkflowRunView, plan: RepositoryExecutionPlan, executions: List<CodingWorkerExecutionView>): List<String>? {
@@ -842,7 +850,11 @@ class CodingWorkerService(
         val toolchainPolicy = resolvePolicy(workspacePath) {
             return CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE, diagnostic = it)
         }
-        val verification = run.workDefinition?.let { verificationAttention(run, executionPlan, toolchainPolicy) }
+        val verification = run.workDefinition?.let {
+            verificationAttention(run, executionPlan, toolchainPolicy) { diagnostic ->
+                return CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE, diagnostic = diagnostic)
+            }
+        }
         if (verification?.investigation != null) {
             return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = verification.investigation.diagnostic)
         }

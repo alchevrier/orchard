@@ -179,7 +179,7 @@ class AttentionEvaluation internal constructor(private val operations: Map<Int, 
     }
 
     /** Select a direct cause, never a downstream consumer as an additional edit target. */
-    fun nextObjective(): AttentionObjective? = proposeObjective(decision, operations.values, ::suspendedOrders)
+    fun nextObjective(): AttentionObjective? = proposeObjective(decision, operations, ::suspendedOrders)
 
     private fun suspendedOrders(cause: AttentionDependency): List<Int> {
         val suspended = mutableSetOf<Int>()

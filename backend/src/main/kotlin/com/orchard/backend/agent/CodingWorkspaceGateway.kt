@@ -101,6 +101,7 @@ interface CodingWorkspaceGateway : RepositoryReader {
     fun revertCandidate(workspacePath: String, candidateRevision: String, executionId: Long): String? = null
     fun restoreTree(workspacePath: String, expectedRevision: String, baseRevision: String, runId: Long): String? = null
     fun resolveToolchainPolicy(workspacePath: String): ResolvedToolchainPolicy?
+    fun verificationMethodSources(workspacePath: String, selected: ResolvedToolchainPolicy, kind: String): List<String>
     fun parseVerificationCommand(command: String): VerificationCommand
     fun executeVerification(
         workspacePath: String,
@@ -406,6 +407,12 @@ class LocalCodingWorkspaceGateway(
         val root = validatedRoot(workspacePath)
         requireGitWorkspace(root)
         return policyCatalog.resolve(root)
+    }
+
+    override fun verificationMethodSources(workspacePath: String, selected: ResolvedToolchainPolicy, kind: String): List<String> {
+        val root = validatedRoot(workspacePath)
+        requireGitWorkspace(root)
+        return policyCatalog.methodSources(root, selected, kind)
     }
 
     override fun parseVerificationCommand(command: String): VerificationCommand {

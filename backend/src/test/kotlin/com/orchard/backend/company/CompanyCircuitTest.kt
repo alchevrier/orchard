@@ -407,6 +407,17 @@ class CompanyCircuitTest {
         val analysis = RepositoryAnalysisService(workspace, listOf(staff), plans,
             gateway, companyControl = company, attemptStore = attempts)
         val plan = assertNotNull(analysis.tick().plan)
+        val run = workspace.snapshot(MESSAGE_READY).workflowRuns.single { it.runId == plan.runId }
+        val operation = plan.content.operations.first().copy(
+            action = com.orchard.backend.analysis.PLAN_OPERATION_CREATE, path = "src/New.flux")
+        val citation = plan.content.evidence.first()
+        val creation = plan.copy(content = plan.content.copy(operations = listOf(operation),
+            scopeCoverage = listOf(ExecutionPlanScopeCoverage(
+                "new source", listOf(citation.path, operation.path), listOf(operation.order)))))
+        val missing = com.orchard.backend.attention.compileVerificationAttention(run, creation, null,
+            pinnedSources = { _, _ -> error("A new file has no pinned blob to read") })
+        assertEquals(listOf(operation.path), missing.investigation?.paths)
+        assertEquals(mapOf(citation.path to citation.contentHash), missing.investigation?.sources)
         val worker = CodingWorkerService(workspace, listOf(staff), workspaceGateway = gateway,
             companyControl = company, repositoryAnalysis = analysis)
         val pilot = com.orchard.backend.pilot.PilotService(workspace, analysis, codingWorker = worker)

@@ -2,6 +2,7 @@ package com.orchard.backend.attention
 
 import com.orchard.backend.agent.ResolvedToolchainPolicy
 import com.orchard.backend.agent.VerificationKnowledge
+import com.orchard.backend.analysis.PLAN_OPERATION_CREATE
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.workspace.CRITERION_HUMAN
 import com.orchard.backend.workspace.EvidenceRequirement
@@ -43,6 +44,7 @@ internal fun compileVerificationAttention(
     run: WorkflowRunView,
     plan: RepositoryExecutionPlan?,
     policy: ResolvedToolchainPolicy?,
+    methodSources: (String) -> List<String> = { emptyList() },
     pinnedSources: (String, List<String>) -> Map<String, String> = { _, _ -> emptyMap() },
 ): VerificationAttention {
     val manifest = requireNotNull(run.workDefinition)
@@ -78,18 +80,29 @@ internal fun compileVerificationAttention(
     val gap = evaluation.nextObjective()?.requirement
     val investigation = gap?.let { missing ->
         val operations = plan?.content?.operations.orEmpty()
-        val paths = operations.filter { missing.purpose in it.acceptanceCriteria }.ifEmpty { operations }
-            .map { it.path }.distinct().ifEmpty {
-                compileRepositoryAnalysisAttentionFrame("DELIVER_CHANGE", revision, manifest, emptySet())
-                    .correlations.flatMap { it.coordinatePaths }.distinct()
-            }
-        val anchors = paths.take(4)
-        val sources = plan?.content?.evidence.orEmpty().filter { it.path in anchors }.associate { it.path to it.contentHash }
+        val affected = operations.filter { missing.purpose in it.acceptanceCriteria }.ifEmpty { operations }
+        val paths = affected.map { it.path }.distinct().ifEmpty {
+            compileRepositoryAnalysisAttentionFrame("DELIVER_CHANGE", revision, manifest, emptySet())
+                .correlations.flatMap { it.coordinatePaths }.distinct()
+        }
+        val citations = plan?.content?.evidence.orEmpty().filter { it.contentHash.isNotBlank() }.associate { it.path to it.contentHash }
+        // A CREATE destination has no original blob. Use the admitted evidence for its scope instead.
+        val anchorPaths = if (affected.isEmpty()) paths else affected.flatMap { operation ->
+            if (operation.action != PLAN_OPERATION_CREATE) listOf(operation.path)
+            else plan?.content?.scopeCoverage.orEmpty().filter { operation.order in it.operationOrders }
+                .flatMap { it.evidencePaths }.filter { it in citations }
+        }
+        val anchors = anchorPaths.distinct().take(4)
+        val sources = citations.filterKeys { it in anchors }
         val remaining = anchors - sources.keys
+        val pinned = if (remaining.isEmpty()) sources else sources + pinnedSources(revision, remaining)
+            .filter { (path, hash) -> path in remaining && hash.isNotBlank() }
+        val candidates = if (policy != null && anchors.isNotEmpty() && pinned.keys.containsAll(anchors)) {
+            methodSources(checks[missing.order - 1].policyKind)
+        } else emptyList()
         VerificationInvestigation(definition.requestedOutcome, revision, paths,
-            "Which authorized procedure can establish ${missing.claim.capability} for ${definition.requestedOutcome}?",
-            "An admitted verification method for ${missing.purpose}", methods,
-            if (remaining.isEmpty()) sources else sources + pinnedSources(revision, remaining).filterKeys { it in remaining })
+            missing.verificationQuestion(definition.requestedOutcome, candidates, anchors, pinned.keys),
+            "An admitted verification method for ${missing.purpose}", methods, pinned)
     }
     return VerificationAttention(evaluation, investigation,
         policy?.takeIf { investigation == null }?.let { VerificationKnowledge(it.policyHash, methods) })

@@ -44,6 +44,7 @@ data class ResolvedToolchainPolicy(
 
 interface ToolchainPolicyCatalog {
     fun resolve(repository: Path): ResolvedToolchainPolicy?
+    fun methodSources(repository: Path, selected: ResolvedToolchainPolicy, kind: String): List<String>
 }
 
 class FileToolchainPolicyCatalog(
@@ -51,13 +52,13 @@ class FileToolchainPolicyCatalog(
     private val builtInPack: ToolchainPolicyPack = loadBuiltInToolchainPolicyPack(),
     private val json: Json = strictToolchainJson,
 ) : ToolchainPolicyCatalog {
-    override fun resolve(repository: Path): ResolvedToolchainPolicy? {
+    private fun matchingProfiles(repository: Path): List<ToolchainCandidate> {
         val builtIn = validatedPack(builtInPack)
         val external = loadExternalPacks()
         val packs = listOf(builtIn) + external
         require(packs.map { it.packId }.distinct().size == packs.size) { "Toolchain policy pack IDs must be unique" }
         val externalIds = external.mapTo(hashSetOf()) { it.packId }
-        val candidates = packs.flatMap { pack ->
+        return packs.flatMap { pack ->
             pack.profiles.filter { profile -> matches(repository, profile) }.map { profile ->
                 ToolchainCandidate(pack, profile, external = pack.packId in externalIds)
             }
@@ -67,7 +68,10 @@ class FileToolchainPolicyCatalog(
                 .thenBy { it.pack.packId }
                 .thenBy { it.profile.id }
         )
-        val selected = candidates.firstOrNull() ?: return null
+    }
+
+    override fun resolve(repository: Path): ResolvedToolchainPolicy? {
+        val selected = matchingProfiles(repository).firstOrNull() ?: return null
         val pack = selected.pack
         val profile = selected.profile
         return ResolvedToolchainPolicy(
@@ -77,6 +81,18 @@ class FileToolchainPolicyCatalog(
             policyHash = toolchainPolicyHash(pack, profile),
             commands = profile.commands.mapKeys { it.key.uppercase() },
         )
+    }
+
+    // Other matches are references for review, never fallback commands.
+    override fun methodSources(repository: Path, selected: ResolvedToolchainPolicy, kind: String): List<String> {
+        val matches = matchingProfiles(repository)
+        val current = checkNotNull(matches.firstOrNull()) { "The verification profile no longer matches." }
+        check(toolchainPolicyHash(current.pack, current.profile) == selected.policyHash) {
+            "The verification policy changed during investigation."
+        }
+        return matches.asSequence().drop(1).filter { kind in it.profile.commands }.take(3).map { (pack, profile) ->
+            "${pack.packId}@${pack.packVersion}/${profile.id}:$kind#${toolchainPolicyHash(pack, profile)}"
+        }.toList()
     }
 
     private fun loadExternalPacks(): List<ToolchainPolicyPack> {

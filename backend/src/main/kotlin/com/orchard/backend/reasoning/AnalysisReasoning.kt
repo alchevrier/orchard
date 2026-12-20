@@ -2,6 +2,7 @@ package com.orchard.backend.reasoning
 
 import com.orchard.backend.agent.CodingRepositoryContext
 import com.orchard.backend.analysis.RepositoryRelationship
+import com.orchard.backend.analysis.endpointPaths
 import com.orchard.backend.analysis.quotedRepositoryPaths
 import com.orchard.backend.attention.AnalysisAttentionFrame
 import com.orchard.backend.attention.AttentionCondition
@@ -86,10 +87,15 @@ internal data class RelationshipAssignment(
     }
 }
 
+internal sealed interface RelationshipStep {
+    data class Clarify(val diagnostic: String) : RelationshipStep
+    data class Inspect(val revision: String, val paths: List<String>) : RelationshipStep
+}
+
 internal class RelationshipReview(
     val evaluation: AttentionEvaluation,
     relationships: List<RepositoryRelationship>,
-) {
+) : RelationshipStep {
     private val requirement = evaluation.nextObjective()?.requirement
     val missingEvidence = requirement?.takeIf { it.claim.condition == AttentionCondition.AVAILABLE }
     val assignment = if (requirement?.claim?.condition == AttentionCondition.APPLICABLE) {
@@ -100,6 +106,27 @@ internal class RelationshipReview(
         "INVESTIGATE: establish both pinned sources for '${it.claim.capability}' " +
             "in ${it.claim.scope} at $revision before inferring impact on ${it.purpose}."
     }
+}
+
+internal fun relationshipStep(
+    frame: AnalysisAttentionFrame,
+    relationships: List<RepositoryRelationship>,
+    context: CodingRepositoryContext,
+    pinnedRevision: String?,
+    analysisPaths: Set<String>,
+    limit: Int,
+): RelationshipStep {
+    if (analysisPaths.size > limit || relationships.size > limit) {
+        return RelationshipStep.Clarify(
+            "INVESTIGATE: narrow the scope of ${relationships.size} source references across ${analysisPaths.size} paths " +
+                "before analysis. Which paths are required for the outcome? Limit: $limit.")
+    }
+    // Only a plan read at this revision can supply both endpoints. Worktree text is not a receipt.
+    if (pinnedRevision == frame.repositoryRevision) {
+        val review = RelationshipReview(compileRelationshipAttention(frame, relationships, context, context), relationships)
+        if (review.assignment != null) return review
+    }
+    return RelationshipStep.Inspect(frame.repositoryRevision, relationships.endpointPaths())
 }
 
 internal class AnalysisReasoning(
@@ -130,6 +157,14 @@ internal class AnalysisReasoning(
     ) {
         private val bound = bindRepositoryAnalysisAttentionContext(frame, selected, context.files.mapTo(hashSetOf()) { it.path }, related)
         val evidenceByScope = bound.correlations.associate { it.scope.id to it.evidencePaths }
+
+        fun nextRelationshipStep(
+            relationships: List<RepositoryRelationship>,
+            context: CodingRepositoryContext,
+            pinnedRevision: String?,
+            analysisPaths: Set<String>,
+            limit: Int,
+        ) = relationshipStep(bound, relationships, context, pinnedRevision, analysisPaths, limit)
 
         fun reviewRelationships(
             relationships: List<RepositoryRelationship>,

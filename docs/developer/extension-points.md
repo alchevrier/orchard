@@ -54,6 +54,8 @@ The service must still reject invalid or semantically incomplete output. Prompt 
 
 The `:toolchain-policy` library packages the [built-in profiles](../../engineering/toolchain-policy/src/jvmMain/resources/default-policy-packs/toolchains-v1.json). `FileToolchainPolicyCatalog` also loads external packs under `~/.orchard/policy-packs/toolchains/`. The backend's `LocalCodingWorkspaceGateway` uses the catalog; the library never executes commands.
 
+Only the selected profile supplies policy commands. When a required method is missing and the investigation has pinned source anchors, Orchard can report up to three lower-ranked matching profiles for review. References identify the pack, version, profile, check kind and policy hash, not command text. They neither supplement the selected profile nor demonstrate that a tool works. A changed selection invalidates the lookup.
+
 A pack should define recognized repository/toolchain evidence and allowlisted verification behavior without enabling arbitrary shell execution. Preserve canonical path checks, working-directory containment, timeouts, and captured evidence hashes.
 
 Add tests with a temporary repository for detection, allowed commands, rejected commands, and deterministic output.

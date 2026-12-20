@@ -17,6 +17,8 @@ import com.orchard.backend.engineering.focusedContextExcerpt
 import com.orchard.backend.engineering.contextFileExcerpt
 import com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic
 import com.orchard.backend.reasoning.AnalysisReasoning
+import com.orchard.backend.reasoning.RelationshipReview
+import com.orchard.backend.reasoning.RelationshipStep
 import com.orchard.backend.reasoning.RepositoryAnalysisTaskContext
 import com.orchard.backend.reasoning.RepositoryForbiddenLiteralFact
 import com.orchard.backend.workspace.admittedOutcomeDesign
@@ -711,11 +713,11 @@ class RepositoryAnalysisService(
             return blockAttempt(run.runId, baseRevision, null, RepositoryAnalysisTickStatus.CONTEXT_UNAVAILABLE, diagnostic,
                 contextSelection = repositoryAnalysisContextSelection(failedContext, required, failedAllowance, emptySet()).copy(qualityReport = report))
         }
-        val collectedContext = runCatching {
+        val (collectedContext, pinnedContextRevision) = runCatching {
             if (correctionPaths == null && graphPaths != null) {
-                graphLocalAnalysisContext(workspacePath, baseRevision, graphPaths, query, selectors)
+                graphLocalAnalysisContext(workspacePath, baseRevision, graphPaths, query, selectors) to baseRevision
             } else if (correctionPaths == null) {
-                workspaceGateway.collectAnalysisContext(workspacePath, query, selectors)
+                workspaceGateway.collectAnalysisContext(workspacePath, query, selectors) to null
             } else {
                 workspaceGateway.collectPlanContext(
                     workspacePath,
@@ -723,7 +725,7 @@ class RepositoryAnalysisService(
                     correctionPaths,
                     query,
                     FOCUSED_CORRECTION_CONTEXT_BYTES,
-                )
+                ) to baseRevision
             }
         }.getOrElse {
             if (correctionPaths == null && graphPaths != null && graphTraceId != null) {
@@ -823,22 +825,24 @@ class RepositoryAnalysisService(
         val initialPaths = correctionPaths?.toSet() ?: boundedRepositoryAnalysisPaths(acceptedScope, selectors, context)
         val anchors = if (correctionPaths == null) initialPaths + attentionRoots else initialPaths
         val relationships = deriveRepositoryRelationships(baseRevision, bound.evidenceByScope, context, anchors, intelligenceGraph)
-        val relationshipPaths = relationships.endpointPaths()
-        val analysisPaths = initialPaths + relationshipPaths
-        val review = if (relationships.isEmpty()) null else {
-            if (analysisPaths.size > MAX_ANALYSIS_CONTEXT_PATHS || relationships.size > MAX_ANALYSIS_CONTEXT_PATHS) {
-                return unavailableContext("INVESTIGATE: narrow the scope of ${relationships.size} source references before analysis.", context)
+        val analysisPaths = initialPaths + relationships.endpointPaths()
+        val review = if (relationships.isEmpty()) null else when (val step = bound.nextRelationshipStep(
+            relationships, context, pinnedContextRevision, analysisPaths, MAX_ANALYSIS_CONTEXT_PATHS,
+        )) {
+            is RelationshipStep.Clarify -> return unavailableContext(step.diagnostic, context)
+            is RelationshipReview -> step
+            is RelationshipStep.Inspect -> {
+                val pinned = try {
+                    workspaceGateway.collectIntelligenceContext(workspacePath, step.revision, step.paths)
+                } catch (error: java.io.IOException) {
+                    return unavailableContext("Cannot read pinned relationship evidence: ${error.message}", context)
+                } catch (error: IllegalArgumentException) {
+                    return unavailableContext("Invalid pinned relationship evidence: ${error.message}", context)
+                } catch (error: IllegalStateException) {
+                    return unavailableContext("Pinned relationship evidence unavailable: ${error.message}", context)
+                }
+                bound.reviewRelationships(relationships, context, pinned)
             }
-            val pinned = try {
-                workspaceGateway.collectIntelligenceContext(workspacePath, baseRevision, relationshipPaths)
-            } catch (error: java.io.IOException) {
-                return unavailableContext("Cannot read pinned relationship evidence: ${error.message}", context)
-            } catch (error: IllegalArgumentException) {
-                return unavailableContext("Invalid pinned relationship evidence: ${error.message}", context)
-            } catch (error: IllegalStateException) {
-                return unavailableContext("Pinned relationship evidence unavailable: ${error.message}", context)
-            }
-            bound.reviewRelationships(relationships, context, pinned)
         }
         review?.diagnostic(baseRevision)?.let { return unavailableContext(it, context) }
         val designReference = admittedDesignOverride ?: run.context.acceptanceContract?.design

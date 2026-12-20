@@ -42,10 +42,12 @@ internal fun compileEnvironmentAttention(
     }
     val graph = AttentionDependencyGraph(operations.associate { it.order to it.dependsOnOrders.filter(access::containsKey) }, requirements)
     val evaluation = graph.evaluate(observations)
-    val missing = evaluation.nextObjective()?.requirement
-    val diagnostic = missing?.let {
-        val reason = access.getValue(it.order).blocker ?: "worker access is unobserved"
-        "INVESTIGATE: ${it.claim.capability} ${it.claim.scope} at $revision: $reason. Recheck the reserved worker environment."
+    val missing = evaluation.nextObjective()
+    val diagnostic = missing?.let { objective ->
+        val requirement = objective.requirement
+        val reason = access.getValue(requirement.order).blocker ?: "worker access is unobserved"
+        "INVESTIGATE: ${requirement.claim.capability} ${requirement.claim.scope} at $revision: $reason. " +
+            "Recheck the reserved worker environment. Affected operations: ${objective.suspendedOrders.joinToString()}."
     }
     val hash = if (missing == null && operations.isNotEmpty()) stagedPlanHash(Json.encodeToString(evaluation.project(access.keys))) else null
     val knowledge = if (hash == null) host else host.copy(

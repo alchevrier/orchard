@@ -11,6 +11,7 @@ import com.orchard.backend.analysis.ExecutionPlanOperation
 import com.orchard.backend.analysis.PLAN_OPERATION_CREATE
 import com.orchard.backend.analysis.PLAN_OPERATION_MODIFY
 import com.orchard.backend.attention.compileEnvironmentAttention
+import com.orchard.backend.attention.WorkerAccess
 import com.orchard.backend.workspace.compileScopePathEvidenceSelectors
 import java.nio.file.Files
 import java.nio.file.Path
@@ -49,6 +50,19 @@ class CodingWorkspaceGatewayTest {
         assertTrue(checkAt(changed).diagnostic.orEmpty().startsWith("OWNER_REVIEW"))
         assertTrue(checkAt(removed).diagnostic.orEmpty().startsWith("INVESTIGATE"))
         assertNotEquals(checkAt(base).fact.reference, checkAt(unrelated).fact.reference)
+    }
+
+    @Test
+    fun `worker access investigation explains the blocked dependency before an unrelated edit`() {
+        val operations = listOf("notes", "input", "output").mapIndexed { index, path ->
+            ExecutionPlanOperation(index + 1, PLAN_OPERATION_MODIFY, path, instruction = "Update.",
+                acceptanceCriteria = listOf("Preserve data."), dependsOnOrders = if (path == "output") listOf(2) else emptyList())
+        }
+        val environment = compileEnvironmentAttention("revision", operations) { WorkerAccess(null, "unobserved") }
+        val diagnostic = requireNotNull(environment.diagnostic)
+        assertTrue("input at revision" in diagnostic)
+        assertTrue("Affected operations: 2, 3." in diagnostic)
+        assertEquals(null, environment.knowledge.workerAccessHash)
     }
 
     @Test

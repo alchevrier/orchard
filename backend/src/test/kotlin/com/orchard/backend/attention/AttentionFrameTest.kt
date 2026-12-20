@@ -16,6 +16,8 @@ import com.orchard.backend.analysis.RepositoryIntelligenceNode
 import com.orchard.backend.analysis.RepositoryRelationship
 import com.orchard.backend.analysis.deriveRepositoryRelationships
 import com.orchard.backend.reasoning.RelationshipReview
+import com.orchard.backend.reasoning.RelationshipStep
+import com.orchard.backend.reasoning.relationshipStep
 import com.orchard.backend.analysis.WorkPackageCheck
 import com.orchard.backend.analysis.WorkPackageDesignAuthority
 import com.orchard.backend.analysis.WorkPackageEvidenceAuthority
@@ -157,6 +159,27 @@ class AttentionFrameTest {
         assertEquals(null, evaluate(changed.copy(files = listOf(source, format, output.copy(content = "wrong")))).assignment)
         assertTrue(deriveRepositoryRelationships(frame.repositoryRevision, evidence, context.copy(files = listOf(source.copy(content = "no links"), output, format)),
             setOf(source.path)).isEmpty())
+    }
+
+    @Test
+    fun `relationship reasoning reuses only complete pinned pairs and asks for scope before reading beyond limits`() {
+        val frame = analysisFrame()
+        val source = CodingContextFile("src/Main.kt", """read("docs/Contract.md")""")
+        val target = CodingContextFile("docs/Contract.md", "Keep the result stable")
+        val relationships = listOf(RepositoryRelationship("scope-1", source.path, target.path))
+        val paths = setOf(source.path, target.path)
+        fun decide(revision: String?, file: CodingContextFile = target, limit: Int = 2) =
+            relationshipStep(frame, relationships, CodingRepositoryContext(listOf(source, file), 0), revision, paths, limit)
+
+        val inspect = RelationshipStep.Inspect(frame.repositoryRevision, paths.toList())
+        assertEquals(inspect, decide(null))
+        assertEquals(inspect, decide("b".repeat(40)))
+        assertEquals(inspect, decide(frame.repositoryRevision, target.copy(content = "excerpt")))
+        assertTrue(decide(frame.repositoryRevision, limit = 1) is RelationshipStep.Clarify)
+        val reuse = decide(frame.repositoryRevision)
+        assertTrue(reuse is RelationshipReview)
+        assertEquals(relationships, reuse.assignment?.observations)
+        assertEquals(AttentionCondition.APPLICABLE, reuse.evaluation.nextObjective()?.requirement?.claim?.condition)
     }
 
     @Test
