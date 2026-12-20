@@ -1,28 +1,17 @@
 package com.orchard.backend.workspace
 
-import com.orchard.backend.agent.GradleCapabilityReceipt
 import com.orchard.backend.agent.JavaApiCheck
-import com.orchard.backend.agent.omissionMethodHash
-import com.orchard.backend.analysis.RepositoryExecutionPlan
-import com.orchard.backend.attention.AttentionClaim
-import com.orchard.backend.attention.AttentionCondition
-import com.orchard.backend.attention.AttentionDependencyGraph
-import com.orchard.backend.attention.AttentionEvaluation
-import com.orchard.backend.attention.AttentionEvidence
-import com.orchard.backend.attention.AttentionEvidenceKind
-import com.orchard.backend.attention.AttentionFact
-import com.orchard.backend.attention.AttentionRequirement
 import com.orchard.backend.attention.AttentionObjective
+import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.DependencyAction
 import com.orchard.backend.attention.OutcomeChallenge
-import com.orchard.backend.attention.outcomeEdges
-import com.orchard.backend.attention.CapabilityDecision
-import com.orchard.backend.attention.BuildCapabilities
-import com.orchard.backend.attention.DependencyTrial
-import com.orchard.backend.attention.INVOCATION_SUPPORTED
-import com.orchard.backend.attention.INVOCATION_WITHOUT_PROVIDER
 import com.orchard.backend.attention.PrerequisiteFinding
-
+import com.orchard.backend.engineering.DependencyObservation
+import com.orchard.backend.engineering.GradleCapabilityReceipt
+import com.orchard.backend.engineering.omissionMethodHash
+import com.orchard.backend.reasoning.PlanningReconciliation
+import com.orchard.backend.reasoning.evaluateJustifications
+import com.orchard.backend.reasoning.missingDependencyConfirmed
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -31,92 +20,6 @@ import kotlinx.serialization.json.Json
 internal const val MAX_GREENFIELD_FILES = 12
 internal const val MAX_COMPILE_PACKAGES = 12
 private val PACKAGE_NAME = Regex("""[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*""")
-
-internal fun DependencyJustification.requirements(
-    order: Int, mandatory: Boolean, receipt: GradleCapabilityReceipt,
-    capabilities: BuildCapabilities,
-    criteria: List<Int>, admitted: List<AcceptanceCriterion>, challenges: List<OutcomeChallenge>,
-): List<Pair<AttentionRequirement, AttentionEvidence?>> {
-    val subject = check.subject(prerequisite)
-    val baseline = capabilities.assessSource(check.path, INVOCATION_SUPPORTED, subject)
-    val control = capabilities.assessSource(check.path, INVOCATION_WITHOUT_PROVIDER, subject)
-    val source = baseline.observation?.source?.takeIf { it == control.observation?.source }
-    val trial = source?.let { DependencyTrial(baseline.decision, control.decision) }
-    fun edge(condition: AttentionCondition, decision: CapabilityDecision?): Pair<AttentionRequirement, AttentionEvidence?> {
-        val claim = AttentionClaim(prerequisite, condition, check.path, omissionMethodHash,
-            stagedPlanHash("${receipt.hash}:${Json.encodeToString(check)}"))
-        val requirement = AttentionRequirement(order, claim, mandatory, listOf(criterionIndex), purpose, lossIfOmitted)
-        val evidence = if (source == null || decision == null) null else
-            AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, source, decision))
-        return requirement to evidence
-    }
-    val implementation = edge(AttentionCondition.NECESSARY, null).first
-    val alternatives = challenges.outcomeEdges(implementation.copy(criterionIndexes = criteria), admitted)
-    if (alternatives.isNotEmpty() && trial == null) return alternatives
-    val applicable = edge(AttentionCondition.APPLICABLE, trial?.withDependency)
-    if (trial?.withDependency != CapabilityDecision.SUPPORTED) return listOf(applicable) + alternatives
-    // Removing a provider jar can also remove other packages. Only credit a direct type reference.
-    val referencesPackage = (check.parameters + check.owner + check.result).any { it.substringBeforeLast('.', "") == prerequisite }
-    val necessity = if (!referencesPackage && trial.necessity == CapabilityDecision.SUPPORTED)
-        CapabilityDecision.UNRESOLVED else trial.necessity
-    return listOf(applicable, edge(AttentionCondition.NECESSARY, necessity)) + alternatives
-}
-
-internal fun WorkDefinitionSubmission.capabilityCriteria(files: List<GreenfieldFileOperation>): List<Int> =
-    files.flatMap { it.criterionIndexes.ifEmpty { acceptanceCriteria.indices.toList() } }.distinct().sorted()
-
-internal fun WorkDefinitionSubmission.observationTransition(
-    challenge: OutcomeChallenge, intent: String, plan: RepositoryExecutionPlan?,
-    before: List<OutcomeChallenge>, after: List<OutcomeChallenge>,
-): com.orchard.backend.attention.AttentionTransition? {
-    val files = greenfieldDelivery?.files ?: return null
-    val capability = challenge.claim.capability
-    val mandatory = requiresPackage(capability) || intent.contains(capability, true)
-    val operations = plan?.content?.operations
-    val dependencies = operations?.associate { it.order to it.dependsOnOrders }
-        ?: files.indices.associate { it + 1 to emptyList<Int>() }
-    val orders = operations?.map { it.order to it.path } ?: files.mapIndexed { index, file -> index + 1 to file.path }
-    val consumers = files.filter { capability in it.compilePackages }
-    val criteria = capabilityCriteria(consumers)
-    if (criteria.none { acceptanceCriteria[it] == challenge.criterion }) return null
-    val scope = consumers.singleOrNull()?.path ?: "paths:${stagedPlanHash(Json.encodeToString(consumers.map { it.path }))}"
-    val requirements = consumers.map { file ->
-        val order = orders.singleOrNull { it.second == file.path }?.first ?: return null
-        val reason = file.justifications.singleOrNull { it.prerequisite == capability } ?: return null
-        AttentionRequirement(order, challenge.claim.copy(scope = scope), mandatory, criteria,
-            reason.purpose, reason.lossIfOmitted)
-    }
-    fun evaluate(related: List<OutcomeChallenge>): AttentionEvaluation {
-        val edges = requirements.flatMap { related.outcomeEdges(it, acceptanceCriteria) }
-        return AttentionDependencyGraph(dependencies, edges.map { it.first }).evaluate(edges.mapNotNull { it.second })
-    }
-    return evaluate(after).transitionFrom(evaluate(before))
-}
-
-private fun evaluateJustifications(
-    files: List<GreenfieldFileOperation>, definition: WorkDefinitionSubmission, intent: String,
-    receipt: GradleCapabilityReceipt, observations: List<DependencyObservation>,
-    challenges: List<OutcomeChallenge>,
-): AttentionEvaluation {
-    val capabilities = receipt.capabilitiesFor(observations)
-    val edges = files.flatMapIndexed { index, file ->
-        file.justifications.flatMap { reason ->
-            reason.requirements(index + 1, definition.requiresPackage(reason.prerequisite) ||
-                intent.contains(reason.prerequisite, true), receipt, capabilities,
-                definition.capabilityCriteria(files.filter { reason.prerequisite in it.compilePackages }),
-                definition.acceptanceCriteria, challenges)
-        }
-    }
-    return AttentionDependencyGraph(files.indices.associate { it + 1 to emptyList<Int>() }, edges.map { it.first })
-        .evaluate(edges.mapNotNull { it.second })
-}
-
-private fun CompileSuccessor.missingDependencyConfirmed(capabilities: BuildCapabilities): Boolean {
-    val prerequisite = missingPackage ?: return false
-    return affectedPaths.isNotEmpty() && affectedPaths.all {
-        capabilities.dependency(it, prerequisite).decision == CapabilityDecision.CONTRADICTED
-    }
-}
 
 internal const val GRADLE_SETTINGS_PATH = "settings.gradle.kts"
 internal const val GRADLE_ROOT_BUILD_PATH = "build.gradle.kts"
@@ -231,7 +134,7 @@ internal data class GreenfieldPlanningContext(
             prior.outputHash.isNullOrBlank() || prior.inputTokens !in 1 until prior.profile.inputBudgetTokens ||
             prior.outputTokens !in 1 until prior.profile.outputBudgetTokens)) return null
         return stagedPlanHash("${Json.encodeToString(link)}:" +
-            "${prior?.executionId}:${prior?.outputHash}:${com.orchard.backend.agent.apiMethodHash}")
+            "${prior?.executionId}:${prior?.outputHash}:${com.orchard.backend.engineering.apiMethodHash}")
     }
 
     fun correctionBasis(history: List<ModelExecutionObservation>): ModelExecutionObservation? {
@@ -437,11 +340,6 @@ internal data class GreenfieldPlanningContext(
     private fun GreenfieldFileOperation.criteria(): List<Int> =
         criterionIndexes.ifEmpty { definition.acceptanceCriteria.indices.toList() }
 }
-
-internal fun WorkDefinitionSubmission.requiresPackage(name: String): Boolean =
-    (listOf(requestedOutcome, requiredBehavior, regressionCriterion) + constraints + scope +
-        acceptanceCriteria.flatMap { listOf(it.description, it.verification) })
-        .any { it.contains(name, ignoreCase = true) }
 
 internal val GREENFIELD_SCAFFOLD_EDITABLE = setOf("README.md", "build.gradle.kts", "settings.gradle.kts", "Cargo.toml", "package.json")
 

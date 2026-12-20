@@ -1,5 +1,6 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.engineering.GradlePlanningFacts
 import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.AttentionObjective
 import com.orchard.backend.attention.AttentionTransition
@@ -208,7 +209,7 @@ class DefinitionIntelligenceService(
         }?.let { planning ->
             val build = workspace.rootInspectionBuild(planning.genesis.projectId, planning.basis) ?: return@let planning
             try {
-                planning.copy(inspection = workspace.inspectGradle(build, LocalCodingWorkspaceGateway()))
+                planning.copy(inspection = LocalCodingWorkspaceGateway().inspectGradle(workspace, build))
             } catch (error: IllegalArgumentException) {
                 return result(ProposalGenerationStatus.INVALID_OUTPUT, "Gradle planning evidence unavailable: ${error.message}")
             } catch (error: java.io.IOException) {
@@ -427,7 +428,7 @@ class DefinitionIntelligenceService(
                 ?: return result(ProposalGenerationStatus.STORAGE_UNAVAILABLE)
             if (candidates == null) return result(ProposalGenerationStatus.INVALID_OUTPUT, "No valid bounded API checks proposed.")
             val evidence = try {
-                workspace.reconcilePlanning(link, discovery, observation, candidates, LocalCodingWorkspaceGateway())
+                LocalCodingWorkspaceGateway().reconcilePlanning(workspace, link, discovery, observation, candidates)
             } catch (error: IllegalArgumentException) {
                 return result(ProposalGenerationStatus.INVALID_OUTPUT, "API inspection unavailable: ${error.message}")
             } catch (error: java.io.IOException) {
@@ -459,7 +460,7 @@ class DefinitionIntelligenceService(
                     val diagnostic = greenfield.diagnostic(requireNotNull(definition.greenfieldDelivery),
                         verify = { reasons ->
                             inspectingDependencies = true
-                            workspace.challengeDependencies(greenfield, reasons, LocalCodingWorkspaceGateway())
+                            LocalCodingWorkspaceGateway().challengeDependencies(workspace, greenfield, reasons)
                                 .also { inspectingDependencies = false }
                         },
                         onObjective = { objective = it },

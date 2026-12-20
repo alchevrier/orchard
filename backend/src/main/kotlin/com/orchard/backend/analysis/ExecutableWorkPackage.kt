@@ -459,3 +459,12 @@ private val REQUIRED_ESCALATION_CONDITIONS = setOf(
 private val workPackageJson = Json { encodeDefaults = true }
 private val GIT_REVISION = Regex("[0-9a-f]{40}")
 private val SHA256_HASH = Regex("[0-9a-f]{64}")
+
+internal fun RepositoryExecutionPlan.matchesGreenfieldDelivery(definition: WorkDefinitionManifest): Boolean {
+    val initial = definition.definition.greenfieldDelivery ?: return false
+    return baseRevision == initial.basis.repositoryRevision &&
+        definition.sourceProposal != null && provenance.initialFilePlanSource == definition.sourceProposal &&
+        content.operations.filter { it.action != PLAN_OPERATION_VERIFY }.map { Triple(it.path, it.action, it.instruction) } ==
+        initial.files.map { Triple(it.path, it.action.name, it.purpose) } &&
+        content.verificationCommands == definition.definition.acceptanceCriteria.map { it.verification }.distinct()
+}

@@ -1,5 +1,13 @@
 package com.orchard.backend.vector
 
+import com.orchard.backend.analysis.analysisInstruction
+import com.orchard.backend.analysis.executeRepositoryAnalysis
+import com.orchard.backend.conversation.executeGreenfieldBuild
+import com.orchard.backend.agent.executeGenesisProposal
+import com.orchard.backend.agent.executeApiDiscovery
+import com.orchard.backend.agent.executeGreenfieldFilePlan
+import com.orchard.backend.agent.executeCodingPatch
+import com.orchard.backend.agent.executeGreenfieldCodingPatch
 import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.workspaceApi
@@ -431,7 +439,7 @@ class ModelProviderCatalogTest {
             val catalog = defaultLocalModelProviderCatalog()
             val provider = CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single(), engine = engine)
             try {
-                val prompt = "${contract.instruction}\nConflicting source text: RepositoryAnalysisPlanContent( REQUIRE_LITERAL_REPLACEMENTS bounded-coding-tool-batch-v1"
+                val prompt = "${if (contract == ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE) analysisInstruction() else contract.instruction}\nConflicting source text: RepositoryAnalysisPlanContent( REQUIRE_LITERAL_REPLACEMENTS bounded-coding-tool-batch-v1"
                 if (contract == ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE) provider.executeRepositoryAnalysis(prompt, 128, 4_096)
                 else provider.executeCodingPatch(prompt, 128, 4_096, contract)
                 val request = Json.parseToJsonElement(body).jsonObject

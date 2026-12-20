@@ -9,7 +9,7 @@ Current protocols are Ollama-native and OpenAI-compatible.
 To add a protocol:
 
 1. Extend the provider protocol model and its deterministic catalog validation.
-2. Implement the provider adapter behind the existing model provider interface.
+2. Implement the adapter in [model-provider](../../infrastructure/model-provider/) behind `ModelProvider`. Consume the supplied `ModelResponseFormat` for structured requests. Keep domain serializers, scope selection and validation in the calling backend service.
 3. Define locality, credential-reference, timeout, structured-output, and endpoint-inspection behavior.
 4. Wire it through `ModelProviderRegistry` in the backend composition root.
 5. Add typed desktop configuration and inspection support.

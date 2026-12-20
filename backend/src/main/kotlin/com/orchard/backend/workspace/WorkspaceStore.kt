@@ -1,21 +1,20 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.api.DocumentIntent
-import com.orchard.backend.analysis.RepositoryExecutionPlan
-import com.orchard.backend.agent.CodingWorkspaceGateway
-import com.orchard.backend.agent.GradleCapabilityReceipt
-import com.orchard.backend.agent.inspectRootGradle
-import com.orchard.backend.agent.supportsRootInspection
-import com.orchard.backend.attention.ProjectCompletionAuthorityService
-import com.orchard.backend.attention.PurposeReview
-import com.orchard.backend.attention.OutcomeChallenge
 import com.orchard.backend.attention.DependencyAction
+import com.orchard.backend.attention.OutcomeChallenge
+import com.orchard.backend.attention.ProjectCompletionContract
+import com.orchard.backend.attention.PurposeClaimAcceptance
+import com.orchard.backend.attention.PurposeObservation
+import com.orchard.backend.attention.PurposeReview
+import com.orchard.backend.engineering.GradleCapabilityReceipt
 import java.io.IOException
 import java.nio.file.FileSystems
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -231,6 +230,24 @@ data class DesignGovernanceResult(
     val decision: DesignAdmissionDecision? = null,
 )
 
+interface DeliveryCompletionAuthority {
+    fun contract(hash: String): ProjectCompletionContract
+    fun ensureDeliveryContract(
+        genesis: ProjectGenesisRevision, manifest: WorkDefinitionManifest, design: AcceptanceContract?,
+    ): ProjectCompletionContract
+    fun observeDelivery(
+        run: WorkflowRun, intent: String, plan: RepositoryExecutionPlan?, evidence: EvidenceRecord, prior: List<WorkflowEvent>,
+    ): List<PurposeObservation>
+    fun review(
+        runId: Long, review: PurposeReview, records: List<WorkflowEvent>,
+        definition: WorkDefinitionSubmission, intent: String, plan: RepositoryExecutionPlan?,
+    ): PurposeClaimAcceptance
+    fun reviewsFor(runId: Long): List<PurposeClaimAcceptance>
+    fun dependencyChallenges(
+        projectId: Int, genesisHash: String, revision: String, evidence: List<WorkflowEvent>,
+    ): List<OutcomeChallenge>
+}
+
 class WorkspaceStore(
     private val repository: WorkspaceRepository = TransientWorkspaceRepository,
     private val repositoryBindings: RepositoryBindingStore = TransientRepositoryBindingStore,
@@ -248,7 +265,7 @@ class WorkspaceStore(
     private val projectArchiveStore: ProjectArchiveStore = TransientProjectArchiveStore(),
     private val requireRepositoryCoordinateAdmission: Boolean = false,
     private val greenfieldBuildReceipts: GreenfieldBuildReceiptStore? = null,
-    private val completionAuthority: ProjectCompletionAuthorityService? = null,
+    private val completionAuthority: DeliveryCompletionAuthority? = null,
 ) {
     private val entities = mutableListOf<WorkspaceEntity>()
     private var nextEntityId = 1
@@ -895,6 +912,15 @@ class WorkspaceStore(
     internal fun verifiedGreenfieldBuildWorkspace(receipt: GreenfieldBuildReceipt): String? =
         (repositoryBindings as? FileRepositoryBindingStore)?.verifiedGreenfieldBuildWorkspace(receipt.commandId, receipt.candidateRevision)
 
+    internal fun inspectionCheckoutCurrent(build: GreenfieldBuildReceipt, checkout: String): Boolean {
+        val head = repositoryBindings.resolveHead(build.projectId)
+        return head?.clean == true && head.commitHash == build.candidateRevision &&
+            verifiedGreenfieldBuildWorkspace(build) == checkout
+    }
+
+    internal val inspectionStore: FileGreenfieldBuildReceiptStore
+        get() = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
+
     internal val requiresGreenfieldBuild: Boolean get() = greenfieldBuildReceipts != null
 
     internal fun rootInspectionBuild(projectId: Int, basis: GreenfieldDeliveryBasis): GreenfieldBuildReceipt? =
@@ -911,30 +937,7 @@ class WorkspaceStore(
     internal fun admittedProductIntent(projectId: Int, basis: GreenfieldDeliveryBasis): String? =
         currentProjectGenesis(projectId)?.takeIf { it.admitted && it.hash == basis.genesisHash }?.productIntent
 
-    internal fun inspectGradle(build: GreenfieldBuildReceipt, gateway: CodingWorkspaceGateway): GradleCapabilityReceipt {
-        val store = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
-        return probeGradle(build, gateway, store)
-    }
-
-    private fun probeGradle(
-        build: GreenfieldBuildReceipt, gateway: CodingWorkspaceGateway, store: FileGreenfieldBuildReceiptStore,
-        checks: List<com.orchard.backend.agent.JavaApiCheck> = emptyList(),
-        omit: List<String> = emptyList(),
-        reportControls: (List<com.orchard.backend.attention.CapabilityDecision>) -> Unit = {},
-        reportChecks: (List<com.orchard.backend.attention.CapabilityDecision>) -> Unit = {},
-    ): com.orchard.backend.agent.GradleCapabilityReceipt {
-        val checkout = requireNotNull(verifiedGreenfieldBuildWorkspace(build)) { "The verified scaffold checkout is unavailable." }
-        fun current(): Boolean {
-            val head = repositoryBindings.resolveHead(build.projectId)
-            return head?.clean == true && head.commitHash == build.candidateRevision &&
-                verifiedGreenfieldBuildWorkspace(build) == checkout
-        }
-        require(current()) { "The promoted scaffold changed before inspection." }
-        return if (checks.isNotEmpty()) gateway.inspectRootGradle(checkout, build, ::current, checks, reportChecks, omit, reportControls)
-        else store.inspect(build.hash) { gateway.inspectRootGradle(checkout, build, ::current) }
-    }
-
-    internal fun dependencyTrials(receipt: com.orchard.backend.agent.GradleCapabilityReceipt?) =
+    internal fun dependencyTrials(receipt: GradleCapabilityReceipt?) =
         (greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)?.trials(receipt).orEmpty()
 
     @Synchronized
@@ -944,51 +947,6 @@ class WorkspaceStore(
         val evidence = workflowEvents.filter { it.runId in runs && it.evidence?.revision == basis.repositoryRevision }
         if (evidence.isEmpty()) return emptyList()
         return authority.dependencyChallenges(projectId, basis.genesisHash, basis.repositoryRevision, evidence)
-    }
-
-    internal fun challengeDependencies(
-        context: GreenfieldPlanningContext,
-        reasons: List<DependencyJustification>,
-        gateway: CodingWorkspaceGateway,
-    ): List<DependencyObservation> {
-        val store = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
-        val build = requireNotNull(rootInspectionBuild(context.genesis.projectId, context.basis))
-        val receipt = requireNotNull(context.inspection)
-        require(store.inspection(build.hash)?.hash == receipt.hash) { "Dependency inspection is stale." }
-        return store.challenge(receipt, reasons) { batch ->
-            var normal = emptyList<com.orchard.backend.attention.CapabilityDecision>()
-            var controls = emptyList<com.orchard.backend.attention.CapabilityDecision>()
-            val probe = probeGradle(build, gateway, store, batch.map { it.check }, batch.map { it.prerequisite },
-                reportControls = { controls = it }, reportChecks = { normal = it })
-            require(probe.observed == receipt.observed && probe.runtime == receipt.runtime) {
-                "The resolved environment changed during the dependency challenge."
-            }
-            batch.mapIndexed { index, reason ->
-                DependencyObservation(receipt.hash, probe.methodHash, reason.prerequisite, reason.check,
-                    probe.outputHash, probe.observedAt, com.orchard.backend.attention.DependencyTrial(normal[index], controls[index]))
-            }
-        }
-    }
-
-    internal fun reconcilePlanning(
-        link: CompileSuccessor, basis: String, execution: ModelExecutionObservation,
-        checks: List<com.orchard.backend.agent.JavaApiCheck>, gateway: CodingWorkspaceGateway,
-    ): PlanningReconciliation {
-        val history = compilePlanningHistory(link)
-        require(history.lastOrNull() == execution && execution.schemaValid)
-        val context = requireNotNull(compileSuccessorContext(execution.workItemId, link))
-        val build = requireNotNull(rootInspectionBuild(context.genesis.projectId, context.basis))
-        require(context.discoveryBasis(history.dropLast(1)) == basis && context.reconciliation == null)
-        require(checks.size in 1..3 && checks.all { it.validFor(link.affectedPaths) })
-        val store = requireNotNull(greenfieldBuildReceipts as? FileGreenfieldBuildReceiptStore)
-        store.reconcile(execution.executionId) {
-            var outcomes = emptyList<com.orchard.backend.attention.CapabilityDecision>()
-            val probe = probeGradle(build, gateway, store, checks) { outcomes = it }
-            val selected = checks.getOrNull(outcomes.indexOf(com.orchard.backend.attention.CapabilityDecision.SUPPORTED))
-            PlanningReconciliation(basis, execution.executionId, link.inspectionHash, selected?.owner ?: "UNRESOLVED",
-                probe, checks, outcomes).evaluated(context)
-        }
-        return requireNotNull(store.reconciliation(execution.executionId))
     }
 
     private fun greenfieldScaffoldBasis(workItemId: Int, priorHash: String? = null): GreenfieldBuildBasis? {
@@ -2124,10 +2082,8 @@ class WorkspaceStore(
                 "The verification plan does not belong to the current run."
             }
             val intent = admittedProductIntent(run.context.projectId, basis)
-            if (intent == null) emptyList() else completionAuthority.observe(
-                run.context.projectId, basis.genesisHash, runId, evidence, eventsFor(runId), plan?.hash,
-                run.context.purposeContractHash,
-            ) { trigger, before, after -> definition.observationTransition(trigger, intent, plan, before, after) }
+            if (intent == null) emptyList() else
+                completionAuthority.observeDelivery(run, intent, plan, evidence, eventsFor(runId))
         } else emptyList()
         val event = WorkflowEvent(nextEventId, runId, evidence, decision = decision, producedEpisode = episode,
             purposeObservations = observations)
@@ -2168,9 +2124,7 @@ class WorkspaceStore(
         ) return workflowMutationFailure(WorkflowMutationStatus.INVALID_RECORD,
             "Purpose review requires current project, plan, revision and observed claim authority.")
         try {
-            completionAuthority.review(runId, review, records) { trigger, before, after ->
-                definition.observationTransition(trigger, intent, plan, before, after)
-            }
+            completionAuthority.review(runId, review, records, definition, intent, plan)
         } catch (error: IllegalArgumentException) {
             return workflowMutationFailure(WorkflowMutationStatus.INVALID_RECORD, error.message.orEmpty())
         } catch (error: IOException) {
@@ -2510,9 +2464,10 @@ class WorkspaceStore(
             }
             run.context.purposeContractHash?.let { hash ->
                 val contract = requireNotNull(completionAuthority).contract(hash)
-                val delivery = requireNotNull(run.workDefinition?.definition?.greenfieldDelivery)
+                val manifest = requireNotNull(run.workDefinition)
+                val delivery = requireNotNull(manifest.definition.greenfieldDelivery)
                 require(contract.projectId == project.id && contract.genesisHash == delivery.basis.genesisHash &&
-                    contract.deliveryBasis == stagedPlanHash("${run.workDefinition.hash}:${run.context.acceptanceContract?.hash.orEmpty()}")) {
+                    contract.deliveryBasis == stagedPlanHash("${manifest.hash}:${run.context.acceptanceContract?.hash.orEmpty()}")) {
                     "Workflow run ${run.runId} references a different purpose or delivery contract."
                 }
             }
@@ -3701,7 +3656,7 @@ class WorkspaceStore(
             purposeObservations = events.flatMap { it.purposeObservations },
             purposeContract = run.context.purposeContractHash?.let { completionAuthority?.contract(it) },
             purposeReviews = if (events.none { it.purposeObservations.isNotEmpty() }) emptyList() else
-                completionAuthority?.events().orEmpty().mapNotNull { it.acceptance }.filter { it.runId == run.runId },
+                completionAuthority?.reviewsFor(run.runId).orEmpty(),
         )
     }
 

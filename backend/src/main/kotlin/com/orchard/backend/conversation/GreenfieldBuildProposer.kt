@@ -4,6 +4,7 @@ import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
+import com.orchard.backend.vector.MAX_GREENFIELD_BUILD_FILES
 import com.orchard.backend.vector.ModelProfileResolver
 import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.accountModelInput

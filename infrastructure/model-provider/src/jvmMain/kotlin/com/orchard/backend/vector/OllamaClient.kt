@@ -1,6 +1,5 @@
 package com.orchard.backend.vector
 
-import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.resource.ModelResourceDemand
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -17,10 +16,23 @@ import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import io.ktor.utils.io.readUTF8Line
+
+data class ModelResponseFormat(
+    val versionedId: String,
+    val schema: JsonObject?,
+    val allowPlainRetry: Boolean,
+    val finalChannel: Boolean = false,
+    val lowReasoning: Boolean = false,
+) {
+    companion object {
+        val JSON = ModelResponseFormat("json-object-v1", null, allowPlainRetry = true)
+    }
+}
 
 interface ModelProvider : AutoCloseable {
     suspend fun triage(prompt: String): String
@@ -40,54 +52,15 @@ interface ModelProvider : AutoCloseable {
     }
     suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens)
-    suspend fun executeApiDiscovery(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
-
-    suspend fun executeGreenfieldFilePlan(
-        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, compilePackages: List<String>?,
-    ): ModelGeneration = executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens)
-
-    suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeGreenfieldBuild(
-        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean = false,
-        availableChecks: Set<GreenfieldBuildCheck> = emptySet(), requiredCheck: GreenfieldBuildCheck? = null, lineCorrection: Boolean = false,
-    ): ModelGeneration = executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
+    suspend fun executeStructured(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+    ): ModelGeneration =
         executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
     suspend fun executeCircuitSynthesis(
         prompt: String,
         maxOutputTokens: Int,
         contextWindowTokens: Int,
     ): ModelGeneration = executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeRepositoryAnalysis(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-    ): ModelGeneration = executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeRepositoryAnalysis(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-        outputDomain: RepositoryAnalysisOutputDomain,
-    ): ModelGeneration = executeRepositoryAnalysis(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeCodingPatch(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-    ): ModelGeneration = executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeCodingPatch(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-        contract: ModelOutputContract,
-    ): ModelGeneration = executeCodingPatch(prompt, maxOutputTokens, contextWindowTokens)
-    suspend fun executeGreenfieldCodingPatch(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-        requiredPaths: Set<String>,
-    ): ModelGeneration = executeCodingPatch(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH)
     suspend fun executeConversation(
         prompt: String,
         maxOutputTokens: Int,
@@ -135,18 +108,6 @@ class OllamaClient(
     ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens)
 
     override suspend fun executeCircuitSynthesis(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeRepositoryAnalysis(
-        prompt: String,
-        maxOutputTokens: Int,
-        contextWindowTokens: Int,
-    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeCodingPatch(
         prompt: String,
         maxOutputTokens: Int,
         contextWindowTokens: Int,

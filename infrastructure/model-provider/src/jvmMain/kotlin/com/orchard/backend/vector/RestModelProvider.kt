@@ -1,6 +1,5 @@
 package com.orchard.backend.vector
 
-import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.resource.ModelResourceDemand
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
@@ -26,10 +25,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import kotlinx.coroutines.currentCoroutineContext
 import java.net.HttpURLConnection
 import java.net.URI
@@ -155,43 +150,12 @@ class CatalogModelProvider(
     override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens)
 
-    override suspend fun executeApiDiscovery(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, nativeSchema = apiDiscoverySchema())
-
-    override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_FILE_PLAN)
-
-    override suspend fun executeGreenfieldFilePlan(
-        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, compilePackages: List<String>?,
-    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_FILE_PLAN,
-        nativeSchema = ModelOutputContract.GREENFIELD_FILE_PLAN.filePlanSchema(compilePackages))
-
-    override suspend fun executeGreenfieldBuild(
-        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
-        availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
-    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_BUILD,
-        nativeSchema = ModelOutputContract.GREENFIELD_BUILD.greenfieldBuildSchema(allowedPaths, repair, availableChecks, requiredCheck, lineCorrection))
-
-    override suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GENESIS_PROPOSAL, genesisOutputDomain = outputDomain)
+    override suspend fun executeStructured(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+    ): ModelGeneration = generate(prompt, maxOutputTokens, contextWindowTokens, format)
 
     override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         generate(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeRepositoryAnalysis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE)
-
-    override suspend fun executeRepositoryAnalysis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: RepositoryAnalysisOutputDomain): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE, outputDomain)
-
-    override suspend fun executeCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, contract: ModelOutputContract): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, contract)
-
-    override suspend fun executeGreenfieldCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>): ModelGeneration =
-        generate(prompt, maxOutputTokens, contextWindowTokens, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH, requiredCodingPaths = requiredPaths)
 
     override fun modelIdentity(): String = binding.model
 
@@ -209,14 +173,8 @@ class CatalogModelProvider(
         modelDigest = binding.modelDigest,
     )
 
-    private fun generationBindingProfile(contract: ModelOutputContract, domain: GenesisProposalOutputDomain?): ModelBindingProfile {
-        val profile = bindingProfile()
-        return if (contract in GREENFIELD_FINAL_CONTRACTS ||
-            contract == ModelOutputContract.GENESIS_PROPOSAL &&
-            domain?.outputMode?.usesFinalChannel == true) {
-            profile.withGptOssFinalChannel()
-        } else profile
-    }
+    private fun generationBindingProfile(format: ModelResponseFormat): ModelBindingProfile =
+        if (format.finalChannel) bindingProfile().withGptOssFinalChannel() else bindingProfile()
 
     private fun effectiveInputConfiguration(): Map<String, String> {
         if (endpoint.protocol != PROVIDER_PROTOCOL_OLLAMA_NATIVE || binding.model !in setOf("gpt-oss:120b", "gpt-oss:20b")) return binding.configuration
@@ -264,27 +222,29 @@ class CatalogModelProvider(
         ModelEndpointInspection(endpoint.endpointId, false, diagnostic = error.message.orEmpty().take(512))
     }
 
-    private suspend fun generate(prompt: String, maxOutputTokens: Int?, contextWindowTokens: Int, contract: ModelOutputContract = ModelOutputContract.JSON_OBJECT, outputDomain: RepositoryAnalysisOutputDomain? = null, genesisOutputDomain: GenesisProposalOutputDomain? = null, requiredCodingPaths: Set<String>? = null, nativeSchema: JsonObject? = null): ModelGeneration {
+    private suspend fun generate(
+        prompt: String, maxOutputTokens: Int?, contextWindowTokens: Int,
+        format: ModelResponseFormat = ModelResponseFormat.JSON,
+    ): ModelGeneration {
         require(contextWindowTokens <= binding.contextWindowTokens) { "Requested context exceeds binding capacity" }
         if (endpoint.protocol == PROVIDER_PROTOCOL_OLLAMA_NATIVE) {
-            val structured = generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = true, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain, requiredCodingPaths = requiredCodingPaths, nativeSchema = nativeSchema)
-            val completed = if (nativeSchema == null && contract != ModelOutputContract.GENESIS_PROPOSAL && contract !in GREENFIELD_FINAL_CONTRACTS &&
-                (structured.done != true || !isJsonObject(structured.response))) {
-                generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = false, contract = contract, outputDomain = outputDomain, genesisOutputDomain = genesisOutputDomain)
+            val structured = generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = true, format = format)
+            val completed = if (format.allowPlainRetry && (structured.done != true || !isJsonObject(structured.response))) {
+                generateOllama(prompt, maxOutputTokens, contextWindowTokens, structured = false, format = format)
             } else {
                 structured
             }
             check(completed.response.isNotBlank() && completed.done == true) {
-                "Provider ${endpoint.endpointId} did not complete ${contract.versionedId} generation " +
+                "Provider ${endpoint.endpointId} did not complete ${format.versionedId} generation " +
                     "(structuredDone=${structured.done}, completedDone=${completed.done})"
             }
             return ModelGeneration(
                 completed.response,
-                completed.promptEvalCount ?: accountModelInput(prompt, generationBindingProfile(contract, genesisOutputDomain)).totalTokens,
+                completed.promptEvalCount ?: accountModelInput(prompt, generationBindingProfile(format)).totalTokens,
                 completed.evalCount ?: accountModelOutput(completed.response, bindingProfile()).totalTokens,
             )
         }
-        val trace = currentCoroutineContext()[ModelBoundaryTrace]
+        val trace = currentCoroutineContext()[ModelTraceSink]
         val requestId = UUID.randomUUID().toString()
         val traceDetails = mapOf(
             "requestId" to requestId, "endpointId" to endpoint.endpointId, "bindingId" to binding.bindingId,
@@ -326,19 +286,15 @@ class CatalogModelProvider(
         maxOutputTokens: Int?,
         contextWindowTokens: Int,
         structured: Boolean,
-        contract: ModelOutputContract,
-        outputDomain: RepositoryAnalysisOutputDomain?,
-        genesisOutputDomain: GenesisProposalOutputDomain?,
-        requiredCodingPaths: Set<String>? = null,
-        nativeSchema: JsonObject? = null,
+        format: ModelResponseFormat,
     ): OllamaCatalogResponse {
         val startedAt = nanoTime()
-        val generationProfile = generationBindingProfile(contract, genesisOutputDomain)
+        val generationProfile = generationBindingProfile(format)
         val formattedInput = formatModelInput(prompt, generationProfile)
         val wirePrompt = formattedInput?.prompt ?: prompt
         val promptHash = providerPromptHash(wirePrompt)
         val promptTokens = accountModelInput(prompt, generationProfile).totalTokens
-        val think = ollamaThinkControl(structured, contract)
+        val think = ollamaThinkControl(structured, format)
         val options = OllamaCatalogOptions(
             temperature = binding.configuration["temperature"]?.toDoubleOrNull() ?: 0.0,
             seed = binding.configuration["seed"]?.toIntOrNull() ?: 42,
@@ -346,15 +302,15 @@ class CatalogModelProvider(
             numContext = contextWindowTokens,
             numThread = binding.cpuUnits,
         )
-        val trace = currentCoroutineContext()[ModelBoundaryTrace]
+        val trace = currentCoroutineContext()[ModelTraceSink]
         val traceDetails = mapOf(
             "requestId" to UUID.randomUUID().toString(), "endpointId" to endpoint.endpointId,
             "bindingId" to binding.bindingId, "protocol" to endpoint.protocol,
-            "structured" to structured.toString(), "contract" to contract.versionedId,
+            "structured" to structured.toString(), "contract" to format.versionedId,
             "logicalPromptHash" to providerPromptHash(prompt), "wirePromptHash" to promptHash,
         )
         val requestBody = if (structured) json.encodeToString(OllamaCatalogRequest(
-            binding.model, wirePrompt, format = nativeSchema ?: ollamaResponseFormat(contract, outputDomain, genesisOutputDomain, requiredCodingPaths),
+            binding.model, wirePrompt, format = format.schema ?: JsonPrimitive("json"),
             think = think, options = options, raw = formattedInput != null,
         )) else json.encodeToString(OllamaCatalogPlainRequest(
             binding.model, wirePrompt, think = think, options = options, raw = formattedInput != null,
@@ -543,9 +499,9 @@ class CatalogModelProvider(
     private fun isJsonObject(value: String): Boolean = runCatching { json.parseToJsonElement(value) is JsonObject }
         .getOrDefault(false)
 
-    private fun ollamaThinkControl(structured: Boolean, contract: ModelOutputContract): JsonPrimitive = if (
+    private fun ollamaThinkControl(structured: Boolean, format: ModelResponseFormat): JsonPrimitive = if (
         binding.model.substringBefore(':').equals("gpt-oss", ignoreCase = true) &&
-        (!structured || contract == ModelOutputContract.GENESIS_PROPOSAL || contract in GREENFIELD_FINAL_CONTRACTS)
+        (!structured || format.lowReasoning)
     ) {
         JsonPrimitive("low")
     } else {
@@ -574,9 +530,6 @@ class CatalogModelProvider(
         const val ARCHITECT_CONTEXT = 8_192
         const val MAX_DISCOVERY_BYTES = 512 * 1024
         const val KV_CACHE_BYTES_PER_TOKEN = 393_216L
-        val GREENFIELD_FINAL_CONTRACTS = setOf(
-            ModelOutputContract.GREENFIELD_BUILD, ModelOutputContract.GREENFIELD_FILE_PLAN, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH,
-        )
         val OPENAI_TERMINAL_FINISH_REASONS = setOf("stop")
         val OLLAMA_RESIDENCY_WINDOW_NANOS = Duration.ofMinutes(4).toNanos()
         val OLLAMA_RESIDENCY_PROBE_WINDOW_NANOS = Duration.ofSeconds(5).toNanos()
@@ -655,43 +608,12 @@ class ModelProviderRegistry(
     override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         primary().executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
 
-    override suspend fun executeApiDiscovery(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        primary().executeApiDiscovery(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        primary().executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeGreenfieldFilePlan(
-        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, compilePackages: List<String>?,
-    ): ModelGeneration = primary().executeGreenfieldFilePlan(prompt, maxOutputTokens, contextWindowTokens, compilePackages)
-
-    override suspend fun executeGreenfieldBuild(
-        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
-        availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
-    ): ModelGeneration = primary().executeGreenfieldBuild(
-        prompt, maxOutputTokens, contextWindowTokens, allowedPaths, repair, availableChecks, requiredCheck, lineCorrection,
-    )
-
-    override suspend fun executeGenesisProposal(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain): ModelGeneration =
-        primary().executeGenesisProposal(prompt, maxOutputTokens, contextWindowTokens, outputDomain)
+    override suspend fun executeStructured(
+        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+    ): ModelGeneration = primary().executeStructured(prompt, maxOutputTokens, contextWindowTokens, format)
 
     override suspend fun executeCircuitSynthesis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
         primary().executeCircuitSynthesis(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeRepositoryAnalysis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        primary().executeRepositoryAnalysis(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeRepositoryAnalysis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: RepositoryAnalysisOutputDomain): ModelGeneration =
-        primary().executeRepositoryAnalysis(prompt, maxOutputTokens, contextWindowTokens, outputDomain)
-
-    override suspend fun executeCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration =
-        primary().executeCodingPatch(prompt, maxOutputTokens, contextWindowTokens)
-
-    override suspend fun executeCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, contract: ModelOutputContract): ModelGeneration =
-        primary().executeCodingPatch(prompt, maxOutputTokens, contextWindowTokens, contract)
-
-    override suspend fun executeGreenfieldCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>): ModelGeneration =
-        primary().executeGreenfieldCodingPatch(prompt, maxOutputTokens, contextWindowTokens, requiredPaths)
 
     override fun modelIdentity(): String = primary().modelIdentity()
 
@@ -709,67 +631,6 @@ class ModelProviderRegistry(
 
     @Synchronized
     override fun close() = activeProviders.forEach(ModelProvider::close)
-}
-
-private fun ollamaResponseFormat(contract: ModelOutputContract, outputDomain: RepositoryAnalysisOutputDomain? = null, genesisOutputDomain: GenesisProposalOutputDomain? = null, requiredCodingPaths: Set<String>? = null): JsonElement = if (contract == ModelOutputContract.GENESIS_PROPOSAL) {
-    val domain = requireNotNull(genesisOutputDomain)
-    if (domain.outputMode in setOf(GenesisOutputMode.JSON_OBJECT, GenesisOutputMode.JSON_OBJECT_FINAL)) JsonPrimitive("json") else contract.genesisSchemaFor(domain)
-} else if (contract in setOf(ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE, ModelOutputContract.GREENFIELD_FILE_PLAN)) {
-    requireNotNull(contract.schemaFor(outputDomain))
-} else if (contract in setOf(ModelOutputContract.BOUNDED_CODING_TOOL_BATCH, ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH, ModelOutputContract.BOUNDED_LITERAL_REPLACEMENTS)) {
-    val requiresLiteralReplacements = contract == ModelOutputContract.BOUNDED_LITERAL_REPLACEMENTS
-    val maxOperations = contract.arrayLimits.getValue("operations")
-    val pinnedPaths = if (contract == ModelOutputContract.GREENFIELD_CODING_TOOL_BATCH) {
-        requireNotNull(requiredCodingPaths).also { require(it.size in 1..maxOperations) { "Invalid greenfield coding scope." } }
-    } else null
-    buildJsonObject {
-        put("type", "object")
-        put("additionalProperties", false)
-        put("required", buildJsonArray {
-            add(JsonPrimitive("summary"))
-            add(JsonPrimitive("expectedRevision"))
-            add(JsonPrimitive("operations"))
-        })
-        put("properties", buildJsonObject {
-            put("summary", buildJsonObject { put("type", "string") })
-            put("expectedRevision", buildJsonObject { put("type", "string") })
-            put("operations", buildJsonObject {
-                put("type", "array")
-                put("minItems", pinnedPaths?.size ?: 1)
-                put("maxItems", pinnedPaths?.size ?: maxOperations)
-                put("items", buildJsonObject {
-                    put("type", "object")
-                    put("required", buildJsonArray {
-                        add(JsonPrimitive("action"))
-                        add(JsonPrimitive("path"))
-                        if (requiresLiteralReplacements) {
-                            add(JsonPrimitive("expectedLiteral"))
-                            add(JsonPrimitive("replacement"))
-                            add(JsonPrimitive("expectedCount"))
-                        }
-                    })
-                    put("properties", buildJsonObject {
-                        put("action", buildJsonObject {
-                            put("type", "string")
-                            if (requiresLiteralReplacements) {
-                                put("enum", buildJsonArray { add(JsonPrimitive("REPLACE_LITERAL")) })
-                            }
-                        })
-                        put("path", buildJsonObject {
-                            put("type", "string")
-                            if (pinnedPaths != null) put("enum", JsonArray(pinnedPaths.sorted().map(::JsonPrimitive)))
-                        })
-                        put("content", buildJsonObject { put("type", buildJsonArray { add(JsonPrimitive("string")); add(JsonPrimitive("null")) }) })
-                        put("expectedLiteral", buildJsonObject { put("type", buildJsonArray { add(JsonPrimitive("string")); add(JsonPrimitive("null")) }) })
-                        put("replacement", buildJsonObject { put("type", buildJsonArray { add(JsonPrimitive("string")); add(JsonPrimitive("null")) }) })
-                        put("expectedCount", buildJsonObject { put("type", buildJsonArray { add(JsonPrimitive("integer")); add(JsonPrimitive("null")) }) })
-                    })
-                })
-            })
-        })
-    }
-} else {
-    JsonPrimitive("json")
 }
 
 @Serializable

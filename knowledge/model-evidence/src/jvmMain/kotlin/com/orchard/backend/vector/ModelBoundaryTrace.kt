@@ -13,8 +13,6 @@ import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.util.UUID
-import kotlin.coroutines.AbstractCoroutineContextElement
-import kotlin.coroutines.CoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -126,13 +124,11 @@ class ModelBoundaryTrace internal constructor(
     val traceId: String,
     val runId: Long?,
     val projectId: Int? = null,
-) : AbstractCoroutineContextElement(Key) {
+) : ModelTraceSink() {
     private var sequence = 0
 
     @Synchronized
-    fun record(stage: String, payload: String, details: Map<String, String> = emptyMap()) {
+    override fun record(stage: String, payload: String, details: Map<String, String>) {
         store.append(this, ++sequence, stage, payload, details)
     }
-
-    companion object Key : CoroutineContext.Key<ModelBoundaryTrace>
 }

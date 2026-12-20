@@ -1,5 +1,18 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.engineering.GradleScaffoldCompileEvidence
+import com.orchard.backend.engineering.GradleScaffoldCompileRequirement
+import com.orchard.backend.engineering.GradleScaffoldCompilerObservation
+import com.orchard.backend.engineering.GradleScaffoldTestDiscovery
+import com.orchard.backend.engineering.GradleScriptApiEvidence
+import com.orchard.backend.engineering.GradleScriptLineIssue
+import com.orchard.backend.engineering.KotlinScriptLineError
+import com.orchard.backend.engineering.SCAFFOLD_PROBE_SOURCE
+import com.orchard.backend.engineering.compileProbeFlags
+import com.orchard.backend.engineering.gradleScaffoldCompileMethodHash
+import com.orchard.backend.engineering.gradleScaffoldCompileScript
+import com.orchard.backend.engineering.testDiscoveryFlags
+import com.orchard.backend.engineering.testTaskPaths
 import com.orchard.backend.workspace.GRADLE_WRAPPER_PROPERTIES_PATH
 import java.io.StringReader
 import java.nio.file.Files
@@ -10,81 +23,6 @@ import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-
-@Serializable
-data class GradleScaffoldCompileRequirement(
-    val methodHash: String,
-    val compilerMajor: Int,
-    val projectPaths: List<String>,
-    val admittedTestCommand: String? = null,
-)
-
-@Serializable
-data class GradleScaffoldCompilerObservation(
-    val projectPath: String,
-    val gradleVersion: String,
-    val compilerMajor: Int,
-    val classHash: String,
-)
-
-@Serializable
-data class GradleScaffoldCompileEvidence(
-    val requirement: GradleScaffoldCompileRequirement,
-    val gradleVersion: String,
-    val observations: List<GradleScaffoldCompilerObservation>,
-    val invalidReport: String? = null,
-    val testDiscovery: GradleScaffoldTestDiscovery? = null,
-    val scriptError: GradleScriptLineIssue? = null,
-    val scriptApiEvidence: GradleScriptApiEvidence? = null,
-) {
-    internal fun diagnostic(): String? = compilerDiagnostic() ?: requirement.admittedTestCommand?.let { command ->
-        val discovery = testDiscovery ?: return "Scaffold test-task discovery is missing for $command."
-        if (discovery.exitCode != 0) return "Scaffold test-task discovery for $command exited ${discovery.exitCode}: ${discovery.diagnostic}"
-        if (discovery.observedTaskPaths != requirement.testTaskPaths) {
-            return "Scaffold test-task discovery for $command did not verify ${requirement.testTaskPaths.joinToString()}: ${discovery.diagnostic}"
-        }
-        null
-    }
-
-    internal fun compilerDiagnostic(): String? {
-        if (invalidReport != null) return invalidReport
-        val missing = requirement.projectPaths - observations.map { it.projectPath }.toSet()
-        if (missing.isNotEmpty()) return "Scaffold compiler proof is missing for Gradle projects ${missing.joinToString()}."
-        if (observations.map { it.projectPath }.sorted() != requirement.projectPaths.sorted() ||
-            observations.any {
-                it.gradleVersion != gradleVersion || it.compilerMajor != requirement.compilerMajor ||
-                    !CLASS_HASH.matches(it.classHash)
-            }
-        ) return "Scaffold compiler proof does not match the admitted Gradle wrapper, JDK, or projects."
-        return null
-    }
-}
-
-@Serializable
-data class GradleScaffoldTestDiscovery(
-    val command: String,
-    val exitCode: Int,
-    val outputHash: String,
-    val observedTaskPaths: List<String>,
-    val diagnostic: String,
-)
-
-@Serializable
-data class GradleScriptLineIssue(val path: String, val error: KotlinScriptLineError, val fromGradle: Boolean = false) {
-    internal val diagnostic: String
-        get() {
-            val source = if (fromGradle) "Gradle script compilation error" else "Kotlin DSL syntax error"
-            return "$path:${error.line}:${error.column}: $source: ${error.message}"
-        }
-}
-
-@Serializable
-data class GradleScriptApiEvidence(
-    val gradleVersion: String,
-    val signature: String,
-    val unresolvedCall: String,
-    val kotlinReplacement: String,
-)
 
 internal fun GradleScriptLineIssue.isUnresolvedFileTreeIsNotEmpty(): Boolean {
     val offset = error.column - 1
@@ -116,16 +54,6 @@ internal fun locateGradleScriptErrors(
 }
 
 private val GRADLE_SCRIPT_ERROR = Regex("""(?m)^e: (file://[^\r\n]+\.gradle\.kts):(\d+):(\d+): ([^\r\n]+)$""")
-
-private val GradleScaffoldCompileRequirement.testTaskPaths: List<String>
-    get() = if (admittedTestCommand == null) emptyList() else projectPaths.map { "${it.removeSuffix(":")}:test" }.sorted()
-
-internal fun gradleScaffoldCompileRequirement(
-    compilerMajor: Int, projectPaths: List<String>, verificationCommands: List<String>,
-): GradleScaffoldCompileRequirement = GradleScaffoldCompileRequirement(
-    gradleScaffoldCompileMethodHash, compilerMajor, projectPaths,
-    verificationCommands.firstOrNull { it == "./gradlew test" || it == "./gradlew test --no-daemon" },
-)
 
 internal fun CodingWorkspaceGateway.pinnedGradleWrapperVersion(workspacePath: String, revision: String): String {
     val context = collectIntelligenceContext(workspacePath, revision, listOf(GRADLE_WRAPPER_PROPERTIES_PATH))
@@ -159,7 +87,7 @@ internal fun CodingWorkspaceGateway.executeGradleScaffoldCompile(
     val probeArguments = compileProbeFlags +
         listOf("--init-script", script.toString(), "-Dorchard.scaffold.probe.dir=$directory")
     try {
-        Files.writeString(source, PROBE_SOURCE.format(className))
+        Files.writeString(source, SCAFFOLD_PROBE_SOURCE.format(className))
         Files.writeString(request, Json.encodeToString(GradleScaffoldCompileRequest(
             wrapperVersion, requirement.compilerMajor, requirement.projectPaths, className, requirement.testTaskPaths,
         )))
@@ -259,17 +187,5 @@ private data class GradleScaffoldCompileRequest(
     val testTaskPaths: List<String>,
 )
 
-private const val PROBE_SOURCE = "final class %s {}\n"
 private const val MAX_PROBE_REPORT_BYTES = 65_536
-private val CLASS_HASH = Regex("[0-9a-f]{64}")
 private val GRADLE_DISTRIBUTION = Regex("""(?:^|/)gradle-([0-9][A-Za-z0-9.+-]*)-(?:bin|all)\.zip(?:[?#].*)?$""")
-private val compileProbeFlags = listOf("--no-build-cache", "--no-configuration-cache", "-Porg.gradle.java.installations.auto-download=false")
-private val testDiscoveryFlags = listOf("--dry-run", "-Dorchard.scaffold.probe.phase=test-discovery")
-private val gradleScaffoldCompileScript by lazy {
-    checkNotNull(GradleScaffoldCompileRequirement::class.java.getResourceAsStream("/verification/gradle-scaffold-compile.init.gradle")) {
-        "The approved Gradle scaffold compiler probe is missing."
-    }.bufferedReader().use { it.readText() }
-}
-private val gradleScaffoldCompileMethodHash by lazy {
-    sha256Content("$gradleScaffoldCompileScript\n$PROBE_SOURCE\n${(compileProbeFlags + testDiscoveryFlags).joinToString(" ")}")
-}

@@ -2,8 +2,9 @@
 
 package com.orchard.backend.analysis
 
-import com.orchard.backend.agent.sha256Content
-import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.ledger.sha256Utf8
+import com.orchard.backend.engineering.LocalRepositoryReader
+import com.orchard.backend.engineering.RepositoryReader
 import com.orchard.backend.workspace.ProjectGenesisView
 import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.exactRepositoryScopePaths
@@ -85,14 +86,6 @@ const val INTELLIGENCE_EDGE_DERIVES_PROJECTION = "DERIVES_PROJECTION"
 const val REPOSITORY_INTELLIGENCE_GRAPH_LOCAL_QUERY = "GRAPH_LOCAL_SCOPE_NEIGHBORS_V1"
 
 @Serializable
-data class RepositoryIntelligenceManifestKey(
-    val repositoryId: Int,
-    val commitHash: String,
-    val extractorVersion: Int,
-    val policyVersion: Int,
-)
-
-@Serializable
 data class RepositoryIntelligenceProvenance(
     val ruleId: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER) val evidencePaths: List<String> = emptyList(),
@@ -109,17 +102,6 @@ data class RepositoryIntelligenceUnresolvedBoundary(
     val detail: String,
     val handlingPolicy: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER) val nodeId: String? = null,
-)
-
-@Serializable
-data class RepositoryIntelligenceContextTrace(
-    val graphQuery: String,
-    val acceptedScope: List<String>,
-    val anchorPaths: List<String>,
-    val selectedNodeIds: List<String>,
-    val selectedPaths: List<String>,
-    @EncodeDefault(EncodeDefault.Mode.NEVER) val omittedPaths: List<String> = emptyList(),
-    @EncodeDefault(EncodeDefault.Mode.NEVER) val unresolvedBoundaryIds: List<String> = emptyList(),
 )
 
 internal data class RepositoryGraphLocalSelection(
@@ -184,14 +166,6 @@ internal fun graphLocalRepositoryAnalysisSelection(
     )
 }
 
-@Serializable
-data class RepositoryCoordinateResolution(
-    val coordinateId: String,
-    val path: String,
-    val nodeId: String,
-    val contentHash: String,
-)
-
 internal fun resolveRepositoryCoordinates(
     graph: RepositoryIntelligenceGraph,
     coordinates: List<RepositoryCoordinate>,
@@ -225,6 +199,7 @@ internal fun coordinateAdmissionMatchesGraph(
 
 class RepositoryIntelligenceCoordinateAdmission(
     private val importer: RepositoryIntelligenceImporter,
+    private val reader: RepositoryReader = LocalRepositoryReader(),
 ) : RepositoryCoordinateAdmission {
     override fun repair(
         projectId: Int,
@@ -283,7 +258,7 @@ class RepositoryIntelligenceCoordinateAdmission(
                 "Repository coordinate repair requires supported exact paths at the pinned repository revision."
             }
             val sources = if (definition.repositoryEvidenceSelectors.any { it.contentLiterals.isNotEmpty() }) {
-                LocalCodingWorkspaceGateway().collectIntelligenceContext(repositoryPath, repositoryRevision, selectedPaths)
+                reader.collectIntelligenceContext(repositoryPath, repositoryRevision, selectedPaths)
                     .files.associate { it.path to it.content }
             } else emptyMap()
             require(definition.repositoryEvidenceSelectors.none { it.contentLiterals.isNotEmpty() } || sources.keys.containsAll(selectedPaths)) {
@@ -307,7 +282,7 @@ class RepositoryIntelligenceCoordinateAdmission(
                 selector.pathGlobs.map { path -> path to selector.scopeIndexes }
             }.groupBy({ it.first }, { it.second }).map { (path, scopes) ->
                 val current = existing.singleOrNull { it.path == path }
-                var id = current?.coordinateId ?: "resolved-${sha256Content(path).take(12)}"
+                var id = current?.coordinateId ?: "resolved-${sha256Utf8(path).take(12)}"
                 if (current == null) while (!ids.add(id)) id += "-anchor"
                 RepositoryCoordinate(id, path, (scopes.flatten() + current?.scopeIndexes.orEmpty()).distinct().sorted())
             } + existing.filter { coordinate -> selectors.none { coordinate.path in it.pathGlobs } }
@@ -1850,7 +1825,7 @@ class RepositoryIntelligenceImporter(
             return ImportedFile(
                 entry.path,
                 INTELLIGENCE_NODE_ASSET,
-                sha256Content(entry.objectId),
+                sha256Utf8(entry.objectId),
                 entry.objectId.length.toLong(),
                 opaque = true,
                 content = null,
@@ -2022,7 +1997,7 @@ class RepositoryIntelligenceImporter(
     private fun extension(path: String): String = path.substringAfterLast('.', "").lowercase()
     private fun fileNodeId(path: String): String = stableId("file", path)
     private fun moduleNodeId(path: String): String = stableId("module", path.ifEmpty { "." })
-    private fun stableId(kind: String, identity: String): String = "$kind:${sha256Content(identity).take(24)}"
+    private fun stableId(kind: String, identity: String): String = "$kind:${sha256Utf8(identity).take(24)}"
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
     private fun sha256(path: Path): String {
@@ -2289,6 +2264,6 @@ private fun stableRepositoryIntelligenceTraceId(
     repositoryRevision: String,
     runId: Long?,
     recordedAt: String,
-): String = "trace:${sha256Content(listOf(operation, projectId.toString(), repositoryRevision, runId?.toString().orEmpty(), recordedAt).joinToString("\n")).take(24)}"
+): String = "trace:${sha256Utf8(listOf(operation, projectId.toString(), repositoryRevision, runId?.toString().orEmpty(), recordedAt).joinToString("\n")).take(24)}"
 
 private fun elapsedMillisSince(startedAt: Long): Long = (System.nanoTime() - startedAt) / 1_000_000L

@@ -1,5 +1,27 @@
 package com.orchard.backend.workspace
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+
+const val RUN_STATE_CONTEXT_READY = "CONTEXT_READY"
+const val RUN_STATE_EVIDENCE_PENDING = "EVIDENCE_PENDING"
+const val RUN_STATE_EVIDENCE_BLOCKED = "EVIDENCE_BLOCKED"
+const val RUN_STATE_DONE = "DONE"
+const val RUN_STATE_CANCELLED = "CANCELLED"
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
+data class ResolvedWorkflow(
+    val id: String,
+    val version: Int,
+    val workItemType: Int,
+    val steps: List<String>,
+    val evidenceContract: EvidenceContract,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val stepDefinitions: List<WorkflowStepDefinition> = emptyList(),
+)
+
 const val DEFAULT_DELIVERY_WORKFLOW_ID = 1L
 
 const val WORKFLOW_ACCEPTED = 1
@@ -175,14 +197,14 @@ object DefaultDeliveryWorkflow {
     }
 }
 
-internal fun admittedAcceptanceVerifications(verifications: List<String>): List<String> = verifications
+fun admittedAcceptanceVerifications(verifications: List<String>): List<String> = verifications
     .mapNotNull { verification ->
         val trimmed = verification.trim()
         GRADLE_VERIFICATION.find(trimmed)?.value
     }
     .distinct()
 
-internal fun admittedAcceptanceVerification(verifications: List<String>): String? =
+fun admittedAcceptanceVerification(verifications: List<String>): String? =
     admittedAcceptanceVerifications(verifications).singleOrNull()
 
 private val GRADLE_VERIFICATION = Regex("""\./gradlew(?:\s+[^,.\n]+)*""")

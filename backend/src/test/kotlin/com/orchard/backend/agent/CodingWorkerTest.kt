@@ -1,5 +1,9 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.vector.ModelResponseFormat
+import com.orchard.backend.engineering.matchedSourceDeclarations
+import com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic
+import com.orchard.backend.engineering.focusedContextExcerpt
 import com.orchard.backend.analysis.AnalysisExecutionProvenance
 import com.orchard.backend.analysis.DISPOSITION_PARTIALLY_IMPLEMENTED
 import com.orchard.backend.analysis.RepositoryAnalysisPlanContent
@@ -2078,10 +2082,8 @@ class CodingWorkerTest {
             return ModelResourceDemand(0, 1)
         }
 
-        override suspend fun executeCodingPatch(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
         ): ModelGeneration {
             this.prompt = prompt
             this.maxOutputTokens = maxOutputTokens

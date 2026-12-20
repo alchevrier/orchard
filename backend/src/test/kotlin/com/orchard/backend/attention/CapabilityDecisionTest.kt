@@ -4,10 +4,10 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertNotNull
-import com.orchard.backend.agent.GradleCapabilities
-import com.orchard.backend.agent.GradleCapabilityReceipt
-import com.orchard.backend.agent.capabilityMethodHash
-import com.orchard.backend.agent.capabilityRuntime
+import com.orchard.backend.engineering.GradleCapabilities
+import com.orchard.backend.engineering.GradleCapabilityReceipt
+import com.orchard.backend.engineering.capabilityMethodHash
+import com.orchard.backend.engineering.capabilityRuntime
 
 class CapabilityDecisionTest {
     @Test

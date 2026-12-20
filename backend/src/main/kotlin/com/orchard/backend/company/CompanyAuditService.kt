@@ -5,8 +5,8 @@ import com.orchard.backend.agent.CodingRepositoryContext
 import com.orchard.backend.agent.CodingWorkerService
 import com.orchard.backend.agent.CandidatePullRequestDispositionService
 import com.orchard.backend.agent.CANDIDATE_DISPOSITION_BLOCKED
-import com.orchard.backend.agent.CodingWorkspaceGateway
-import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.engineering.RepositoryReader
+import com.orchard.backend.engineering.LocalRepositoryReader
 import com.orchard.backend.agent.runtimeReviewQuestion
 import com.orchard.backend.attention.ObservedOutcomeCheck
 import com.orchard.backend.attention.observedOutcomeChecks
@@ -89,7 +89,7 @@ class CompanyAuditService(
     private val workspace: WorkspaceStore,
     private val codingWorker: CodingWorkerService,
     private val company: CompanyControlService,
-    private val workspaceGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
+    private val workspaceGateway: RepositoryReader = LocalRepositoryReader(),
     private val resourceController: MachineResourceController = MachineResourceController.unrestricted(),
     private val profileSettingsStore: ModelProfileSettingsStore = TransientModelProfileSettingsStore(),
     private val attemptStore: CompanyAuditAttemptStore = TransientCompanyAuditAttemptStore(),

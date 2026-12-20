@@ -8,6 +8,14 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+fun WorkDefinitionSubmission.capabilityCriteria(files: List<GreenfieldFileOperation>): List<Int> =
+    files.flatMap { it.criterionIndexes.ifEmpty { acceptanceCriteria.indices.toList() } }.distinct().sorted()
+
+fun WorkDefinitionSubmission.requiresPackage(name: String): Boolean =
+    (listOf(requestedOutcome, requiredBehavior, regressionCriterion) + constraints + scope +
+        acceptanceCriteria.flatMap { listOf(it.description, it.verification) })
+        .any { it.contains(name, ignoreCase = true) }
+
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
 data class GreenfieldDeliveryBasis(

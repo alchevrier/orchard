@@ -2,17 +2,23 @@
 
 package com.orchard.backend.attention
 
-import com.orchard.backend.workspace.EvidenceRecord
-import com.orchard.backend.workspace.AcceptanceCriterion
+import com.orchard.backend.analysis.RepositoryExecutionPlan
+import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.workspace.AcceptanceContract
+import com.orchard.backend.workspace.AcceptanceCriterion
 import com.orchard.backend.workspace.CRITERION_AUTOMATED
 import com.orchard.backend.workspace.DefaultDeliveryWorkflow
-import com.orchard.backend.workspace.WorkDefinitionManifest
-import com.orchard.backend.workspace.admittedAcceptanceVerifications
-import com.orchard.backend.workspace.WorkflowEvent
+import com.orchard.backend.workspace.DeliveryCompletionAuthority
+import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.GENESIS_READY
 import com.orchard.backend.workspace.ProjectGenesisRevision
-import com.orchard.backend.ledger.loadRecoverableJsonl
+import com.orchard.backend.workspace.WorkDefinitionManifest
+import com.orchard.backend.workspace.WorkDefinitionSubmission
+import com.orchard.backend.workspace.WorkflowEvent
+import com.orchard.backend.workspace.WorkflowRun
+import com.orchard.backend.workspace.admittedAcceptanceVerifications
+import com.orchard.backend.workspace.capabilityCriteria
+import com.orchard.backend.workspace.requiresPackage
 import com.orchard.backend.workspace.stagedPlanHash
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -20,108 +26,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Instant
-import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-
-const val PROJECT_COMPLETION_CONTRACT_VERSION = 1
-const val PURPOSE_CLAIM_DEFINED = "DEFINED"
-const val PURPOSE_CLAIM_IMPLEMENTED_UNVERIFIED = "IMPLEMENTED_UNVERIFIED"
-const val PURPOSE_CLAIM_EVIDENCE_FAILED = "EVIDENCE_FAILED"
-const val PURPOSE_CLAIM_EVIDENCE_PASSED = "EVIDENCE_PASSED"
-const val PURPOSE_CLAIM_ACCEPTED = "ACCEPTED"
-
-@Serializable
-data class PurposeDependencyControl(
-    val capability: String,
-    val absenceKind: String,
-    val absenceMethod: String,
-)
-
-@Serializable
-data class PurposeClaimDefinition(
-    val claimId: String,
-    val outcome: String,
-    val statement: String,
-    val verificationKind: String,
-    val verificationMethod: String,
-    val observationBoundary: String,
-    val requiredSkillIds: List<String> = emptyList(),
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val dependencyControl: PurposeDependencyControl? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val unverifiedCapability: String? = null,
-)
-
-@Serializable
-data class ProjectCompletionContract(
-    val formatVersion: Int = PROJECT_COMPLETION_CONTRACT_VERSION,
-    val projectId: Int,
-    val genesisId: Long,
-    val genesisRevision: Int,
-    val genesisHash: String,
-    val purpose: String,
-    val intendedOutcomes: List<String>,
-    val claims: List<PurposeClaimDefinition>,
-    val nonGoals: List<String>,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val deliveryBasis: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val hash: String = "",
-)
-
-@Serializable
-data class PurposeReview(
-    val contractHash: String,
-    val claimId: String,
-    val revision: String,
-    val evidenceId: Long,
-    val absenceEvidenceId: Long,
-    val accepted: Boolean,
-    val authority: String,
-)
-
-@Serializable
-data class PurposeClaimAcceptance(
-    val claimId: String,
-    val contractHash: String,
-    val targetRevision: String,
-    val accepted: Boolean,
-    val authority: String,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val pair: PurposeEvidenceLink? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val runId: Long? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val objective: AttentionObjective? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val transition: AttentionTransition? = null,
-)
-
-@Serializable
-data class PurposeEvidenceLink(
-    val claimId: String,
-    val contractHash: String,
-    val evidenceId: Long,
-    val observationBoundary: String,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val absenceEvidenceId: Long? = null,
-)
-
-@Serializable
-data class PurposeObservation(
-    val contractHash: String,
-    val claimId: String,
-    val evidenceId: Long,
-    val authorityThrough: Long,
-    val pair: PurposeEvidenceLink?,
-    val objective: AttentionObjective?,
-    val nextCheck: String?,
-    val planHash: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val transition: AttentionTransition? = null,
-)
 
 @Serializable
 internal data class ObservedOutcomeCheck(
@@ -264,18 +171,20 @@ class FileProjectCompletionAuthorityStore(private val directory: Path) : Project
 
 class ProjectCompletionAuthorityService(
     private val store: ProjectCompletionAuthorityStore = TransientProjectCompletionAuthorityStore(),
-) {
+) : DeliveryCompletionAuthority {
     fun events(): List<ProjectCompletionAuthorityEvent> = store.load()
+
+    override fun reviewsFor(runId: Long) = events().mapNotNull { it.acceptance }.filter { it.runId == runId }
 
     private val contracts = mutableMapOf<String, ProjectCompletionContract>()
 
     @Synchronized
-    internal fun contract(hash: String): ProjectCompletionContract = contracts.getOrPut(hash) {
+    override fun contract(hash: String): ProjectCompletionContract = contracts.getOrPut(hash) {
         store.load().mapNotNull { it.contract }.single { it.hash == hash }
     }
 
     @Synchronized
-    internal fun ensureDeliveryContract(
+    override fun ensureDeliveryContract(
         genesis: ProjectGenesisRevision, manifest: WorkDefinitionManifest, design: AcceptanceContract?,
     ): ProjectCompletionContract {
         val contract = compileDeliveryContract(genesis, manifest, design)
@@ -319,9 +228,9 @@ class ProjectCompletionAuthorityService(
     }.acceptance)
 
     @Synchronized
-    internal fun review(
+    override fun review(
         runId: Long, review: PurposeReview, records: List<WorkflowEvent>,
-        transition: (OutcomeChallenge, List<OutcomeChallenge>, List<OutcomeChallenge>) -> AttentionTransition?,
+        definition: WorkDefinitionSubmission, intent: String, plan: RepositoryExecutionPlan?,
     ): PurposeClaimAcceptance {
         val pair = records.asReversed().firstNotNullOfOrNull { event ->
             event.purposeObservations.singleOrNull { it.contractHash == review.contractHash && it.claimId == review.claimId }
@@ -331,7 +240,8 @@ class ProjectCompletionAuthorityService(
         }
         val selected = records.filter { it.eventId == pair.evidenceId || it.eventId == pair.absenceEvidenceId }
         require(selected.size == 2 && selected.all {
-            it.runId == runId && it.evidence?.revision == review.revision && it.evidence.passed && it.evidence.exitCode == 0
+            val evidence = it.evidence
+            it.runId == runId && evidence?.revision == review.revision && evidence.passed && evidence.exitCode == 0
         }) { "Both controls must pass on the reviewed run and revision." }
         val contract = contract(review.contractHash)
         val claim = contract.claims.single { it.claimId == review.claimId }
@@ -349,7 +259,7 @@ class ProjectCompletionAuthorityService(
             val current = requireNotNull(challenges.singleOrNull { it.claim.method == "${contract.hash}:${claim.claimId}" }) {
                 "The observations no longer match the contract."
             }
-            val change = transition(current, before, challenges)
+            val change = definition.observationTransition(current, intent, plan, before, challenges)
             event.copy(acceptance = acceptance.copy(objective = change?.objective, transition = change))
         }.acceptance)
     }
@@ -374,6 +284,17 @@ class ProjectCompletionAuthorityService(
             implementedClaimIds,
             skillExecutions,
         )
+    }
+
+    override fun observeDelivery(
+        run: WorkflowRun, intent: String, plan: RepositoryExecutionPlan?, evidence: EvidenceRecord, prior: List<WorkflowEvent>,
+    ): List<PurposeObservation> {
+        val definition = requireNotNull(run.workDefinition).definition
+        val basis = requireNotNull(definition.greenfieldDelivery).basis
+        return observe(run.context.projectId, basis.genesisHash, run.runId, evidence, prior, plan?.hash,
+            run.context.purposeContractHash) { trigger, before, after ->
+            definition.observationTransition(trigger, intent, plan, before, after)
+        }
     }
 
     internal fun observe(
@@ -432,7 +353,7 @@ class ProjectCompletionAuthorityService(
         }
     }
 
-    internal fun dependencyChallenges(
+    override fun dependencyChallenges(
         projectId: Int, genesisHash: String, revision: String, evidence: List<WorkflowEvent>,
     ): List<OutcomeChallenge> {
         val events = store.load()
@@ -506,49 +427,32 @@ class ProjectCompletionAuthorityService(
     }
 }
 
-internal data class OutcomeChallenge(
-    val criterion: AcceptanceCriterion,
-    val claim: AttentionClaim,
-    val references: List<String>,
-    val decision: CapabilityDecision,
-    val runIds: Set<Long>,
-) {
-    fun matches(capability: String, admitted: AcceptanceCriterion): Boolean =
-        claim.capability == capability && criterion == admitted
-}
-
-internal fun List<OutcomeChallenge>.outcomeEdges(
-    requirement: AttentionRequirement, admitted: List<AcceptanceCriterion>,
-): List<Pair<AttentionRequirement, AttentionEvidence?>> {
-    if (requirement.claim.condition != AttentionCondition.NECESSARY || isEmpty()) return emptyList()
-    val coverage = requirement.criterionIndexes.associateWith { index ->
-        filter { it.matches(requirement.claim.capability, admitted[index]) }
+internal fun WorkDefinitionSubmission.observationTransition(
+    challenge: OutcomeChallenge, intent: String, plan: RepositoryExecutionPlan?,
+    before: List<OutcomeChallenge>, after: List<OutcomeChallenge>,
+): AttentionTransition? {
+    val files = greenfieldDelivery?.files ?: return null
+    val capability = challenge.claim.capability
+    val mandatory = requiresPackage(capability) || intent.contains(capability, true)
+    val operations = plan?.content?.operations
+    val dependencies = operations?.associate { it.order to it.dependsOnOrders }
+        ?: files.indices.associate { it + 1 to emptyList<Int>() }
+    val orders = operations?.map { it.order to it.path } ?: files.mapIndexed { index, file -> index + 1 to file.path }
+    val consumers = files.filter { capability in it.compilePackages }
+    val criteria = capabilityCriteria(consumers)
+    if (criteria.none { acceptanceCriteria[it] == challenge.criterion }) return null
+    val scope = consumers.singleOrNull()?.path ?: "paths:${stagedPlanHash(Json.encodeToString(consumers.map { it.path }))}"
+    val requirements = consumers.map { file ->
+        val order = orders.singleOrNull { it.second == file.path }?.first ?: return null
+        val reason = file.justifications.singleOrNull { it.prerequisite == capability } ?: return null
+        AttentionRequirement(order, challenge.claim.copy(scope = scope), mandatory, criteria,
+            reason.purpose, reason.lossIfOmitted)
     }
-    val matched = coverage.values.flatten()
-    if (matched.isEmpty()) return emptyList()
-    // Independent successes from different runs need not describe one working alternative.
-    val commonRuns = matched.map { it.runIds }.reduce { shared, runs -> shared intersect runs }
-    val missing = coverage.entries.firstOrNull { (_, checks) ->
-        checks.isEmpty() || checks.any { it.decision != CapabilityDecision.CONTRADICTED }
-    }?.key
-    val complete = missing == null && commonRuns.isNotEmpty()
-    val purpose = when {
-        missing != null -> admitted[missing].description
-        !complete -> "Verify all affected criteria together without ${requirement.claim.capability}."
-        coverage.size == 1 -> admitted[coverage.keys.single()].description
-        else -> requirement.purpose
+    fun evaluate(related: List<OutcomeChallenge>): AttentionEvaluation {
+        val edges = requirements.flatMap { related.outcomeEdges(it, acceptanceCriteria) }
+        return AttentionDependencyGraph(dependencies, edges.map { it.first }).evaluate(edges.mapNotNull { it.second })
     }
-    val basis = matched.map { it.claim }.distinct().sortedBy { it.method }
-    val claim = requirement.claim.copy(
-        scope = basis.map { it.scope }.distinct().singleOrNull() ?: requirement.claim.scope,
-        method = "outcome:${stagedPlanHash(Json.encodeToString(basis))}:${coverage.keys.joinToString(",")}",
-    )
-    val outcome = requirement.copy(claim = claim, purpose = purpose,
-        criterionIndexes = missing?.let { listOf(it) } ?: requirement.criterionIndexes)
-    val decision = if (complete) CapabilityDecision.CONTRADICTED else CapabilityDecision.UNRESOLVED
-    return matched.flatMap { it.references }.distinct().map { reference ->
-        outcome to AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL, reference, decision))
-    }
+    return evaluate(after).transitionFrom(evaluate(before))
 }
 
 internal fun compileDeliveryContract(

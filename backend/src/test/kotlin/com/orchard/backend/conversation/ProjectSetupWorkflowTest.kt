@@ -1,5 +1,8 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.agent.inspectGradle
+import com.orchard.backend.agent.challengeDependencies
+import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.agent.BoundedCodingToolBatch
 import com.orchard.backend.agent.BoundedCodingToolOperation
 import com.orchard.backend.agent.CODING_ATTEMPT_BLOCKED
@@ -41,7 +44,7 @@ import com.orchard.backend.agent.CodingFileOperation
 import com.orchard.backend.agent.CodingPatchProposal
 import com.orchard.backend.attention.DependencyAction
 import com.orchard.backend.workspace.WorkflowMutationStatus
-import com.orchard.backend.workspace.observationTransition
+import com.orchard.backend.attention.observationTransition
 import com.orchard.backend.workspace.WorkflowEvent
 import com.orchard.backend.workspace.PackageAlternative
 import com.orchard.backend.workspace.DependencyJustification
@@ -58,7 +61,6 @@ import com.orchard.backend.analysis.RepositoryIntelligenceService
 import com.orchard.backend.analysis.compileExecutableWorkPackage
 import com.orchard.backend.analysis.verifyExecutableWorkPackage
 import com.orchard.backend.attention.PERSISTENCE_BUDGET_EXHAUSTED
-import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.attention.PersistenceDecision
 import com.orchard.backend.attention.TransientPersistenceStopStore
 import com.orchard.backend.attention.activeReleaseJavaCompilerMajor
@@ -203,7 +205,9 @@ class ProjectSetupWorkflowTest {
                     "protocol" to "OLLAMA_NATIVE", "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
                 ))
 
-                override suspend fun executeGreenfieldCodingPatch(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>): ModelGeneration {
+                override suspend fun executeStructured(
+                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+                ): ModelGeneration {
                     prompts += prompt
                     if (prompts.size > 1 && repairFailure == null) return ModelGeneration("{}", 100, 50)
                     val files = fixture.model.initialFiles.map {
@@ -353,8 +357,8 @@ class ProjectSetupWorkflowTest {
                 override fun bindingProfile() = fixture.model.bindingProfile().copy(model = "gpt-oss:120b", configuration = mapOf(
                     "protocol" to "OLLAMA_NATIVE", "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
                 ))
-                override suspend fun executeGreenfieldCodingPatch(
-                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>,
+                override suspend fun executeStructured(
+                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
                 ): ModelGeneration {
                     prompts += prompt
                     if (reviseCall && prompts.size == 3) {
@@ -696,6 +700,11 @@ class ProjectSetupWorkflowTest {
         return GRADLE_MISSING_METHOD in diagnostic && revision in diagnostic && outputHash in diagnostic
     }
 
+    private fun codingPaths(format: ModelResponseFormat): Set<String> =
+        requireNotNull(format.schema).getValue("properties").jsonObject.getValue("operations").jsonObject
+            .getValue("items").jsonObject.getValue("properties").jsonObject.getValue("path").jsonObject
+            .getValue("enum").jsonArray.map { it.jsonPrimitive.content }.toSet()
+
     private fun codingEnvelope(prompt: String): JsonObject =
         Json.parseToJsonElement(prompt.substringAfter("Authoritative coding execution envelope:\n")).jsonObject
 
@@ -789,9 +798,10 @@ class ProjectSetupWorkflowTest {
                     override fun bindingProfile() = fixture.model.bindingProfile().copy(model = "gpt-oss:120b", configuration = mapOf(
                         "protocol" to "OLLAMA_NATIVE", "input.format" to MODEL_INPUT_FORMAT_GPT_OSS_HARMONY, "input.format.date" to "2026-11-26",
                     ))
-                    override suspend fun executeGreenfieldCodingPatch(
-                        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>,
+                    override suspend fun executeStructured(
+                        prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
                     ): ModelGeneration {
+                        val requiredPaths = codingPaths(format)
                         calls++
                         val current = codingEnvelope(prompt).getValue("currentRevision").jsonPrimitive.content
                         if (calls == 2) {
@@ -1533,7 +1543,7 @@ class ProjectSetupWorkflowTest {
             assertEquals(listOf(":test"), testDiscovery.observedTaskPaths)
             assertTrue(testDiscovery.command.startsWith("./gradlew test --no-daemon "))
             assertTrue("--dry-run" in testDiscovery.command)
-            val inspection = fixture.workspace.inspectGradle(receipt, gateway)
+            val inspection = gateway.inspectGradle(fixture.workspace, receipt)
             assertEquals(17, inspection.observed.release)
             assertEquals(approvedJavaLtsMajor, inspection.observed.compilerMajor)
             val sourcePath = "src/main/java/example/Service.java"
@@ -1548,7 +1558,7 @@ class ProjectSetupWorkflowTest {
                 override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String) =
                     error("Applicable inspection must survive restart.")
             }
-            assertEquals(inspection, fixture.workspace.inspectGradle(receipt, noProbe))
+            assertEquals(inspection, noProbe.inspectGradle(fixture.workspace, receipt))
             val planning = assertNotNull(fixture.workspace.greenfieldPlanningContext(assertNotNull(fixture.state().workItemId)))
             val file = GreenfieldFileOperation("src/main/java/example/Service.java", GreenfieldFileAction.CREATE, "Implement service")
             fun validate(pkg: String) = planning.diagnostic(assertNotNull(planning.definitionFor(
@@ -1568,7 +1578,7 @@ class ProjectSetupWorkflowTest {
             val justification = DependencyJustification("org.gradle.wrapper", 0, "Create configuration",
                 "Configuration cannot be created", requiredCall)
             val unnecessary = justification.copy(check = independentCall)
-            val trials = fixture.workspace.challengeDependencies(planning, listOf(justification, unnecessary), gateway)
+            val trials = gateway.challengeDependencies(fixture.workspace, planning, listOf(justification, unnecessary))
             assertEquals(listOf(CapabilityDecision.SUPPORTED, CapabilityDecision.CONTRADICTED), trials.map { it.trial.necessity })
             fun planFor(reason: DependencyJustification) = assertNotNull(planning.definitionFor(
                 listOf(file.copy(compilePackages = listOf(reason.prerequisite), justifications = listOf(reason))),
@@ -1650,7 +1660,7 @@ class ProjectSetupWorkflowTest {
             assertTrue("INVESTIGATE" in assertNotNull(planning.copy(trials = listOf(trials.first().copy(methodHash = "old")))
                 .diagnostic(planFor(justification), persistedProposal = true)))
             fixture.reload()
-            assertEquals(trials, fixture.workspace.challengeDependencies(planning, listOf(justification, unnecessary), noProbe))
+            assertEquals(trials, noProbe.challengeDependencies(fixture.workspace, planning, listOf(justification, unnecessary)))
             assertTrue("lacks example.persistence" in assertNotNull(validate("example.persistence")))
             val required = planning.copy(definition = planning.definition.copy(constraints = listOf("Use example.persistence")))
             val challenged = file.copy(compilePackages = listOf("example.persistence"),
@@ -2279,10 +2289,10 @@ class ProjectSetupWorkflowTest {
                     ))
                 }
 
-                override suspend fun executeGreenfieldCodingPatch(
-                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, requiredPaths: Set<String>,
+                override suspend fun executeStructured(
+                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
                 ): ModelGeneration {
-                    assertEquals(fixture.model.initialFiles.map { it.path }.toSet(), requiredPaths)
+                    assertEquals(fixture.model.initialFiles.map { it.path }.toSet(), codingPaths(format))
                     assertTrue(createPaths.all { "CREATE $it:" in prompt })
                     assertTrue("MODIFY settings.gradle.kts: Configure Gradle. Register :app as Gradle subprojects" in prompt)
                     val distribution = Files.readString(Path.of(reservation.path).resolve("gradle/wrapper/gradle-wrapper.properties"))
@@ -2793,10 +2803,17 @@ class ProjectSetupWorkflowTest {
         )
         override suspend fun triage(prompt: String): String = error("unused")
         override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
-        override suspend fun executeGreenfieldBuild(
-            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, allowedPaths: Set<String>, repair: Boolean,
-            availableChecks: Set<GreenfieldBuildCheck>, requiredCheck: GreenfieldBuildCheck?, lineCorrection: Boolean,
-        ): ModelGeneration {
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+        ): ModelGeneration = when (format.versionedId) {
+            "genesis-proposal-v2" -> genesis(prompt)
+            "greenfield-build-files-v1" -> build(prompt, requireNotNull(format.schema))
+            "greenfield-file-plan-v5" -> filePlan(prompt)
+            "json-object-v1" -> discover(prompt)
+            else -> error("Unexpected setup contract: ${format.versionedId}")
+        }
+
+        private fun build(prompt: String, schema: JsonObject): ModelGeneration {
             val instructions = Json.decodeFromString<GreenfieldBuildInstructions>(prompt.substringAfter("Build instructions:\n"))
             lastBuildInstructions = instructions
             buildRequests += instructions
@@ -2808,10 +2825,13 @@ class ProjectSetupWorkflowTest {
             assertEquals(REQUIREMENT, frame.objective.text)
             assertEquals(greenfieldBuildAttentionHash(frame), frame.hash)
             val feedback = instructions.feedbackWindow
-            assertEquals(feedback?.let { setOf(it.path) } ?: frame.activeBuild.allowedPaths.toSet(), allowedPaths)
+            val lineCorrection = instructions.lineCorrection != null
+            val requiredCheck = instructions.requiredCheck
+            assertEquals(greenfieldBuildSchema(
+                feedback?.let { setOf(it.path) } ?: frame.activeBuild.allowedPaths.toSet(), failure != null,
+                instructions.availableChecks, requiredCheck, lineCorrection,
+            ), schema)
             assertEquals(1, Regex(Regex.escape(REQUIREMENT)).findAll(prompt).count())
-            assertEquals(failure != null, repair)
-            assertEquals(instructions.lineCorrection != null, lineCorrection)
             if (feedback != null) {
                 assertTrue("ONLY the ${feedback.lines.size} replacement lines" in prompt)
                 assertTrue(instructions.previousFiles.isEmpty())
@@ -2822,9 +2842,7 @@ class ProjectSetupWorkflowTest {
             } else frame.activeBuild.javaPrerequisite?.let {
                 assertTrue("Use the checked JDK ${it.approvedLtsMajor} LTS compiler for this scaffold verification" in prompt)
             }
-            assertEquals(instructions.availableChecks, availableChecks)
-            assertEquals(instructions.requiredCheck, requiredCheck)
-            availableChecks.forEach { assertTrue("""{"${it.actionId}":""" in prompt) }
+            instructions.availableChecks.forEach { assertTrue("""{"${it.actionId}":""" in prompt) }
             when (instructions.hypothesisObservation) {
                 is GreenfieldBuildHypothesisObservation.GradleLinkage ->
                     assertTrue("not the calling plugin" in prompt)
@@ -2846,14 +2864,14 @@ class ProjectSetupWorkflowTest {
 
         lateinit var apiCheck: com.orchard.backend.agent.JavaApiCheck
 
-        override suspend fun executeApiDiscovery(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+        private fun discover(prompt: String): ModelGeneration {
             assertTrue("Do not draft files" in prompt)
             assertTrue(apiCheck.owner !in prompt)
             val invalid = apiCheck.copy(operation = "STATIC", member = "nonexistentMethod")
             return ModelGeneration(Json.encodeToString(com.orchard.backend.agent.ApiDiscovery(listOf(invalid, apiCheck))), 64, 64)
         }
 
-        override suspend fun executeGreenfieldFilePlan(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+        private fun filePlan(prompt: String): ModelGeneration {
             assertTrue(REQUIREMENT in prompt)
             assertTrue("build.gradle.kts" in prompt || "\"reconciliationHash\"" in prompt)
             if (gradleModule != null) {
@@ -2868,7 +2886,7 @@ class ProjectSetupWorkflowTest {
                 GreenfieldFileIntent(it.path, it.purpose, it.compilePackages, it.alternatives, it.criterionIndexes, it.justifications)
             })), 64, 64)
         }
-        override suspend fun executeWorkDefinition(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+        private fun genesis(prompt: String): ModelGeneration {
             val envelope = Json.parseToJsonElement(prompt.substringAfter("Authoritative genesis envelope:\n")).jsonObject
             lastGenesisEnvelope = envelope
             val phase = envelope.getValue("current").jsonObject.getValue("phase").jsonPrimitive.content

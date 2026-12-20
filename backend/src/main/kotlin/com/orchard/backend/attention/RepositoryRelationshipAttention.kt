@@ -1,9 +1,9 @@
 package com.orchard.backend.attention
 
 import com.orchard.backend.agent.CodingRepositoryContext
-import com.orchard.backend.agent.sha256Content
 import com.orchard.backend.analysis.RepositoryRelationship
 import com.orchard.backend.analysis.quotedRepositoryPaths
+import com.orchard.backend.ledger.sha256Utf8
 import com.orchard.backend.workspace.stagedPlanHash
 import kotlinx.serialization.json.Json
 
@@ -15,7 +15,7 @@ internal fun compileRelationshipAttention(
 ): AttentionEvaluation {
     val files = context.files.associateBy { it.path }
     val blobs = pinned.files.groupBy { it.path }.mapValues { (_, matches) ->
-        matches.singleOrNull()?.takeIf { sha256Content(it.content) == it.contentHash }
+        matches.singleOrNull()?.takeIf { sha256Utf8(it.content) == it.contentHash }
     }
     val requirements = relationships.mapIndexed { index, relationship ->
         val (scope, source, target) = relationship

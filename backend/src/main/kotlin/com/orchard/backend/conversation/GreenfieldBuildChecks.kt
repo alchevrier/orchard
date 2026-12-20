@@ -1,9 +1,9 @@
 package com.orchard.backend.conversation
 
-import com.orchard.backend.agent.GradleScriptLineIssue
-import com.orchard.backend.agent.gradleApiLinkageFailure
+import com.orchard.backend.engineering.GradleScriptLineIssue
+import com.orchard.backend.engineering.gradleApiLinkageFailure
 import com.orchard.backend.agent.isUnresolvedFileTreeIsNotEmpty
-import com.orchard.backend.agent.kotlinScriptSyntaxError
+import com.orchard.backend.engineering.kotlinScriptSyntaxError
 import com.orchard.backend.agent.locateGradleScriptErrors
 import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.CapabilityObservation

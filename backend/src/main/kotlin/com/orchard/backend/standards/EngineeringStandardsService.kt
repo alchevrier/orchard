@@ -1,8 +1,9 @@
 package com.orchard.backend.standards
 
+import com.orchard.backend.analysis.executeRepositoryAnalysis
 import com.orchard.backend.agent.CodingRepositoryContext
-import com.orchard.backend.agent.CodingWorkspaceGateway
-import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.engineering.RepositoryReader
+import com.orchard.backend.engineering.LocalRepositoryReader
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
@@ -124,7 +125,7 @@ class EngineeringStandardsService(
     private val repositoryBindings: RepositoryBindingStore,
     private val modelProviders: List<ModelProvider>,
     private val store: EngineeringStandardsStore = TransientEngineeringStandardsStore(),
-    private val workspaceGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
+    private val workspaceGateway: RepositoryReader = LocalRepositoryReader(),
     private val resourceController: MachineResourceController = MachineResourceController.unrestricted(),
     private val standardsPolicy: StandardsPolicyService? = null,
     private val json: Json = Json { encodeDefaults = true; ignoreUnknownKeys = false },

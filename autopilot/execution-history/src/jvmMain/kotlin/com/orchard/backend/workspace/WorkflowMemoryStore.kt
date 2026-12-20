@@ -21,18 +21,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 @Serializable
-@OptIn(ExperimentalSerializationApi::class)
-data class ResolvedWorkflow(
-    val id: String,
-    val version: Int,
-    val workItemType: Int,
-    val steps: List<String>,
-    val evidenceContract: EvidenceContract,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val stepDefinitions: List<WorkflowStepDefinition> = emptyList(),
-)
-
-@Serializable
 data class WorkEpisode(
     val episodeId: Long,
     val projectId: Int,
@@ -473,12 +461,6 @@ private data class RecordEnvelope<T>(
     val value: T,
     val checksum: String,
 )
-
-const val RUN_STATE_CONTEXT_READY = "CONTEXT_READY"
-const val RUN_STATE_EVIDENCE_PENDING = "EVIDENCE_PENDING"
-const val RUN_STATE_EVIDENCE_BLOCKED = "EVIDENCE_BLOCKED"
-const val RUN_STATE_DONE = "DONE"
-const val RUN_STATE_CANCELLED = "CANCELLED"
 
 fun manifestHash(manifest: ContextManifest): String = sha256(
     manifestJson.encodeToString(manifest.copy(hash = ""))

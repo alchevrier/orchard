@@ -1,12 +1,14 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.vector.MAX_GREENFIELD_BUILD_FILES
+
 import com.orchard.backend.agent.CODING_FILE_WRITE
 import com.orchard.backend.agent.CodingFileOperation
 import com.orchard.backend.agent.CodingPatchProposal
 import com.orchard.backend.agent.CodingWorkspaceGateway
-import com.orchard.backend.agent.GradleScaffoldCompileRequirement
+import com.orchard.backend.engineering.GradleScaffoldCompileRequirement
 import com.orchard.backend.agent.GradleRecoveryApiObservation
-import com.orchard.backend.agent.GradleScriptLineIssue
+import com.orchard.backend.engineering.GradleScriptLineIssue
 import com.orchard.backend.agent.executeGradleScaffoldCompile
 import com.orchard.backend.agent.isUnresolvedFileTreeIsNotEmpty
 import com.orchard.backend.agent.locateGradleScriptErrors
@@ -34,7 +36,6 @@ const val CAPABILITY_PREPARE_GREENFIELD_BUILD = "PREPARE_GREENFIELD_BUILD"
 const val CAPABILITY_PROMOTE_GREENFIELD_BUILD = "PROMOTE_GREENFIELD_BUILD"
 internal val buildSetupCapabilities = setOf(CAPABILITY_PREPARE_GREENFIELD_BUILD, CAPABILITY_PROMOTE_GREENFIELD_BUILD)
 internal const val MAX_GREENFIELD_BUILD_ATTEMPTS = 3
-internal const val MAX_GREENFIELD_BUILD_FILES = 12
 
 internal fun ConversationObjectiveRevision.buildAttention(
     workItemId: Int,

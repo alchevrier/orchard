@@ -1,5 +1,6 @@
 package com.orchard.backend.standards
 
+import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.resource.MachineResourceController
@@ -318,7 +319,9 @@ class StandardsPolicyServiceTest {
         override fun bindingProfile() = ModelBindingProfile(
             "test:exception", "test", "fixed-exception-model", 96_000, setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
-        override suspend fun executeRepositoryAnalysis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int) =
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+        ) =
             ModelGeneration(output, 100, 100)
     }
 }

@@ -1,5 +1,13 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.engineering.apiMethodHash
+import com.orchard.backend.engineering.gradleApiLinkageFailure
+import com.orchard.backend.engineering.capabilityRuntime
+import com.orchard.backend.engineering.capabilityMethodHash
+import com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic
+import com.orchard.backend.engineering.repositoryEvidenceAnchors
+import com.orchard.backend.engineering.contextFileExcerpt
+import com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic
 import com.orchard.backend.analysis.DISPOSITION_COMPLETE
 import com.orchard.backend.analysis.ExecutableWorkPackage
 import com.orchard.backend.analysis.ExecutableWorkPackageStore
@@ -32,10 +40,7 @@ import com.orchard.backend.attention.protectedPaths
 import com.orchard.backend.attention.AttentionAuthorityReference
 import com.orchard.backend.attention.evaluatePersistence
 import com.orchard.backend.attention.newPersistenceStopRecord
-import com.orchard.backend.company.CompanyControlService
-import com.orchard.backend.company.CompanyMutationStatus
-import com.orchard.backend.company.RISK_HIGH
-import com.orchard.backend.company.ROLE_IMPLEMENTER
+import com.orchard.backend.company.StaffAssignment
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.resource.ResourceAdmissionDecision
@@ -94,16 +99,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 private const val CODING_WORKFLOW_STEP_ID = "DELIVER_CHANGE:CODING_PATCH"
-private val GRADLE_FAILED_TASK = Regex("""Execution failed for task '(:[^'\s]+)'\.""")
-private val GRADLE_MISSING_API = Regex(""">\s*'(\S+ org\.gradle\.api\.[\w.]+\([^']*\))'""")
-
-internal fun gradleApiLinkageFailure(summary: String): Pair<String, String>? {
-    val cause = summary.substringAfter("* What went wrong:", "").substringBefore("\n* ")
-        .lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
-    val task = cause.firstOrNull()?.let { GRADLE_FAILED_TASK.matchEntire(it)?.groupValues?.get(1) } ?: return null
-    val method = cause.firstNotNullOfOrNull { GRADLE_MISSING_API.matchEntire(it)?.groupValues?.get(1) } ?: return null
-    return task to method
-}
 
 enum class CodingWorkerTickStatus {
     IDLE,
@@ -227,6 +222,17 @@ private data class CodingWorkerRunAuthority(
     val content: String,
 )
 
+interface CodingStaffing {
+    fun staffCoding(run: WorkflowRunView, lastAssignmentId: Long?, priorFailure: Boolean): CodingStaffingResult
+    fun provider(assignment: StaffAssignment): ModelProvider?
+}
+
+sealed interface CodingStaffingResult {
+    data class Assigned(val assignment: StaffAssignment) : CodingStaffingResult
+    data object RulesUnavailable : CodingStaffingResult
+    data object AssignmentUnavailable : CodingStaffingResult
+}
+
 class CodingWorkerService(
     private val workspace: WorkspaceStore,
     private val modelProviders: List<ModelProvider>,
@@ -236,7 +242,7 @@ class CodingWorkerService(
     private val json: Json = Json { encodeDefaults = true },
     private val systemPrompt: String = loadPrompt(),
     private val retryBudget: Int = DEFAULT_RETRY_BUDGET,
-    private val companyControl: CompanyControlService? = null,
+    private val companyControl: CodingStaffing? = null,
     private val repositoryAnalysis: RepositoryAnalysisService? = null,
     private val profileSettingsStore: ModelProfileSettingsStore = TransientModelProfileSettingsStore(),
     private val attemptStore: CodingWorkerAttemptStore = TransientCodingWorkerAttemptStore(),
@@ -593,7 +599,7 @@ class CodingWorkerService(
             if (review.inspectionHash != null) return review
             val basis = run.workDefinition?.definition?.greenfieldDelivery?.basis ?: return null
             val build = workspace.rootInspectionBuild(run.context.projectId, basis) ?: return null
-            workspace.inspectGradle(build, workspaceGateway)
+            workspaceGateway.inspectGradle(workspace, build)
             val current = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId } ?: return null
             if (repositoryAnalysis.plans().lastOrNull { it.runId == runId } != plan ||
                 attemptStore.latestAttempt(runId, plan.planId, plan.hash) != retry
@@ -846,19 +852,13 @@ class CodingWorkerService(
         }.singleOrNull { it.profileId == defaultProfile.id }
         val profile = effectiveModelExecutionProfile(defaultProfile, profileOverride)
         val assignment = companyControl?.let { company ->
-            if (company.compileRules(run.context.projectId).status != CompanyMutationStatus.RECORDED) {
-                return CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE)
+            val priorFailure = executions.any { it.claim.runId == run.runId && it.result?.status == CODING_EXECUTION_FAILED }
+            val lastAssignmentId = executions.lastOrNull { it.claim.runId == run.runId }?.claim?.assignmentId
+            when (val result = company.staffCoding(run, lastAssignmentId, priorFailure)) {
+                is CodingStaffingResult.Assigned -> result.assignment
+                CodingStaffingResult.RulesUnavailable -> return CodingWorkerTickResult(CodingWorkerTickStatus.STORAGE_UNAVAILABLE)
+                CodingStaffingResult.AssignmentUnavailable -> return CodingWorkerTickResult(CodingWorkerTickStatus.MODEL_FAILED)
             }
-            val priorFailures = executions.count { it.claim.runId == run.runId && it.result?.status == CODING_EXECUTION_FAILED }
-            val current = company.assignment(run.runId, ROLE_IMPLEMENTER)
-            if (current != null && priorFailures > 0 && current.assignmentId == executions.lastOrNull { it.claim.runId == run.runId }?.claim?.assignmentId) {
-                company.escalate(run.runId, ROLE_IMPLEMENTER, "The previous coding attempt failed verification or candidate application.")
-            }
-            if (company.assign(run.runId, ROLE_IMPLEMENTER, RISK_HIGH).status != CompanyMutationStatus.RECORDED) {
-                return CodingWorkerTickResult(CodingWorkerTickStatus.MODEL_FAILED)
-            }
-            company.assignment(run.runId, ROLE_IMPLEMENTER)
-                ?: return CodingWorkerTickResult(CodingWorkerTickStatus.MODEL_FAILED)
         }
         val modelProvider = resolveProvider(profile, profileOverride)
             ?: assignment?.let { companyControl?.provider(it) }
@@ -1809,7 +1809,7 @@ class CodingWorkerService(
         run: WorkflowRunView,
         binding: ModelBindingProfile,
         toolchainPolicy: ResolvedToolchainPolicy?,
-        assignment: com.orchard.backend.company.StaffAssignment?,
+        assignment: StaffAssignment?,
         executionPlan: RepositoryExecutionPlan?,
         workPackage: ExecutableWorkPackage?,
         requiredGradleProjects: List<String>,

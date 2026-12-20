@@ -1,5 +1,6 @@
 package com.orchard.backend
 
+import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.workspace.ACTION_CREATE
 import com.orchard.backend.workspace.AcceptanceCriterion
@@ -47,8 +48,6 @@ import com.orchard.backend.agent.GenesisRepositoryObservation
 import com.orchard.backend.analysis.FileRepositoryObjectiveAssessmentStore
 import com.orchard.backend.vector.ModelGeneration
 import com.orchard.backend.vector.ModelProvider
-import com.orchard.backend.vector.GenesisOutputMode
-import com.orchard.backend.vector.GenesisProposalOutputDomain
 import com.orchard.backend.vector.CatalogModelProvider
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.ModelBoundaryTraceEvent
@@ -146,21 +145,22 @@ class ProjectGenesisTest {
             val workspace = WorkspaceStore()
             createHierarchy(workspace)
             val outputs = ArrayDeque(listOf(corrupt, if (recovers) valid else corrupt))
-            val modes = mutableListOf<GenesisOutputMode>()
+            val formats = mutableListOf<ModelResponseFormat>()
             val model = object : ModelProvider by FakeGenesisModel("{}") {
                 override fun bindingProfile() = FakeGenesisModel("{}").bindingProfile().let {
                     it.copy(configuration = it.configuration + ("protocol" to "OLLAMA_NATIVE"))
                 }
-                override suspend fun executeGenesisProposal(
-                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain,
+                override suspend fun executeStructured(
+                    prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
                 ): ModelGeneration {
-                    modes += outputDomain.outputMode
+                    formats += format
                     return ModelGeneration(outputs.removeFirst(), 64, 64)
                 }
             }
             val result = GenesisIntelligenceService(workspace, model).propose(1,
                 GenesisProposalRequest("Create a local service.", recoverInvalidOutput = true))
-            assertEquals(listOf(GenesisOutputMode.NATIVE_SCHEMA_FINAL, GenesisOutputMode.JSON_OBJECT_FINAL), modes)
+            assertEquals(listOf(true, false), formats.map { it.schema != null })
+            assertTrue(formats.all { it.finalChannel && !it.allowPlainRetry })
             assertEquals(if (recovers) GenesisProposalStatus.CREATED else GenesisProposalStatus.INVALID_OUTPUT, result.status)
             assertEquals(!recovers, result.recoveryExhausted)
             assertEquals(GENESIS_CLASSIFICATION, workspace.snapshot(MESSAGE_READY).projectGenesis.single().phase)
@@ -176,8 +176,8 @@ class ProjectGenesisTest {
             override fun bindingProfile() = FakeGenesisModel("{}").bindingProfile().let {
                 it.copy(configuration = it.configuration + ("protocol" to "OPENAI_COMPATIBLE"))
             }
-            override suspend fun executeGenesisProposal(
-                prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, outputDomain: GenesisProposalOutputDomain,
+            override suspend fun executeStructured(
+                prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
             ): ModelGeneration {
                 calls++
                 return ModelGeneration("{}", 64, 1)

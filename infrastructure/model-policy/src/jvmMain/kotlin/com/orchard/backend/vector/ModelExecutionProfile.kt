@@ -6,18 +6,15 @@ import com.orchard.backend.ledger.sha256Utf8
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 const val MODEL_CAPABILITY_STRICT_JSON = "STRICT_JSON"
 
-data class RepositoryAnalysisOutputDomain(
-    val sourcePaths: Set<String>,
-    val evidenceHashes: Map<String, String>,
-) {
-    val evidencePaths: Set<String> get() = evidenceHashes.keys
+abstract class ModelTraceSink : AbstractCoroutineContextElement(Key) {
+    abstract fun record(stage: String, payload: String, details: Map<String, String> = emptyMap())
 
-    init {
-        require(evidencePaths.containsAll(sourcePaths)) { "Analysis source choices must be supplied evidence" }
-    }
+    companion object Key : CoroutineContext.Key<ModelTraceSink>
 }
 
 @Serializable

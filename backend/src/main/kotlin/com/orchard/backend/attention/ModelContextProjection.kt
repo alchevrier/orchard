@@ -25,12 +25,12 @@ fun compileContextQualityReport(
     }.toSet() + (correlation["evidence"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.get("path")?.jsonPrimitive?.content }
     val available = context.files.mapTo(hashSetOf()) { it.path }
     val missing = (requiredPaths - available).sorted()
-    val anchors = com.orchard.backend.agent.repositoryEvidenceAnchors(context, available)
+    val anchors = com.orchard.backend.engineering.repositoryEvidenceAnchors(context, available)
     val diagnostics = listOfNotNull(
         if (context.files.isEmpty()) "SOURCE_EVIDENCE_EMPTY: no source was supplied." else null,
         missing.takeIf { it.isNotEmpty() }?.let { "SOURCE_EVIDENCE_MISSING: ${it.joinToString()}." },
-        com.orchard.backend.agent.repositoryContextAdequacyDiagnostic(context),
-        com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(requiredAnchors, context),
+        com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic(context),
+        com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic(requiredAnchors, context),
     )
     val projection = runCatching { canonicalAttentionProjection(frame, context) }
     val orphanPaths = available - (correlations.flatMap { paths(it) }.toSet() + requiredPaths)
@@ -76,7 +76,7 @@ internal fun codingContextQualityReport(
 ): ContextQualityReport {
     return compileContextQualityReport(frame, context, context.files.mapTo(hashSetOf()) { it.path }, accounting, inputAllowanceTokens,
         transformations = listOf(ContextTransformation("final-provider-serialization", context.files.sumOf { it.content.encodeToByteArray().size }, context.files.map { it.path },
-            accounting.capacityEstablished && accounting.totalTokens <= inputAllowanceTokens, com.orchard.backend.agent.repositoryContextAdequacyDiagnostic(context) == null)))
+            accounting.capacityEstablished && accounting.totalTokens <= inputAllowanceTokens, com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic(context) == null)))
 }
 
 fun canonicalAttentionProjection(frame: JsonObject, context: CodingRepositoryContext): CanonicalAttentionProjection {

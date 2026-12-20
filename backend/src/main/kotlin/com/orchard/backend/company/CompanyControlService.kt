@@ -1,5 +1,7 @@
 package com.orchard.backend.company
 
+import com.orchard.backend.agent.CodingStaffing
+import com.orchard.backend.agent.CodingStaffingResult
 import com.orchard.backend.agent.CodingWorkspaceGateway
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
 import com.orchard.backend.vector.ModelProvider
@@ -92,7 +94,7 @@ class CompanyControlService(
     private val store: CompanyControlStore = TransientCompanyControlStore(),
     private val repositories: RepositoryBindingStore = TransientRepositoryBindingStore,
     private val workspaceGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
-) {
+) : CodingStaffing {
     init {
         store.loadEvents()
     }
@@ -289,7 +291,24 @@ class CompanyControlService(
             .lastOrNull { it.runId == runId && it.role == role && it.assignmentId !in escalated }
     }
 
-    fun provider(assignment: StaffAssignment): ModelProvider? = modelProviders.singleOrNull {
+    @Synchronized
+    override fun staffCoding(run: WorkflowRunView, lastAssignmentId: Long?, priorFailure: Boolean): CodingStaffingResult {
+        val runId = run.runId
+        if (compileRules(run.context.projectId).status != CompanyMutationStatus.RECORDED) {
+            return CodingStaffingResult.RulesUnavailable
+        }
+        if (priorFailure && lastAssignmentId != null && assignment(runId, ROLE_IMPLEMENTER)?.assignmentId == lastAssignmentId) {
+            val escalation = escalate(runId, ROLE_IMPLEMENTER, "The previous coding attempt failed verification or candidate application.")
+            if (escalation.status != CompanyMutationStatus.RECORDED) return CodingStaffingResult.AssignmentUnavailable
+        }
+        if (assign(runId, ROLE_IMPLEMENTER, RISK_HIGH).status != CompanyMutationStatus.RECORDED) {
+            return CodingStaffingResult.AssignmentUnavailable
+        }
+        val implementer = assignment(runId, ROLE_IMPLEMENTER) ?: return CodingStaffingResult.AssignmentUnavailable
+        return CodingStaffingResult.Assigned(implementer)
+    }
+
+    override fun provider(assignment: StaffAssignment): ModelProvider? = modelProviders.singleOrNull {
         modelBindingFingerprint(it.bindingProfile()) == assignment.bindingFingerprint
     }
 

@@ -1,8 +1,8 @@
 package com.orchard.backend.analysis
 
 import com.orchard.backend.agent.CodingRepositoryContext
-import com.orchard.backend.agent.CodingWorkspaceGateway
-import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.engineering.RepositoryReader
+import com.orchard.backend.engineering.LocalRepositoryReader
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
@@ -88,7 +88,7 @@ class RepositoryBaselineAnalysisService(
     private val workspace: WorkspaceStore,
     private val modelProviders: List<ModelProvider>,
     private val store: RepositoryBaselineAnalysisStore = TransientRepositoryBaselineAnalysisStore(),
-    private val workspaceGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
+    private val workspaceGateway: RepositoryReader = LocalRepositoryReader(),
     private val resourceController: MachineResourceController = MachineResourceController.unrestricted(),
     private val intelligenceImporter: RepositoryIntelligenceImporter = RepositoryIntelligenceImporter(workspace),
     private val profileSettingsStore: ModelProfileSettingsStore = TransientModelProfileSettingsStore(),

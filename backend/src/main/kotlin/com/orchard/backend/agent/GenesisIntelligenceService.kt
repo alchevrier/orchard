@@ -1,5 +1,6 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.engineering.RepositoryReader
 import com.orchard.backend.analysis.RepositoryCapabilityClaim
 import com.orchard.backend.analysis.RepositoryClaimEvidence
 import com.orchard.backend.analysis.RepositoryObjectiveAssessment
@@ -12,7 +13,7 @@ import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.resource.ResourceAdmissionDecision
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.ModelProvider
-import com.orchard.backend.vector.ModelBoundaryTrace
+import com.orchard.backend.vector.ModelTraceSink
 import com.orchard.backend.vector.ModelBoundaryTraceException
 import com.orchard.backend.vector.ModelBoundaryTraceStore
 import com.orchard.backend.vector.ModelOutputContract
@@ -113,7 +114,7 @@ interface GenesisRepositoryContextProvider {
 }
 
 class CodingGenesisRepositoryContextProvider(
-    private val workspaceGateway: CodingWorkspaceGateway,
+    private val workspaceGateway: RepositoryReader,
 ) : GenesisRepositoryContextProvider {
     override fun currentRevision(repositoryPath: String): String? = workspaceGateway.currentRevision(repositoryPath)
 
@@ -290,7 +291,7 @@ class GenesisIntelligenceService(
             return GenesisProposalResult(GenesisProposalStatus.INVALID_OUTPUT,
                 diagnostic = "Genesis authority changed before output recovery; no further inference was attempted.")
         }
-        currentCoroutineContext()[ModelBoundaryTrace]?.record("GENESIS_RECOVERY", first.diagnostic,
+        currentCoroutineContext()[ModelTraceSink]?.record("GENESIS_RECOVERY", first.diagnostic,
             mapOf("attempt" to "2", "outputMode" to GenesisOutputMode.JSON_OBJECT_FINAL.name))
         val recovered = generate(projectId,
             request.copy(outputMode = GenesisOutputMode.JSON_OBJECT_FINAL, recoverInvalidOutput = false), assessmentOnly, execution)
@@ -375,7 +376,7 @@ class GenesisIntelligenceService(
         }
         val prompt = promptContext.prompt
         val suppliedRepositoryContext = promptContext.repositoryContext
-        val trace = currentCoroutineContext()[ModelBoundaryTrace]
+        val trace = currentCoroutineContext()[ModelTraceSink]
         trace?.record("GENESIS_REQUEST", prompt, mapOf(
             "phase" to genesis.phase,
             "genesisRevision" to (genesis.revision?.revision ?: 0).toString(),
@@ -634,7 +635,7 @@ class GenesisIntelligenceService(
         return null
     }
 
-    private fun decodeProposalOutput(text: String, trace: ModelBoundaryTrace?, suppliedText: String): ProposalDecodeResult {
+    private fun decodeProposalOutput(text: String, trace: ModelTraceSink?, suppliedText: String): ProposalDecodeResult {
         val candidate = JSON_CODE_FENCE.matchEntire(text)?.groupValues?.get(1) ?: text
         trace?.record("GENESIS_NORMALIZED_CANDIDATE", candidate)
         val element = runCatching { strictJson.parseToJsonElement(candidate) }.getOrNull()

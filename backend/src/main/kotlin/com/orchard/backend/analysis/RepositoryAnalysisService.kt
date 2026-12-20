@@ -7,15 +7,15 @@ import com.orchard.backend.agent.CodingWorkerAttemptStore
 import com.orchard.backend.agent.CodingWorkerEvent
 import com.orchard.backend.agent.CodingWorkerExecutionView
 import com.orchard.backend.agent.CodingWorkerStore
-import com.orchard.backend.agent.CodingWorkspaceGateway
+import com.orchard.backend.engineering.RepositoryReader
 import com.orchard.backend.agent.CODING_ATTEMPT_BLOCKED
 import com.orchard.backend.agent.CODING_EXECUTION_COMPLETED
 import com.orchard.backend.agent.CODING_EXECUTION_FAILED
-import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.engineering.LocalRepositoryReader
 import com.orchard.backend.agent.codingWorkerExecutions
-import com.orchard.backend.agent.focusedContextExcerpt
-import com.orchard.backend.agent.contextFileExcerpt
-import com.orchard.backend.agent.repositoryContextAdequacyDiagnostic
+import com.orchard.backend.engineering.focusedContextExcerpt
+import com.orchard.backend.engineering.contextFileExcerpt
+import com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic
 import com.orchard.backend.reasoning.AnalysisReasoning
 import com.orchard.backend.reasoning.RepositoryAnalysisTaskContext
 import com.orchard.backend.reasoning.RepositoryForbiddenLiteralFact
@@ -29,7 +29,7 @@ import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.ModelBindingProfile
-import com.orchard.backend.vector.ModelBoundaryTrace
+import com.orchard.backend.vector.ModelTraceSink
 import com.orchard.backend.vector.ModelBoundaryTraceException
 import com.orchard.backend.vector.ModelBoundaryTraceStore
 import com.orchard.backend.vector.ModelGeneration
@@ -150,7 +150,7 @@ class RepositoryAnalysisService(
     private val workspace: WorkspaceStore,
     private val modelProviders: List<ModelProvider>,
     private val planStore: RepositoryExecutionPlanStore = TransientRepositoryExecutionPlanStore(),
-    private val workspaceGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
+    private val workspaceGateway: RepositoryReader = LocalRepositoryReader(),
     private val resourceController: MachineResourceController = MachineResourceController.unrestricted(),
     private val json: Json = Json { encodeDefaults = true; ignoreUnknownKeys = false },
     private val systemPrompt: String = loadPrompt(),
@@ -507,14 +507,15 @@ class RepositoryAnalysisService(
             .filter { it.state in ACTIONABLE_STATES && it.context.workspaceReservation != null }
             .singleOrNull { it.runId == runId }
             ?: return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.IDLE, runId)
-        val workspacePath = requireNotNull(run.context.workspaceReservation).path
+        val reservation = requireNotNull(run.context.workspaceReservation)
+        val workspacePath = reservation.path
         val currentRevision = workspaceGateway.currentRevision(workspacePath)
             ?: return RepositoryAnalysisTickResult(
                 RepositoryAnalysisTickStatus.CONTEXT_UNAVAILABLE,
                 run.runId,
                 diagnostic = "The reserved repository revision is unavailable.",
             )
-        val pinnedRevision = run.context.workspaceReservation.baseRevision.takeIf { it.isNotBlank() }
+        val pinnedRevision = reservation.baseRevision.takeIf { it.isNotBlank() }
         val baseRevision = if (repositoryIntelligenceImporter != null) pinnedRevision ?: currentRevision else currentRevision
         val intelligenceGraph = repositoryIntelligenceImporter?.compatible(run.context.projectId, baseRevision)
         if (repositoryIntelligenceImporter != null && intelligenceGraph == null) {
@@ -880,7 +881,7 @@ class RepositoryAnalysisService(
             ?: runCatching { ModelProfileResolver.resolve(profile, modelProviders) }.getOrNull()
             ?: return RepositoryAnalysisTickResult(RepositoryAnalysisTickStatus.NO_COMPATIBLE_MODEL, run.runId)
         val binding = provider.bindingProfile()
-        val requiredEvidenceAnchors = com.orchard.backend.agent.repositoryEvidenceAnchors(context, analysisPaths)
+        val requiredEvidenceAnchors = com.orchard.backend.engineering.repositoryEvidenceAnchors(context, analysisPaths)
         val contextTransformations = mutableListOf<com.orchard.backend.attention.ContextTransformation>()
         val inputAllowance = if (correctionPaths == null) profile.inputBudgetTokens * 70 / 100 else profile.inputBudgetTokens
         val budgetPolicy = if (correctionPaths == null) "analysis-input-allocation-v1:70-percent" else "focused-correction-input-v1:100-percent"
@@ -901,7 +902,7 @@ class RepositoryAnalysisService(
             run.workDefinition?.definition?.acceptanceCriteria?.map { it.verification }.orEmpty(),
         )
         fun promptFor(candidate: CodingRepositoryContext): String =
-            "$systemPrompt\n${com.orchard.backend.vector.ModelOutputContract.REPOSITORY_ANALYSIS_CANDIDATE.instructionFor(brief.outputDomain(candidate))}\n\nAuthoritative repository analysis envelope:\n${envelopeFor(candidate)}"
+            "$systemPrompt\n${analysisInstruction(brief.outputDomain(candidate))}\n\nAuthoritative repository analysis envelope:\n${envelopeFor(candidate)}"
         val minimumEnvelopeAccounting = accountModelInput(promptFor(context.copy(files = context.files.filter { it.path in analysisPaths }.map {
             it.copy(content = "", matchedDeclarations = emptyList())
         })), binding)
@@ -945,7 +946,7 @@ class RepositoryAnalysisService(
             )
         }
         val queryTokens = repositoryAnalysisTokens(query)
-        val evidenceAnchors = com.orchard.backend.agent.repositoryEvidenceAnchors(context, analysisPaths)
+        val evidenceAnchors = com.orchard.backend.engineering.repositoryEvidenceAnchors(context, analysisPaths)
         val boundedContext = compactRepositoryContextToBudget(
             context,
             inputAllowance,
@@ -954,13 +955,13 @@ class RepositoryAnalysisService(
             fileContentCompactor = { file, maxBytes -> contextFileExcerpt(file, queryTokens, maxBytes) },
             contextAdequacy = { candidate ->
                 repositoryContextAdequacyDiagnostic(candidate) == null &&
-                    com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(evidenceAnchors, candidate) == null &&
+                    com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic(evidenceAnchors, candidate) == null &&
                     brief.relationshipAssignment?.retainedBy(candidate) != false
             },
             tokenCounter = { accountModelInput(it, binding).totalTokens },
             onCandidate = { stage, candidate, fits, adequate -> contextTransformations += com.orchard.backend.attention.ContextTransformation(
                 stage, candidate.files.sumOf { it.content.encodeToByteArray().size }, candidate.files.map { it.path }, fits, adequate,
-                com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(requiredEvidenceAnchors, candidate),
+                com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic(requiredEvidenceAnchors, candidate),
             ) },
             promptFor = ::promptFor,
         ) ?: return blockAttempt(
@@ -1007,7 +1008,7 @@ class RepositoryAnalysisService(
             run.runId,
             diagnostic = "The repository analysis execution could not record its durable running attempt.",
         )
-        val trace = currentCoroutineContext()[ModelBoundaryTrace]
+        val trace = currentCoroutineContext()[ModelTraceSink]
         val startedAt = System.nanoTime()
         val generation = try {
             lease.use {

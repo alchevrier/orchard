@@ -1,9 +1,9 @@
 package com.orchard.backend.attention
 
-import com.orchard.backend.agent.GradleScaffoldCompileEvidence
-import com.orchard.backend.agent.GradleScaffoldCompileRequirement
-import com.orchard.backend.agent.gradleScaffoldCompileRequirement
-import com.orchard.backend.agent.gradleApiLinkageFailure
+import com.orchard.backend.engineering.GradleScaffoldCompileEvidence
+import com.orchard.backend.engineering.GradleScaffoldCompileRequirement
+import com.orchard.backend.engineering.gradleApiLinkageFailure
+import com.orchard.backend.engineering.gradleScaffoldCompileRequirement
 import com.orchard.backend.workspace.AcceptanceCriterion
 import com.orchard.backend.workspace.ArchitectureComponent
 import com.orchard.backend.workspace.ArchitectureDecision

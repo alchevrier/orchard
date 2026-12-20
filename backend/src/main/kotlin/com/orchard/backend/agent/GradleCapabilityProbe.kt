@@ -3,150 +3,42 @@ package com.orchard.backend.agent
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.attention.AttentionClaim
 import com.orchard.backend.attention.AttentionCondition
-import com.orchard.backend.attention.attentionGraph
 import com.orchard.backend.attention.AttentionEvaluation
 import com.orchard.backend.attention.AttentionEvidence
 import com.orchard.backend.attention.AttentionEvidenceKind
 import com.orchard.backend.attention.AttentionFact
 import com.orchard.backend.attention.AttentionRequirement
 import com.orchard.backend.attention.CapabilityDecision
-import com.orchard.backend.attention.BuildCapabilities
-import com.orchard.backend.attention.BuildTarget
-import com.orchard.backend.attention.CapabilityAdapter
-import com.orchard.backend.attention.CapabilityObservation
-import com.orchard.backend.attention.CapabilityQuestion
-import com.orchard.backend.attention.DEPENDENCY_AVAILABLE
-import com.orchard.backend.attention.INVOCATION_SUPPORTED
-import com.orchard.backend.attention.INVOCATION_WITHOUT_PROVIDER
-import com.orchard.backend.attention.LanguageToolchain
-import com.orchard.backend.attention.ProbeProposal
-import com.orchard.backend.attention.ToolIdentity
+import com.orchard.backend.attention.DependencyTrial
 import com.orchard.backend.attention.OutcomeChallenge
+import com.orchard.backend.attention.attentionGraph
+import com.orchard.backend.engineering.DependencyObservation
+import com.orchard.backend.engineering.GradleCapabilities
+import com.orchard.backend.engineering.GradleCapabilityReceipt
+import com.orchard.backend.engineering.apiMethodHash
+import com.orchard.backend.engineering.apiScript
+import com.orchard.backend.engineering.capabilityFlags
+import com.orchard.backend.engineering.capabilityMethodHash
+import com.orchard.backend.engineering.capabilityRuntime
+import com.orchard.backend.engineering.capabilityScript
+import com.orchard.backend.engineering.omissionMethodHash
+import com.orchard.backend.engineering.omissionScript
+import com.orchard.backend.reasoning.PlanningReconciliation
+import com.orchard.backend.reasoning.requirements
+import com.orchard.backend.workspace.CompileSuccessor
+import com.orchard.backend.workspace.DependencyJustification
+import com.orchard.backend.workspace.FileGreenfieldBuildReceiptStore
 import com.orchard.backend.workspace.GreenfieldBuildReceipt
-import com.orchard.backend.workspace.capabilityCriteria
-import com.orchard.backend.workspace.DependencyObservation
-import com.orchard.backend.workspace.requirements
-import com.orchard.backend.workspace.PlanningReconciliation
+import com.orchard.backend.workspace.GreenfieldPlanningContext
+import com.orchard.backend.workspace.ModelExecutionObservation
 import com.orchard.backend.workspace.WorkDefinitionSubmission
+import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.capabilityCriteria
 import com.orchard.backend.workspace.requiresPackage
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.time.Instant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-
-@Serializable
-internal data class CompileArtifact(val name: String, val hash: String)
-
-@Serializable
-internal data class GradlePlanningFacts(
-    val receiptHash: String,
-    val compilerJava: String,
-    val release: Int?,
-    val target: String,
-    val mainRoots: List<String>,
-    val testRoots: List<String>,
-    val compileArtifacts: List<String>,
-    val packageExamples: List<String>,
-)
-
-@Serializable
-internal data class GradleCapabilities(
-    val gradleVersion: String,
-    val daemonJava: String,
-    val compilerJava: String,
-    val compilerMajor: Int,
-    val release: Int?,
-    val target: String,
-    val testJava: String,
-    val mainRoots: List<String>,
-    val testRoots: List<String>,
-    val artifacts: List<CompileArtifact>,
-    val packages: List<String>,
-    val complete: Boolean,
-)
-
-@Serializable
-internal data class GradleCapabilityReceipt(
-    val buildHash: String,
-    val methodHash: String,
-    val runtime: String,
-    val outputHash: String,
-    val observed: GradleCapabilities,
-    val observedAt: String = Instant.now().toString(),
-) {
-    val hash: String by lazy { sha256Content(Json.encodeToString(this)) }
-    val environment: Map<String, String> by lazy {
-        mapOf("compiler" to observed.compilerJava, "classpath" to sha256Content(Json.encodeToString(observed.artifacts)),
-            "gradle" to observed.gradleVersion, "runtime" to runtime, "release" to observed.release.toString(),
-            "target" to observed.target)
-    }
-
-    fun planningFacts(missingPackage: String? = null): GradlePlanningFacts {
-        val namespace = missingPackage?.split('.')?.take(2)?.joinToString(".")
-        val examples = observed.packages.asSequence().filter { it.length <= 100 }
-            .filter { namespace == null || it.startsWith("$namespace.") }
-            .sortedWith(compareBy<String> { name -> name.count { it == '.' } }.thenBy { it })
-            .take(if (namespace == null) 48 else 192).toList()
-        return GradlePlanningFacts(hash, observed.compilerJava, observed.release, observed.target,
-            observed.mainRoots, observed.testRoots, observed.artifacts.map { it.name }, examples)
-    }
-
-    private val buildTarget: BuildTarget by lazy {
-        val java = LanguageToolchain(
-            processor = ToolIdentity("java-compiler", observed.compilerJava),
-            platform = "jvm:${observed.release ?: observed.target}",
-            sourceRoots = observed.mainRoots.toSet(), sourceSuffixes = setOf(".java"),
-        )
-        BuildTarget(buildHash, ToolIdentity("gradle", observed.gradleVersion), mapOf("java" to java))
-    }
-
-    val capabilities: BuildCapabilities by lazy { capabilitiesFor(emptyList()) }
-
-    fun capabilitiesFor(trials: List<DependencyObservation>): BuildCapabilities {
-        val availability = reader(DEPENDENCY_AVAILABLE, capabilityMethodHash) { question ->
-            val present = question.subject in observed.packages
-            CapabilityObservation(ProbeProposal(question, methodHash, environment), hash, present.takeIf { it || observed.complete })
-        }
-        fun invocation(operation: String) = reader(operation, omissionMethodHash) { question ->
-            val trial = trials.singleOrNull {
-                it.applicableTo(this) && it.check.path == question.claimId &&
-                    it.check.subject(it.prerequisite) == question.subject
-            } ?: return@reader null
-            val result = if (operation == INVOCATION_SUPPORTED) trial.trial.withDependency else trial.trial.withoutDependency
-            val measured = when (result) {
-                CapabilityDecision.SUPPORTED -> true
-                CapabilityDecision.CONTRADICTED -> false
-                CapabilityDecision.UNRESOLVED -> null
-            }
-            CapabilityObservation(ProbeProposal(question, trial.methodHash, environment), trial.hash, measured)
-        }
-        return BuildCapabilities(buildTarget, listOf(availability, invocation(INVOCATION_SUPPORTED),
-            invocation(INVOCATION_WITHOUT_PROVIDER)))
-    }
-
-    private fun reader(
-        capability: String, version: String,
-        read: (CapabilityQuestion<Boolean>) -> CapabilityObservation<Boolean>?,
-    ) = object : CapabilityAdapter {
-        override val target = requireNotNull(buildTarget.forLanguage("java"))
-        override val operation = capability
-        override val scope = "main"
-        override val method = version
-        override val environment = this@GradleCapabilityReceipt.environment + ("runtime" to capabilityRuntime)
-        override fun observe(question: CapabilityQuestion<Boolean>) = read(question)
-    }
-
-    fun sourceDiagnostic(path: String): String? {
-        if (!path.endsWith(".java")) return null
-        val test = path.startsWith("src/test/") || path.startsWith("src/integrationTest/")
-        val roots = if (test) observed.testRoots else observed.mainRoots + observed.testRoots
-        if (roots.none { path.startsWith("$it/") }) {
-            return "$path is outside the observed Java source roots. Test roots scheduled by :test: ${observed.testRoots}."
-        }
-        return null
-    }
-}
 
 internal fun compilePrerequisites(
     plan: RepositoryExecutionPlan,
@@ -199,26 +91,6 @@ internal fun compilePrerequisites(
     return plan.attentionGraph(requirements).evaluate(observations)
 }
 
-private val script by lazy {
-    checkNotNull(GradleCapabilities::class.java.getResourceAsStream("/verification/gradle-capabilities.init.gradle"))
-        .bufferedReader().use { it.readText() }
-}
-private val flags = listOf("--offline", "--no-daemon", "--dry-run", "--no-build-cache", "--no-configuration-cache",
-    "-Porg.gradle.java.installations.auto-download=false")
-internal val capabilityMethodHash by lazy { sha256Content("$script\n${flags.joinToString(" ")}") }
-internal val capabilityRuntime get() = Runtime.version().toString()
-
-private val apiScript by lazy {
-    checkNotNull(GradleCapabilities::class.java.getResourceAsStream("/verification/gradle-api-checks.init.gradle"))
-        .bufferedReader().use { it.readText() }
-}
-internal val apiMethodHash by lazy { sha256Content("java-invocation-v1\n$capabilityMethodHash\n$apiScript") }
-private val omissionScript by lazy {
-    checkNotNull(GradleCapabilities::class.java.getResourceAsStream("/verification/gradle-omission.init.gradle"))
-        .bufferedReader().use { it.readText() }
-}
-internal val omissionMethodHash by lazy { sha256Content("$apiMethodHash\n$omissionScript") }
-
 @Serializable
 internal data class ApiDiscovery(val candidates: List<JavaApiCheck>)
 
@@ -235,10 +107,6 @@ private fun JavaApiCheck.source(index: Int): String {
     val prefix = if (result == "void") "" else "return "
     return "class ApiCheck$index { static $result check(${inputs.joinToString()}) throws Throwable { $prefix$call($args); } }"
 }
-
-internal fun GreenfieldBuildReceipt.supportsRootInspection(): Boolean =
-    passed && gradleCompileEvidence?.requirement?.projectPaths == listOf(":") &&
-        gradleCompileEvidence.testDiscovery?.observedTaskPaths == listOf(":test")
 
 internal fun CodingWorkspaceGateway.inspectRootGradle(
     path: String, receipt: GreenfieldBuildReceipt, checkoutCurrent: () -> Boolean,
@@ -269,11 +137,11 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
             Files.write(directory.resolve("omit.txt"), omit)
         }
         Files.writeString(init, when {
-            omit.isNotEmpty() -> "$script\n$apiScript\n$omissionScript"
-            checks.isNotEmpty() -> "$script\n$apiScript"
-            else -> script
+            omit.isNotEmpty() -> "$capabilityScript\n$apiScript\n$omissionScript"
+            checks.isNotEmpty() -> "$capabilityScript\n$apiScript"
+            else -> capabilityScript
         })
-        val command = test.copy(arguments = (test.arguments + flags).distinct() +
+        val command = test.copy(arguments = (test.arguments + capabilityFlags).distinct() +
             listOf("--init-script", init.toString(), "-Dorchard.capabilities.report=$report"))
         val result = executeVerification(path, command)
         require(result.exitCode == 0) { "Offline Gradle inspection failed (${result.outputHash}): ${result.summary.takeLast(800)}" }
@@ -313,4 +181,66 @@ internal fun CodingWorkspaceGateway.inspectRootGradle(
         listOf(directory.resolve("checks.txt"), directory.resolve("controls.txt"), directory.resolve("omit.txt"),
             directory.resolve("candidate.txt"), report, init, directory).forEach(Files::deleteIfExists)
     }
+}
+
+internal fun CodingWorkspaceGateway.inspectGradle(workspace: WorkspaceStore, build: GreenfieldBuildReceipt) =
+    probeGradle(workspace, build, workspace.inspectionStore)
+
+private fun CodingWorkspaceGateway.probeGradle(
+    workspace: WorkspaceStore, build: GreenfieldBuildReceipt, store: FileGreenfieldBuildReceiptStore,
+    checks: List<JavaApiCheck> = emptyList(),
+    omit: List<String> = emptyList(),
+    reportControls: (List<CapabilityDecision>) -> Unit = {},
+    reportChecks: (List<CapabilityDecision>) -> Unit = {},
+): GradleCapabilityReceipt {
+    val checkout = requireNotNull(workspace.verifiedGreenfieldBuildWorkspace(build)) { "The verified scaffold checkout is unavailable." }
+    fun current() = workspace.inspectionCheckoutCurrent(build, checkout)
+    require(current()) { "The promoted scaffold changed before inspection." }
+    return if (checks.isNotEmpty()) inspectRootGradle(checkout, build, ::current, checks, reportChecks, omit, reportControls)
+    else store.inspect(build.hash) { inspectRootGradle(checkout, build, ::current) }
+}
+
+internal fun CodingWorkspaceGateway.challengeDependencies(
+    workspace: WorkspaceStore,
+    context: GreenfieldPlanningContext,
+    reasons: List<DependencyJustification>,
+): List<DependencyObservation> {
+    val store = workspace.inspectionStore
+    val build = requireNotNull(workspace.rootInspectionBuild(context.genesis.projectId, context.basis))
+    val receipt = requireNotNull(context.inspection)
+    require(store.inspection(build.hash)?.hash == receipt.hash) { "Dependency inspection is stale." }
+    return store.challenge(receipt, reasons) { batch ->
+        var normal = emptyList<CapabilityDecision>()
+        var controls = emptyList<CapabilityDecision>()
+        val probe = probeGradle(workspace, build, store, batch.map { it.check }, batch.map { it.prerequisite },
+            reportControls = { controls = it }, reportChecks = { normal = it })
+        require(probe.observed == receipt.observed && probe.runtime == receipt.runtime) {
+            "The resolved environment changed during the dependency challenge."
+        }
+        batch.mapIndexed { index, reason ->
+            DependencyObservation(receipt.hash, probe.methodHash, reason.prerequisite, reason.check,
+                probe.outputHash, probe.observedAt, DependencyTrial(normal[index], controls[index]))
+        }
+    }
+}
+
+internal fun CodingWorkspaceGateway.reconcilePlanning(
+    workspace: WorkspaceStore, link: CompileSuccessor, basis: String, execution: ModelExecutionObservation,
+    checks: List<JavaApiCheck>,
+): PlanningReconciliation {
+    val history = workspace.compilePlanningHistory(link)
+    require(history.lastOrNull() == execution && execution.schemaValid)
+    val context = requireNotNull(workspace.compileSuccessorContext(execution.workItemId, link))
+    val build = requireNotNull(workspace.rootInspectionBuild(context.genesis.projectId, context.basis))
+    require(context.discoveryBasis(history.dropLast(1)) == basis && context.reconciliation == null)
+    require(checks.size in 1..3 && checks.all { it.validFor(link.affectedPaths) })
+    val store = workspace.inspectionStore
+    store.reconcile(execution.executionId) {
+        var outcomes = emptyList<CapabilityDecision>()
+        val probe = probeGradle(workspace, build, store, checks) { outcomes = it }
+        val selected = checks.getOrNull(outcomes.indexOf(CapabilityDecision.SUPPORTED))
+        PlanningReconciliation(basis, execution.executionId, link.inspectionHash, selected?.owner ?: "UNRESOLVED",
+            probe, checks, outcomes).evaluated(context.definition, requireNotNull(context.inspection), requireNotNull(context.successor))
+    }
+    return requireNotNull(store.reconciliation(execution.executionId))
 }

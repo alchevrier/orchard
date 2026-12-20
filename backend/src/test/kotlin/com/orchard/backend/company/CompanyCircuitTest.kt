@@ -1,5 +1,6 @@
 package com.orchard.backend.company
 
+import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.workspaceApi
 import com.orchard.backend.promoteAcceptedAudit
 import com.orchard.backend.analysis.DISPOSITION_PARTIALLY_IMPLEMENTED
@@ -35,6 +36,7 @@ import com.orchard.backend.agent.CodingContextFile
 import com.orchard.backend.agent.CodingRepositoryContext
 import com.orchard.backend.agent.CodingPatchProposal
 import com.orchard.backend.agent.CodingTextReplacement
+import com.orchard.backend.agent.CodingStaffingResult
 import com.orchard.backend.agent.CodingWorkerService
 import com.orchard.backend.agent.CodingWorkerTickStatus
 import com.orchard.backend.agent.CodingWorkspaceGateway
@@ -164,7 +166,7 @@ class CompanyCircuitTest {
                     val required = citationSchema.getValue("required").jsonArray.map { it.jsonPrimitive.content }.toSet()
                     assertEquals(setOf("path", "observation", "contentHash"), required)
                 }
-                val generated = scenario.executeRepositoryAnalysis(prompt, 4_000, 28_000)
+                val generated = scenario.analysis(prompt)
                 val candidate = Json.parseToJsonElement(generated.text).jsonObject
                 val citation = candidate.getValue("evidence").jsonArray.single().jsonObject
                 val readme = supplied.files.single { it.path == "README.md" }
@@ -360,7 +362,7 @@ class CompanyCircuitTest {
                 assertEquals(1, model.analysisCallCount)
                 val envelope = Json.parseToJsonElement(model.analysisPrompts.single().substringAfter("Authoritative repository analysis envelope:\n")).jsonObject
                 val supplied = Json.decodeFromJsonElement(CodingRepositoryContext.serializer(), envelope.getValue("repositoryContext"))
-                assertEquals(null, com.orchard.backend.agent.repositoryContextAdequacyDiagnostic(supplied))
+                assertEquals(null, com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic(supplied))
                 val file = supplied.files.single()
                 assertTrue(file.content.contains("return 42"))
                 assertTrue(file.content.contains("// Orchard source lines "))
@@ -669,11 +671,11 @@ class CompanyCircuitTest {
                 CodingContextFile(paths[1], preamble + "fun consume() = produce() + 1\n"),
                 CodingContextFile(paths[2], preamble + "fun regression() { check(consume() == 43) }\n"),
             ), 0)
-            val anchors = com.orchard.backend.agent.repositoryEvidenceAnchors(originals, paths.toSet())
+            val anchors = com.orchard.backend.engineering.repositoryEvidenceAnchors(originals, paths.toSet())
             if (!oversizedBody) {
-                val excerpts = originals.copy(files = originals.files.map { it.copy(content = com.orchard.backend.agent.contextFileExcerpt(it, setOf("produce", "consume", "regression"), 1_024)) })
-                assertEquals(anchors, com.orchard.backend.agent.repositoryEvidenceAnchors(excerpts, paths.toSet()))
-                assertEquals(null, com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(anchors, excerpts))
+                val excerpts = originals.copy(files = originals.files.map { it.copy(content = com.orchard.backend.engineering.contextFileExcerpt(it, setOf("produce", "consume", "regression"), 1_024)) })
+                assertEquals(anchors, com.orchard.backend.engineering.repositoryEvidenceAnchors(excerpts, paths.toSet()))
+                assertEquals(null, com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic(anchors, excerpts))
             }
             val gateway = object : CodingWorkspaceGateway by LocalCodingWorkspaceGateway() {
                 override fun collectAnalysisContext(workspacePath: String, query: String, selectors: List<com.orchard.backend.workspace.RepositoryEvidenceSelector>) =
@@ -698,7 +700,7 @@ class CompanyCircuitTest {
                 val envelope = Json.parseToJsonElement(model.analysisPrompts.single().substringAfter("Authoritative repository analysis envelope:\n")).jsonObject
                 val supplied = Json.decodeFromJsonElement(CodingRepositoryContext.serializer(), envelope.getValue("repositoryContext"))
                 assertEquals(paths.toSet(), supplied.files.map { it.path }.toSet())
-                assertEquals(null, com.orchard.backend.agent.repositoryEvidenceRetentionDiagnostic(anchors, supplied))
+                assertEquals(null, com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic(anchors, supplied))
                 assertTrue(supplied.files.sumOf { it.content.length } < originals.files.sumOf { it.content.length })
                 assertEquals(originals.files.map { it.contentHash }, supplied.files.map { it.contentHash })
                 assertTrue(supplied.files.all { it.content.contains("// Orchard source lines") })
@@ -857,9 +859,8 @@ class CompanyCircuitTest {
             CodingContextFile(paths.last(), "promote when observed"))
         val prompts = mutableListOf<String>()
         val model = object : ModelProvider by RejectingAnalysisModel() {
-            override suspend fun executeRepositoryAnalysis(
-                prompt: String, maxOutputTokens: Int, contextWindowTokens: Int,
-                outputDomain: com.orchard.backend.vector.RepositoryAnalysisOutputDomain,
+            override suspend fun executeStructured(
+                prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
             ): ModelGeneration {
                 prompts += prompt
                 val output = Json.encodeToString(RepositoryAnalysisCandidate(
@@ -1093,7 +1094,7 @@ class CompanyCircuitTest {
         val supported = compactRepositoryContextToBudget(
             context, 12_000, setOf("src/Owner.kt"),
             tokenCounter = { com.orchard.backend.vector.accountModelInput(it, binding).totalTokens },
-            contextAdequacy = { com.orchard.backend.agent.repositoryContextAdequacyDiagnostic(it) == null },
+            contextAdequacy = { com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic(it) == null },
             promptFor = ::render,
         )
         assertEquals(context, supported)
@@ -1640,6 +1641,35 @@ class CompanyCircuitTest {
     }
 
     @Test
+    fun `coding staffing escalates the failed assignment only once and stops if escalation cannot be recorded`() = runTest {
+        val state = createTempDirectory("orchard-staffing-state-")
+        val bindings = FileRepositoryBindingStore(state)
+        val workspace = workspace(state, bindings)
+        createProjectAndEpic(workspace)
+        admitGenesis(workspace)
+        val events = TransientCompanyControlStore()
+        var rejectEscalation = true
+        val store = object : CompanyControlStore by events {
+            override fun append(event: CompanyControlEvent) {
+                if (rejectEscalation && event.escalation != null) error("Escalation storage unavailable")
+                events.append(event)
+            }
+        }
+        val company = CompanyControlService(workspace, listOf(ScenarioStaffModel()), store, bindings)
+        val circuit = CompanyCircuitService(workspace, company, createTempDirectory("orchard-staffing-projects-"))
+        assertEquals(CompanyCircuitStatus.STARTED, circuit.start(1).status)
+        val run = workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+        val initial = company.staffCoding(run, null, false) as CodingStaffingResult.Assigned
+        val failedId = initial.assignment.assignmentId
+        assertEquals(CodingStaffingResult.AssignmentUnavailable, company.staffCoding(run, failedId, true))
+        rejectEscalation = false
+        val replacement = company.staffCoding(run, failedId, true) as CodingStaffingResult.Assigned
+        assertTrue(replacement.assignment.assignmentId != failedId)
+        assertEquals(replacement, company.staffCoding(run, failedId, true))
+        assertEquals(listOf(failedId), company.projectView(1).escalations.map { it.fromAssignmentId })
+    }
+
+    @Test
     fun `company repairs failed work and audit violations before local promotion`() = runTest {
         val state = createTempDirectory("orchard-company-acceptance-state-")
         val projects = createTempDirectory("orchard-company-acceptance-projects-")
@@ -1712,6 +1742,9 @@ class CompanyCircuitTest {
         assertEquals(CodingWorkerTickStatus.CANDIDATE_COMPLETED, worker.tick().status)
         assertEquals(2, staff.codingCallCount)
         val secondAttempt = worker.executions().last()
+        val firstAssignmentId = assertNotNull(firstCodingAttempt.execution?.claim?.assignmentId)
+        assertFalse(company.projectView(1).escalations.any { it.fromAssignmentId == firstAssignmentId })
+        assertEquals(firstAssignmentId, secondAttempt.claim.assignmentId)
         assertEquals(
             CodingWorkerTickStatus.CANDIDATE_COMPLETED,
             requireNotNull(secondAttempt.result).let { CodingWorkerTickStatus.CANDIDATE_COMPLETED },
@@ -2115,10 +2148,8 @@ class CompanyCircuitTest {
             capabilities = setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
 
-        override suspend fun executeRepositoryAnalysis(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
         ): ModelGeneration {
             analysisCallCount++
             analysisPrompts += prompt
@@ -2142,10 +2173,8 @@ class CompanyCircuitTest {
             capabilities = setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
 
-        override suspend fun executeRepositoryAnalysis(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
         ): ModelGeneration {
             analysisCallCount++
             throw CancellationException("cancelled for test")
@@ -2174,11 +2203,15 @@ class CompanyCircuitTest {
 
         override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = "{}"
 
-        override suspend fun executeCodingPatch(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
-        ): ModelGeneration {
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+        ): ModelGeneration = when (format.versionedId) {
+            "repository-analysis-candidate-v4" -> analysis(prompt)
+            "bounded-coding-tool-batch-v1", "bounded-literal-replacements-v1", "json-object-v1" -> codingPatch(prompt)
+            else -> error("Unexpected scenario contract: ${format.versionedId}")
+        }
+
+        private fun codingPatch(prompt: String): ModelGeneration {
             codingPrompts += prompt
             if (codingCalls == 1) {
                 assertTrue(prompt.contains("priorRejectedCodingDiagnostic"))
@@ -2230,11 +2263,7 @@ class CompanyCircuitTest {
             return ModelGeneration(output, prompt.length, output.length)
         }
 
-        override suspend fun executeRepositoryAnalysis(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
-        ): ModelGeneration {
+        fun analysis(prompt: String): ModelGeneration {
             analysisPrompts += prompt
             val contentHash = requireNotNull(
                 Regex("\\\"path\\\":\\\"build\\.gradle\\.kts\\\",\\\"content\\\":.*?\\\"contentHash\\\":\\\"([0-9a-f]{64})\\\"")

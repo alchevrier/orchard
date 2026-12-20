@@ -40,6 +40,7 @@ import com.orchard.backend.agent.WorkPackageDesignInvalidationStore
 import com.orchard.backend.attention.FilePersistenceStopStore
 import com.orchard.backend.agent.FileToolchainPolicyCatalog
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.engineering.LocalRepositoryReader
 import com.orchard.backend.analysis.FileRepositoryExecutionPlanStore
 import com.orchard.backend.analysis.FileExecutableWorkPackageStore
 import com.orchard.backend.analysis.FileRepositoryAnalysisAttemptStore
@@ -249,7 +250,10 @@ fun main() {
         modelProfileSettingsStore,
         resourceController,
     )
-    val codingWorkspaceGateway = LocalCodingWorkspaceGateway(FileToolchainPolicyCatalog(OrchardPaths.TOOLCHAIN_POLICY_PACKS_DIR))
+    val repositoryReader = LocalRepositoryReader()
+    val codingWorkspaceGateway = LocalCodingWorkspaceGateway(
+        FileToolchainPolicyCatalog(OrchardPaths.TOOLCHAIN_POLICY_PACKS_DIR), repositoryReader,
+    )
     val repositoryObjectiveAssessmentStore = FileRepositoryObjectiveAssessmentStore(OrchardPaths.WORKSPACE_DIR)
     val repositoryIntelligenceImporter = RepositoryIntelligenceImporter(
         workspace,
@@ -258,13 +262,13 @@ fun main() {
         traceStore = FileRepositoryIntelligenceTraceStore(OrchardPaths.WORKSPACE_DIR),
     )
     workspace.configureRepositoryCoordinateAdmission(
-        RepositoryIntelligenceCoordinateAdmission(repositoryIntelligenceImporter),
+        RepositoryIntelligenceCoordinateAdmission(repositoryIntelligenceImporter, repositoryReader),
     )
     val genesisIntelligence = GenesisIntelligenceService(
         workspace,
         modelProviders,
         resourceController,
-        CodingGenesisRepositoryContextProvider(codingWorkspaceGateway),
+        CodingGenesisRepositoryContextProvider(repositoryReader),
         repositoryObjectiveAssessmentStore,
         modelBoundaryTraces = modelBoundaryTraces,
         profileSettingsStore = modelProfileSettingsStore,
@@ -273,7 +277,7 @@ fun main() {
         workspace,
         modelProviders,
         FileRepositoryBaselineAnalysisStore(OrchardPaths.WORKSPACE_DIR),
-        codingWorkspaceGateway,
+        repositoryReader,
         resourceController,
         repositoryIntelligenceImporter,
         modelProfileSettingsStore,
@@ -357,7 +361,7 @@ fun main() {
         workspace,
         modelProviders,
         FileRepositoryExecutionPlanStore(OrchardPaths.WORKSPACE_DIR),
-        codingWorkspaceGateway,
+        repositoryReader,
         resourceController,
         companyControl = companyControl,
         attemptStore = FileRepositoryAnalysisAttemptStore(OrchardPaths.WORKSPACE_DIR),
@@ -378,7 +382,7 @@ fun main() {
         repositoryBindings,
         modelProviders,
         engineeringStandardsStore,
-        codingWorkspaceGateway,
+        repositoryReader,
         resourceController,
         standardsPolicy,
     )
@@ -422,7 +426,7 @@ fun main() {
         workspace,
         codingWorker,
         companyControl,
-        LocalCodingWorkspaceGateway(FileToolchainPolicyCatalog(OrchardPaths.TOOLCHAIN_POLICY_PACKS_DIR)),
+        repositoryReader,
         resourceController,
         modelProfileSettingsStore,
         FileCompanyAuditAttemptStore(OrchardPaths.WORKSPACE_DIR),

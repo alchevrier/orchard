@@ -1,24 +1,12 @@
 package com.orchard.backend.workspace
 
+import com.orchard.backend.engineering.DependencyObservation
+import com.orchard.backend.engineering.GradleCapabilityReceipt
+import com.orchard.backend.engineering.GradleScaffoldCompileEvidence
+import com.orchard.backend.engineering.capabilityMethodHash
+import com.orchard.backend.engineering.capabilityRuntime
 import com.orchard.backend.ledger.loadRecoverableJsonl
-import com.orchard.backend.agent.GradleScaffoldCompileEvidence
-import com.orchard.backend.agent.GradleCapabilityReceipt
-import com.orchard.backend.agent.capabilityMethodHash
-import com.orchard.backend.agent.capabilityRuntime
-import com.orchard.backend.agent.apiMethodHash
-import com.orchard.backend.agent.omissionMethodHash
-import com.orchard.backend.agent.JavaApiCheck
-import com.orchard.backend.attention.CapabilityDecision
-import com.orchard.backend.attention.DependencyTrial
-import com.orchard.backend.attention.AttentionTransition
-import com.orchard.backend.attention.AttentionClaim
-import com.orchard.backend.attention.AttentionCondition
-import com.orchard.backend.attention.AttentionDecision
-import com.orchard.backend.attention.AttentionDependencyGraph
-import com.orchard.backend.attention.AttentionEvidence
-import com.orchard.backend.attention.AttentionEvidenceKind
-import com.orchard.backend.attention.AttentionFact
-import com.orchard.backend.attention.AttentionRequirement
+import com.orchard.backend.reasoning.PlanningReconciliation
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -46,6 +34,9 @@ data class GreenfieldBuildReceipt(
     val gradleCompileEvidence: GradleScaffoldCompileEvidence? = null,
 ) {
     val passed: Boolean get() = exitCode == 0 && checkoutVerified && gradleCompileEvidence?.diagnostic() == null
+    internal fun supportsRootInspection(): Boolean =
+        passed && gradleCompileEvidence?.requirement?.projectPaths == listOf(":") &&
+            gradleCompileEvidence.testDiscovery?.observedTaskPaths == listOf(":test")
     val hash: String get() = stagedPlanHash(Json.encodeToString(this))
 
     internal fun buildDiagnostic(): String = buildString {
@@ -61,67 +52,6 @@ data class GreenfieldBuildReceipt(
 interface GreenfieldBuildReceiptStore {
     fun load(): List<GreenfieldBuildReceipt>
     fun append(receipt: GreenfieldBuildReceipt)
-}
-
-@Serializable
-internal data class PlanningReconciliation(
-    val basis: String,
-    val executionId: Long,
-    val inspectionHash: String,
-    val candidateType: String,
-    val probe: GradleCapabilityReceipt,
-    val checks: List<JavaApiCheck> = emptyList(),
-    val outcomes: List<CapabilityDecision> = emptyList(),
-    val transition: AttentionTransition? = null,
-) {
-    val hash: String get() = stagedPlanHash(Json.encodeToString(this))
-    val verified: JavaApiCheck? get() = checks.getOrNull(outcomes.indexOf(CapabilityDecision.SUPPORTED))
-    fun supportedBy(receipt: GradleCapabilityReceipt): Boolean =
-        (transition == null || transition.decision == AttentionDecision.RETAIN) &&
-        inspectionHash == receipt.hash && probe.methodHash == apiMethodHash &&
-            probe.buildHash == receipt.buildHash && probe.runtime == receipt.runtime &&
-            probe.observed == receipt.observed && checks.size == outcomes.size &&
-            verified != null && verified?.owner == candidateType
-
-    fun evaluated(context: GreenfieldPlanningContext): PlanningReconciliation {
-            val receipt = requireNotNull(context.inspection)
-            val files = requireNotNull(context.definition.greenfieldDelivery).files
-            val selected = verified ?: checks.first()
-            val order = files.indexOfFirst { it.path == selected.path } + 1
-            val file = files[order - 1]
-            val claim = AttentionClaim("alternative:${requireNotNull(context.successor).missingPackage}",
-                AttentionCondition.APPLICABLE, file.path, apiMethodHash, receipt.hash)
-            val requirement = AttentionRequirement(order, claim, false,
-                file.criterionIndexes.ifEmpty { context.definition.acceptanceCriteria.indices.toList() }, file.purpose)
-            val graph = AttentionDependencyGraph(files.indices.associate { it + 1 to emptyList<Int>() }, listOf(requirement))
-            val decision = when {
-                probe.observed != receipt.observed || probe.runtime != receipt.runtime || probe.buildHash != receipt.buildHash ||
-                    probe.methodHash != apiMethodHash -> CapabilityDecision.UNRESOLVED
-                verified != null -> CapabilityDecision.SUPPORTED
-                CapabilityDecision.UNRESOLVED in outcomes -> CapabilityDecision.UNRESOLVED
-                else -> CapabilityDecision.CONTRADICTED
-            }
-            val fact = AttentionFact(AttentionEvidenceKind.VERIFIED_DISCOVERY, probe.hash, decision)
-            return copy(transition = graph.transition(emptyList(), listOf(AttentionEvidence(claim, fact))))
-    }
-}
-
-@Serializable
-internal data class DependencyObservation(
-    val inspectionHash: String,
-    val methodHash: String,
-    val prerequisite: String,
-    val check: JavaApiCheck,
-    val outputHash: String,
-    val observedAt: String,
-    val trial: DependencyTrial,
-) {
-    val hash: String get() = stagedPlanHash(Json.encodeToString(this))
-    fun applicableTo(receipt: GradleCapabilityReceipt): Boolean =
-        methodHash == omissionMethodHash && inspectionHash == receipt.hash
-
-    fun matches(receipt: GradleCapabilityReceipt, reason: DependencyJustification): Boolean =
-        applicableTo(receipt) && prerequisite == reason.prerequisite && check == reason.check
 }
 
 class FileGreenfieldBuildReceiptStore(directory: Path) : GreenfieldBuildReceiptStore {

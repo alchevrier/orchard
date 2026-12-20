@@ -555,8 +555,9 @@ class DesignGovernanceTest {
         val invalidRevision = "8".repeat(40)
         val tamperedEventSets = listOf(
             events.map { event ->
-                if (event.evidence?.kind == "BUILD") {
-                    event.copy(evidence = event.evidence.copy(exitCode = 1))
+                val record = event.evidence
+                if (record?.kind == "BUILD") {
+                    event.copy(evidence = record.copy(exitCode = 1))
                 } else event
             },
             events.mapIndexed { index, event ->
@@ -570,8 +571,9 @@ class DesignGovernanceTest {
                 } ?: event
             },
             events.map { event ->
-                if (event.evidence?.kind == "BUILD") {
-                    event.copy(evidence = event.evidence.copy(revision = invalidRevision))
+                val record = event.evidence
+                if (record?.kind == "BUILD") {
+                    event.copy(evidence = record.copy(revision = invalidRevision))
                 } else event
             },
         )

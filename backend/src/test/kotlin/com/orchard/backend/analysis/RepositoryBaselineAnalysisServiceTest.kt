@@ -1,6 +1,7 @@
 package com.orchard.backend.analysis
 
-import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.vector.ModelResponseFormat
+import com.orchard.backend.engineering.LocalRepositoryReader
 import com.orchard.backend.agent.sha256Content
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.vector.MODEL_CAPABILITY_STRICT_JSON
@@ -99,7 +100,7 @@ class RepositoryBaselineAnalysisServiceTest {
         workspace = fixture.workspace,
         modelProviders = listOf(model),
         store = FileRepositoryBaselineAnalysisStore(fixture.state),
-        workspaceGateway = LocalCodingWorkspaceGateway(),
+        workspaceGateway = LocalRepositoryReader(),
         intelligenceImporter = RepositoryIntelligenceImporter(
             fixture.workspace,
             FileRepositoryIntelligenceGraphStore(fixture.state),
@@ -192,10 +193,8 @@ class RepositoryBaselineAnalysisServiceTest {
             capabilities = setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
 
-        override suspend fun executeRepositoryAnalysis(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
         ): ModelGeneration {
             prompts += prompt
             val stage = requireNotNull(Regex("\\\"stage\\\":\\\"([A-Z]+)\\\"").find(prompt)).groupValues[1]
@@ -254,10 +253,8 @@ class RepositoryBaselineAnalysisServiceTest {
             capabilities = setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
 
-        override suspend fun executeRepositoryAnalysis(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
         ): ModelGeneration {
             val stage = requireNotNull(Regex("\\\"stage\\\":\\\"([A-Z]+)\\\"").find(prompt)).groupValues[1]
             val absent = stage in setOf(BASELINE_STAGE_DECISIONS, BASELINE_STAGE_VERIFICATION)
@@ -303,10 +300,8 @@ class RepositoryBaselineAnalysisServiceTest {
             capabilities = setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
 
-        override suspend fun executeRepositoryAnalysis(
-            prompt: String,
-            maxOutputTokens: Int,
-            contextWindowTokens: Int,
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
         ): ModelGeneration {
             val stage = requireNotNull(Regex("\\\"stage\\\":\\\"([A-Z]+)\\\"").find(prompt)).groupValues[1]
             val output = StageOutput(

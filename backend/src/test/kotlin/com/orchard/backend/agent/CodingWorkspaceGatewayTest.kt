@@ -1,5 +1,12 @@
 package com.orchard.backend.agent
 
+import com.orchard.backend.engineering.LocalRepositoryReader
+import com.orchard.backend.engineering.planContextFileBudgets
+import com.orchard.backend.engineering.repositoryEvidenceRetentionDiagnostic
+import com.orchard.backend.engineering.repositoryEvidenceAnchors
+import com.orchard.backend.engineering.kotlinContextExcerpt
+import com.orchard.backend.engineering.contextFileExcerpt
+import com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic
 import com.orchard.backend.analysis.ExecutionPlanOperation
 import com.orchard.backend.analysis.PLAN_OPERATION_CREATE
 import com.orchard.backend.analysis.PLAN_OPERATION_MODIFY
@@ -572,10 +579,15 @@ class CodingWorkspaceGatewayTest {
         git(repository, "-c", "user.name=Orchard Test", "-c", "user.email=orchard@example.test", "commit", "-m", "Initial")
         val revision = gitOutput(repository, "rev-parse", "HEAD")
 
-        val context = LocalCodingWorkspaceGateway().collectIntelligenceContext(
+        Files.writeString(repository.resolve("src/LargeTheme.kt"), "uncommitted change")
+        val reader = LocalRepositoryReader()
+        val context = reader.collectIntelligenceContext(
             repository.toString(), revision, listOf("src/LargeTheme.kt"),
         )
 
+        assertEquals(context, LocalCodingWorkspaceGateway(reader = reader).collectIntelligenceContext(
+            repository.toString(), revision, listOf("src/LargeTheme.kt"),
+        ))
         assertEquals(0, context.omittedFileCount)
         assertEquals(content, context.files.single().content)
         assertTrue(content.encodeToByteArray().size > 64 * 1024)

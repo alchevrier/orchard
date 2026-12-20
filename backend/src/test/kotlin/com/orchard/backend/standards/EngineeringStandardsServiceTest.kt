@@ -1,5 +1,6 @@
 package com.orchard.backend.standards
 
+import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.company.CompanyControlService
 import com.orchard.backend.vector.MODEL_CAPABILITY_STRICT_JSON
@@ -201,7 +202,9 @@ class EngineeringStandardsServiceTest {
             contextWindowTokens = 96_000,
             capabilities = setOf(MODEL_CAPABILITY_STRICT_JSON),
         )
-        override suspend fun executeRepositoryAnalysis(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int) =
+        override suspend fun executeStructured(
+            prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+        ) =
             ModelGeneration(output, 100, 100)
     }
 }
