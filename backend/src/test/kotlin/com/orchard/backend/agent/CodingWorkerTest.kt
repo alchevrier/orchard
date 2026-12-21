@@ -2,6 +2,7 @@ package com.orchard.backend.agent
 
 import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.engineering.matchedSourceDeclarations
+import com.orchard.backend.engineering.procedureRuntimeHash
 import com.orchard.backend.engineering.repositoryContextAdequacyDiagnostic
 import com.orchard.backend.engineering.focusedContextExcerpt
 import com.orchard.backend.analysis.AnalysisExecutionProvenance
@@ -28,6 +29,8 @@ import com.orchard.backend.workspace.ENTITY_PROJECT
 import com.orchard.backend.workspace.ENTITY_STORY
 import com.orchard.backend.workspace.ENTITY_TASK
 import com.orchard.backend.workspace.FileCircuitDispatchStore
+import com.orchard.backend.workspace.FileCircuitProposalStore
+import com.orchard.backend.workspace.FileDefinitionCollaborationStore
 import com.orchard.backend.workspace.FileModelExperienceStore
 import com.orchard.backend.workspace.FileRepositoryBindingStore
 import com.orchard.backend.workspace.FileStagedDeliveryPlanStore
@@ -505,17 +508,22 @@ class CodingWorkerTest {
         )
     }
 
-    private fun answerWorkspace(repository: Path, source: String): WorkspaceStore {
-        val directory = createTempDirectory("orchard-coding-worker-e2e-")
-        val workspace = WorkspaceStore(
-            repository = FileWorkspaceRepository(directory),
-            repositoryBindings = FileRepositoryBindingStore(directory),
-            workflowMemory = FileWorkflowMemoryStore(directory),
-            definitionStore = FileWorkDefinitionStore(directory),
-            modelExperienceStore = FileModelExperienceStore(directory),
-            stagedPlanStore = FileStagedDeliveryPlanStore(directory),
-            circuitDispatchStore = FileCircuitDispatchStore(directory),
-        )
+    private fun openAnswerWorkspace(directory: Path) = WorkspaceStore(
+        repository = FileWorkspaceRepository(directory),
+        repositoryBindings = FileRepositoryBindingStore(directory),
+        workflowMemory = FileWorkflowMemoryStore(directory),
+        definitionStore = FileWorkDefinitionStore(directory),
+        collaborationStore = FileDefinitionCollaborationStore(directory),
+        modelExperienceStore = FileModelExperienceStore(directory),
+        stagedPlanStore = FileStagedDeliveryPlanStore(directory),
+        circuitProposalStore = FileCircuitProposalStore(directory),
+        circuitDispatchStore = FileCircuitDispatchStore(directory),
+    )
+
+    private fun answerWorkspace(
+        repository: Path, source: String, directory: Path = createTempDirectory("orchard-coding-worker-e2e-"),
+    ): WorkspaceStore {
+        val workspace = openAnswerWorkspace(directory)
         workspace.beginBatch()
         assertTrue(workspace.applyIntent(intent(ENTITY_PROJECT, "Project")))
         assertTrue(workspace.applyIntent(intent(ENTITY_EPIC, "Epic", projectId = 1)))
@@ -553,6 +561,155 @@ class CodingWorkerTest {
             )
         )
         return workspace
+    }
+
+    @Test
+    fun `unfamiliar build discovery follows the reviewed executable through verification replay and permission drift`() = runTest {
+        val repository = initializedRepository()
+        val source = "src/Answer.awk"
+        Files.move(repository.resolve("src/Main.kt"), repository.resolve(source))
+        Files.writeString(repository.resolve(source), "BEGIN { print 1 }\n")
+        val procedure = repository.resolve("src/build")
+        Files.writeString(procedure, "#!/bin/sh\nprintf 'invoked' > invoked\nexec awk -f $source </dev/null\n")
+        assertTrue(procedure.toFile().setExecutable(true))
+        Files.createSymbolicLink(repository.resolve("build"), Path.of("src/build"))
+        Files.writeString(repository.resolve("src/test"), "not executable")
+        val verify = repository.resolve("verify-answer")
+        Files.writeString(verify, "#!/bin/sh\nanswer=$(awk -f $source </dev/null) || exit 1\n[ \"${'$'}answer\" = 42 ]\n")
+        assertTrue(verify.toFile().setExecutable(true))
+        run(repository, "git", "add", ".")
+        run(repository, "git", "commit", "-m", "Pin local tools")
+        val state = createTempDirectory("orchard-procedure-replay-")
+        val workspace = answerWorkspace(repository, source, state)
+        val delivery = workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+        val reservation = requireNotNull(delivery.context.workspaceReservation)
+        val root = Path.of(reservation.path)
+        val blob = run(repository, "git", "rev-parse", "${reservation.baseRevision}:src/build")
+        val policies = createTempDirectory("orchard-method-review-")
+        val gateway = LocalCodingWorkspaceGateway(FileToolchainPolicyCatalog(policies))
+        val model = FixedCodingModel("unexpected")
+        val worker = CodingWorkerService(workspace, listOf(model), workspaceGateway = gateway)
+        assertNull(gateway.resolveToolchainPolicy(reservation.path))
+        val blocked = worker.tick(delivery.runId)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, blocked.status)
+        val question = requireNotNull(blocked.diagnostic)
+        assertTrue("git:src/build#$blob" in question && "Review before admission" in question, question)
+        val objective = requireNotNull(blocked.verificationObjective)
+        assertEquals("BUILD", objective.requirement.claim.capability)
+        assertTrue("git:src/build#$blob" in objective.evidenceReferences)
+        assertEquals(listOf(1, 3), objective.suspendedOrders)
+        assertEquals(AttentionDecision.INVESTIGATE, objective.decision)
+        assertTrue("git:build#" !in question && "awk -f" !in question, question)
+        assertTrue(Files.notExists(root.resolve("invoked")))
+        val pinned = root.resolve("src/build")
+        val original = Files.readString(pinned)
+        Files.writeString(pinned, "#!/bin/sh\nexit 1\n")
+        val restarted = CodingWorkerService(workspace, listOf(model), workspaceGateway = LocalCodingWorkspaceGateway())
+        assertEquals(question, restarted.verificationBlocker(delivery, null))
+        Files.writeString(pinned, original)
+        assertTrue(worker.attempts().isEmpty() && worker.executions().isEmpty())
+        assertNull(model.prompt)
+
+        // The fixture operator supplies independent authority, never parsed from the question.
+        val build = VerificationCommand("./src/build", executableBlob = blob,
+            inputOmissionTrial = InputOmissionPolicy(listOf("awk")))
+        val profile = ToolchainProfile("reviewed", allFiles = listOf(source), commands = mapOf("BUILD" to build))
+        Files.writeString(policies.resolve("reviewed.json"), Json.encodeToString(
+            ToolchainPolicyPack(1, "reviewed", 1, listOf(profile))))
+        val next = requireNotNull(worker.verificationBlocker(delivery, null))
+        assertTrue("TEST" in next && "git:src/test" !in next && "git:src/build" !in next, next)
+        assertTrue(Files.notExists(root.resolve("invoked")))
+        Files.writeString(pinned, "#!/bin/sh\nprintf 'changed' > invoked\n")
+        assertFailsWith<IllegalArgumentException> { gateway.executeVerification(reservation.path, build) }
+        assertTrue(Files.notExists(root.resolve("invoked")))
+        Files.writeString(pinned, original)
+        val complete = profile.copy(commands = profile.commands + mapOf(
+            "TEST" to VerificationCommand("./verify-answer"),
+            "ACCEPTANCE" to VerificationCommand("awk", listOf("-f", source)),
+        ))
+        Files.writeString(policies.resolve("reviewed.json"), Json.encodeToString(
+            ToolchainPolicyPack(1, "reviewed", 1, listOf(complete))))
+        val proposal = CodingPatchProposal("Return the required answer.", listOf(
+            CodingFileOperation(CODING_FILE_REPLACE, source, replacements = listOf(CodingTextReplacement("print 1", "print 42")))))
+        val coding = CodingWorkerService(workspace, listOf(FixedCodingModel(Json.encodeToString(proposal))), workspaceGateway = gateway)
+        val result = coding.tick(delivery.runId)
+        assertEquals(CodingWorkerTickStatus.CANDIDATE_COMPLETED, result.status, result.diagnostic)
+        val candidate = requireNotNull(result.execution?.result?.revision)
+        assertEquals("invoked", Files.readString(root.resolve("invoked")))
+        val restored = openAnswerWorkspace(state).snapshot(MESSAGE_READY).workflowRuns.single()
+        val positive = restored.evidence.single { it.kind == "BUILD" }
+        assertTrue(positive.passed && positive.revision == candidate && positive.verificationBasis != null)
+        assertEquals("git:src/build#$blob", positive.verificationSource)
+        val trial = requireNotNull(positive.inputTrial)
+        assertEquals(source, trial.path)
+        assertEquals(run(root, "git", "rev-parse", "$candidate:$source"), trial.blob)
+        assertEquals(0, trial.presentExit)
+        assertTrue(trial.absentExit in 1..123)
+        val reader = LocalCodingWorkspaceGateway(FileToolchainPolicyCatalog(policies))
+        fun replay(runtime: String = procedureRuntimeHash(reservation.path, build)) =
+            compileVerificationAttention(restored, null, reader.resolveToolchainPolicy(reservation.path),
+            repositorySources = { _, _, _ -> error("Do not rediscover a reviewed method") },
+            matchesProcedure = { revision, command -> reader.matchesProcedure(reservation.path, revision, command) },
+            runtimeHash = { runtime },
+            pinnedSources = { revision, paths ->
+                reader.collectIntelligenceContext(reservation.path, revision, paths).files.associate { it.path to it.contentHash }
+            }).feedback(candidate, restored.evidence)
+        val verified = replay()
+        assertEquals(AttentionDecision.RETAIN, verified.evaluation.decision)
+        assertEquals(2, verified.result("BUILD")?.prerequisites?.size)
+        val changedRuntime = replay("a".repeat(64))
+        assertEquals(listOf(1, 4), changedRuntime.evaluation.transitionFrom(verified.evaluation).changedOrders)
+        assertEquals(AttentionDecision.INVESTIGATE, changedRuntime.result("BUILD")?.decision)
+        assertEquals(AttentionDecision.RETAIN, changedRuntime.result("TEST")?.decision)
+        assertTrue(pinned.toFile().setExecutable(false, false))
+        val afterRestart = CodingWorkerService(openAnswerWorkspace(state), listOf(model), workspaceGateway = reader)
+        val stale = requireNotNull(afterRestart.verificationBlocker(restored, null))
+        assertTrue("BUILD" in stale && "execute permission" in stale, stale)
+        val drift = replay()
+        val transition = drift.evaluation.transitionFrom(verified.evaluation)
+        assertEquals(listOf(1, 4), transition.changedOrders)
+        assertEquals("BUILD", transition.objective?.requirement?.claim?.capability)
+        assertTrue(build.repositorySource in requireNotNull(transition.objective).evidenceReferences)
+        assertEquals(AttentionDecision.RETAIN, drift.result("TEST")?.decision)
+        assertTrue(pinned.toFile().setExecutable(true))
+        assertNull(afterRestart.verificationBlocker(restored, null))
+        assertTrue(replay().evaluation.transitionFrom(verified.evaluation).changedOrders.isEmpty())
+        Files.writeString(repository.resolve(source), "BEGIN {\n")
+        run(repository, "git", "commit", "-am", "Negative syntax control")
+        assertEquals(blob, run(repository, "git", "rev-parse", "HEAD:src/build"))
+        val negative = gateway.executeVerification(repository.toString(), build)
+        assertTrue(negative.exitCode != 0 && negative.outputHash != positive.outputHash, negative.summary)
+        assertEquals(restored.evidence, workspace.snapshot(MESSAGE_READY).workflowRuns.single().evidence)
+        assertNull(model.prompt)
+    }
+
+    @Test
+    fun `an always successful pinned procedure cannot establish input sensitivity or pass the build`() = runTest {
+        val repository = initializedRepository()
+        val source = "src/Main.kt"
+        val script = repository.resolve("build")
+        Files.writeString(script, "#!/bin/sh\nexit 0\n")
+        assertTrue(script.toFile().setExecutable(true))
+        run(repository, "git", "add", "build")
+        run(repository, "git", "commit", "-m", "Add ineffective verifier")
+        val workspace = answerWorkspace(repository, source)
+        val delivery = workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+        val command = VerificationCommand("./build", executableBlob = run(repository, "git", "rev-parse", "HEAD:build"),
+            inputOmissionTrial = InputOmissionPolicy(emptyList()))
+        val profile = ToolchainProfile("reviewed", allFiles = listOf(source), commands = mapOf(
+            "BUILD" to command, "TEST" to VerificationCommand("false"), "ACCEPTANCE" to VerificationCommand("false")))
+        val catalog = FileToolchainPolicyCatalog(builtInPack = ToolchainPolicyPack(1, "local", 1, listOf(profile)))
+        val proposal = CodingPatchProposal("Return the required answer.", listOf(
+            CodingFileOperation(CODING_FILE_REPLACE, source, replacements = listOf(CodingTextReplacement("= 1", "= 42")))))
+        val worker = CodingWorkerService(workspace, listOf(FixedCodingModel(Json.encodeToString(proposal))),
+            workspaceGateway = LocalCodingWorkspaceGateway(catalog))
+        val result = worker.tick(delivery.runId)
+        assertEquals(CodingWorkerTickStatus.PLAN_BLOCKED, result.status, result.diagnostic)
+        assertTrue(worker.eligibleRunIds().isEmpty())
+        assertTrue("input sensitivity is CONTRADICTED" in result.diagnostic.orEmpty(), result.diagnostic)
+        assertEquals(CodingWorkerTickStatus.IDLE, worker.tick(delivery.runId).status)
+        assertEquals(1, worker.executions().size)
+        assertTrue(workspace.snapshot(MESSAGE_READY).workflowRuns.single().evidence.none { it.kind == "BUILD" })
     }
 
     @Test
@@ -605,6 +762,7 @@ class CodingWorkerTest {
         assertTrue(worker.eligibleRunIds().isEmpty() && worker.executions().isEmpty() && worker.attempts().isEmpty())
         assertNull(model.prompt)
         val unpinned = compileVerificationAttention(delivery, null, catalog.resolve(Path.of(reservation.path)),
+            repositorySources = { _, _, _ -> error("Cannot inspect procedures before establishing the target") },
             methodSources = { error("Cannot review a procedure before establishing its target") })
         assertTrue("Missing:" in requireNotNull(unpinned.investigation).question)
         val resolved = attention("BUILD", "TEST", "ACCEPTANCE")
@@ -642,7 +800,8 @@ class CodingWorkerTest {
         Files.writeString(repository.resolve("src/Main.kt"), "// " + "context".repeat(4_000) + "\nfun answer() = 1\n")
         run(repository, "git", "add", ".")
         run(repository, "git", "commit", "-m", "Add verifier")
-        val workspace = answerWorkspace(repository, "src/Main.kt")
+        val directory = createTempDirectory("orchard-verification-replay-")
+        val workspace = answerWorkspace(repository, "src/Main.kt", directory)
         val proposal = CodingPatchProposal(
             "Return the required answer.",
             listOf(CodingFileOperation(
@@ -705,6 +864,28 @@ class CodingWorkerTest {
         assertEquals(RUN_STATE_EVIDENCE_PENDING, run.state)
         assertEquals(setOf("SOURCE_DIFF", "BUILD", "TEST"), run.evidence.mapTo(hashSetOf()) { it.kind })
         assertTrue(run.evidence.all { it.passed })
+        val records = FileWorkflowMemoryStore(directory).loadEvents().mapNotNull { it.evidence }
+        val policy = requireNotNull(LocalCodingWorkspaceGateway().resolveToolchainPolicy(reservation.path))
+        val attention = compileVerificationAttention(run, null, policy)
+        val pending = attention.feedback(candidateRevision, emptyList())
+        assertEquals(AttentionDecision.RETAIN, attention.evaluation.decision)
+        assertEquals(AttentionDecision.INVESTIGATE, pending.evaluation.decision)
+        val verified = attention.feedback(candidateRevision, records)
+        assertEquals(AttentionDecision.RETAIN, verified.evaluation.decision)
+        val test = records.single { it.kind == "TEST" }
+        assertEquals("evidence:${test.evidenceId}#${test.outputHash}",
+            verified.result("TEST")?.prerequisites?.single()?.evidence?.single()?.reference)
+        val failed = attention.feedback(candidateRevision, records + test.copy(passed = false, exitCode = 1))
+        assertEquals(AttentionDecision.OWNER_REVIEW, failed.evaluation.decision)
+        assertEquals("TEST", failed.evaluation.nextObjective()?.requirement?.claim?.capability)
+        val changed = policy.copy(commands = policy.commands + ("TEST" to VerificationCommand("other")))
+        val reopened = compileVerificationAttention(run, null, changed).feedback(candidateRevision, records)
+        assertEquals(listOf(2, 4), reopened.evaluation.transitionFrom(verified.evaluation).changedOrders)
+        assertEquals(AttentionDecision.RETAIN, reopened.result("BUILD")?.decision)
+        assertEquals(AttentionDecision.INVESTIGATE, reopened.result("TEST")?.decision)
+        assertEquals(AttentionDecision.INVESTIGATE, attention.feedback(candidateRevision,
+            records + test.copy(verificationBasis = null)).result("TEST")?.decision)
+        assertEquals(AttentionDecision.INVESTIGATE, attention.feedback(reservation.baseRevision, records).evaluation.decision)
         assertTrue(run(Path.of(reservation.path), "git", "show", "$candidateRevision:src/Main.kt").contains("fun answer() = 42"))
         assertEquals(
             run(Path.of(reservation.path), "git", "show", "$candidateRevision^:src/Main.kt"),

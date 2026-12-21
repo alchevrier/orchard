@@ -3,6 +3,7 @@ package com.orchard.backend.workspace
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
@@ -25,6 +26,12 @@ data class EvidenceContract(
     val version: Int,
     val requirements: List<EvidenceRequirement>,
 )
+
+fun EvidenceContract.methodRequirementHash(requirement: EvidenceRequirement, source: String?): String {
+    require(requirement in requirements) { "Verification requirement is outside the evidence contract." }
+    val contract = Json.encodeToString(copy(requirements = listOf(requirement)))
+    return stagedPlanHash("$contract:${source.orEmpty()}")
+}
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)

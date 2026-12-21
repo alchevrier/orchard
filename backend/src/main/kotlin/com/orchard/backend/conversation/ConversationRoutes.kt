@@ -60,6 +60,16 @@ fun Route.conversationRoutes(conductor: ConversationConductorService) {
         val result = conductor.rejectCommand(commandId, request)
         call.respond(conversationStatus(result.status), result.toApiResponse())
     }
+    post("/api/conversation-objectives/{objectiveId}/requirements") {
+        val objectiveId = call.parameters["objectiveId"]?.toLongOrNull()
+        val request = runCatching { call.receive<AnalyzeRequirementsRequest>() }.getOrNull()
+        if (objectiveId == null || objectiveId <= 0 || request == null) {
+            call.respond(HttpStatusCode.BadRequest)
+            return@post
+        }
+        val result = conductor.analyzeRequirements(objectiveId, request)
+        call.respond(conversationStatus(result.status), result.toApiResponse())
+    }
     post("/api/conversation-objectives/{objectiveId}/control") {
         val objectiveId = call.parameters["objectiveId"]?.toLongOrNull()
         val request = runCatching { call.receive<ControlConversationObjectiveRequest>() }.getOrNull()

@@ -7,6 +7,7 @@ import com.orchard.backend.attention.ProjectCompletionContract
 import com.orchard.backend.attention.PurposeClaimAcceptance
 import com.orchard.backend.attention.AttentionDecision
 import com.orchard.backend.attention.AttentionObjective
+import com.orchard.backend.attention.InputOmissionTrial
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -102,6 +103,12 @@ data class EvidenceRecord(
     val recordedAt: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val canonicalOutput: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val verificationBasis: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val verificationSource: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputTrial: InputOmissionTrial? = null,
 )
 
 @Serializable

@@ -1,6 +1,13 @@
 package com.orchard.backend.conversation
 
 import com.orchard.backend.attention.GreenfieldBuildCheck
+import com.orchard.backend.attention.IntakeReview
+import com.orchard.backend.attention.IntakePlan
+import com.orchard.backend.attention.ModelAssignment
+import com.orchard.backend.attention.RequirementAttention
+import com.orchard.backend.attention.planIntake
+import com.orchard.backend.attention.requirementAttention
+import com.orchard.backend.attention.reviewIntake
 
 import com.orchard.backend.agent.CandidatePullRequest
 import com.orchard.backend.agent.CandidatePullRequestCorrection
@@ -36,6 +43,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
 
 const val SPEECH_DISCUSS = "DISCUSS"
 const val SPEECH_INSPECT = "INSPECT"
@@ -72,6 +82,9 @@ const val OBJECTIVE_CONTROL_SET_DEPENDENCIES = "SET_DEPENDENCIES"
 
 @Serializable
 data class CreateConversationRequest(val title: String, val actor: String = "HUMAN")
+
+internal const val MESSAGE_INTENT_PROJECT_INTAKE = "PROJECT_INTAKE"
+internal const val MESSAGE_INTENT_PROJECT_PROPOSAL = "PROJECT_PROPOSAL"
 
 @Serializable
 data class SubmitConversationMessageRequest(
@@ -119,6 +132,9 @@ data class ConversationProjection(
     val activities: List<ConversationActivity>,
     val events: List<ConversationEvent>,
     val lastEventId: Long,
+    val intakeReview: IntakeReview? = null,
+    val intakePlan: IntakePlan? = null,
+    val requirementAttention: RequirementAttention? = null,
 )
 
 @Serializable
@@ -154,6 +170,7 @@ data class ConversationOperationResult(
     val status: ConversationOperationStatus,
     val projection: ConversationProjection? = null,
     val diagnostic: String = "",
+    internal val rejectedGeneration: ConversationModelProvenance? = null,
 ) {
     fun toApiResponse() = ConversationApiResponse(status.name, projection, diagnostic)
 }
@@ -186,6 +203,7 @@ data class InterpretedConversationTurn(
     val completionTokens: Int = 0,
     val resourceDecision: String? = null,
     val modelProvenance: ConversationModelProvenance? = null,
+    val requirementClauses: List<RequirementClause>? = null,
 )
 
 @Serializable
@@ -200,6 +218,9 @@ data class ConversationContextManifest(
     val conversationTitle: String = "",
     val projectGenesis: ProjectGenesisView? = null,
     val projectEpics: List<ConversationContextEpic> = emptyList(),
+    val intakeAssignment: ModelAssignment? = null,
+    val pendingClarification: List<ConversationMessage> = emptyList(),
+    val requirementPassages: List<String> = emptyList(),
 )
 
 @Serializable
@@ -293,7 +314,10 @@ class ModelConversationInterpreter(
     ): InterpretedConversationTurn {
         val profile = DefaultModelExecutionProfiles.boundedConversationConductor
         val provider = ModelProfileResolver.resolve(profile, providers)
-        val prompt = buildString {
+        val analyzing = context.requirementPassages.isNotEmpty()
+        val prompt = if (analyzing) {
+            requirementPrompt(requireNotNull(context.intakeAssignment), context.requirementPassages)
+        } else buildString {
             append(when {
                 message.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT -> REFINEMENT_PROMPT
                 else -> SYSTEM_PROMPT
@@ -319,44 +343,68 @@ class ModelConversationInterpreter(
         })
         val startedAt = System.nanoTime()
         val generation = lease.use {
-            provider.executeConversation(
-                prompt,
-                profile.outputBudgetTokens,
-                promptTokens + profile.outputBudgetTokens,
-            )
+            val contextWindow = promptTokens + profile.outputBudgetTokens
+            if (analyzing) {
+                provider.executeStructured(prompt, profile.outputBudgetTokens, contextWindow, requirementFormat)
+            } else {
+                provider.executeConversation(prompt, profile.outputBudgetTokens, contextWindow)
+            }
         }
-        require(generation.promptTokens <= profile.inputBudgetTokens &&
-            generation.completionTokens <= profile.outputBudgetTokens &&
-            estimateModelTokens(generation.text) <= profile.outputBudgetTokens) { "Conversation model budget exceeded" }
-        val interpretation = strictJson.decodeFromString<ConversationInterpretation>(generation.text)
+        val latencyMillis = (System.nanoTime() - startedAt) / 1_000_000
         val binding = provider.bindingProfile()
         val fingerprint = modelBindingFingerprint(binding)
+        val provenance = ConversationModelProvenance(
+            executionProfileId = profile.id,
+            executionProfileVersion = profile.version,
+            providerFingerprint = fingerprint,
+            bindingId = binding.bindingId,
+            provider = binding.provider,
+            model = binding.model,
+            modelDigest = binding.modelDigest,
+            configurationHash = conversationAuthorityHash(json.encodeToString<Map<String, String>>(binding.configuration.toSortedMap())),
+            promptHash = conversationAuthorityHash(prompt),
+            outputHash = conversationAuthorityHash(generation.text),
+            promptTokens = generation.promptTokens,
+            completionTokens = generation.completionTokens,
+            latencyMillis = latencyMillis,
+            inputBudgetTokens = profile.inputBudgetTokens,
+            outputBudgetTokens = profile.outputBudgetTokens,
+            resourceDecision = admission.evidence.decision.name,
+        )
+        val budgetFailure = when {
+            generation.promptTokens > profile.inputBudgetTokens -> "promptTokens"
+            generation.completionTokens > profile.outputBudgetTokens -> "completionTokens"
+            estimateModelTokens(generation.text) > profile.outputBudgetTokens -> "estimatedOutputTokens"
+            else -> null
+        }
+        if (budgetFailure != null && analyzing) throw RejectedAnalysis(provenance, "BUDGET_EXCEEDED: $budgetFailure")
+        require(budgetFailure == null) { "Conversation model budget exceeded" }
+        val analysis = if (analyzing) strictJson.decodeRequirements(generation.text, provenance) else null
+        val interpretation = if (analysis != null) {
+            ConversationInterpretation(SPEECH_DISCUSS, "Candidate requirement analysis for review.")
+        } else decodeConversation(strictJson.decodeFromString<JsonObject>(generation.text))
         return InterpretedConversationTurn(
             interpretation,
             fingerprint,
             generation.promptTokens,
             generation.completionTokens,
             admission.evidence.decision.name,
-            ConversationModelProvenance(
-                executionProfileId = profile.id,
-                executionProfileVersion = profile.version,
-                providerFingerprint = fingerprint,
-                bindingId = binding.bindingId,
-                provider = binding.provider,
-                model = binding.model,
-                modelDigest = binding.modelDigest,
-                configurationHash = conversationAuthorityHash(json.encodeToString<Map<String, String>>(binding.configuration.toSortedMap())),
-                promptHash = conversationAuthorityHash(prompt),
-                outputHash = conversationAuthorityHash(generation.text),
-                promptTokens = generation.promptTokens,
-                completionTokens = generation.completionTokens,
-                latencyMillis = (System.nanoTime() - startedAt) / 1_000_000,
-                inputBudgetTokens = profile.inputBudgetTokens,
-                outputBudgetTokens = profile.outputBudgetTokens,
-                resourceDecision = admission.evidence.decision.name,
-            ),
+            provenance,
+            requirementClauses = analysis?.clauses,
         )
     }
+
+    private fun decodeConversation(output: JsonObject): ConversationInterpretation =
+        if (output["speechAct"] == JsonPrimitive(SPEECH_CLARIFY)) {
+            val clarification = output.filterValues { it != kotlinx.serialization.json.JsonNull }
+            val text = clarification["response"] ?: clarification["question"]
+            if (output.keys.any { it !in setOf("speechAct", "response", "question", "objective", "capabilityId", "payloadJson", "commandId", "commandHash") } ||
+                clarification.size != 2 || text !is JsonPrimitive || !text.isString || text.content.isBlank()
+            ) {
+                throw SerializationException("Expected only a clarification and one nonempty question.")
+            }
+            ConversationInterpretation(SPEECH_CLARIFY, text.content)
+        } else strictJson.decodeFromJsonElement<ConversationInterpretation>(output)
 
     private companion object {
         val REFINEMENT_PROMPT = """
@@ -476,6 +524,7 @@ class ConversationConductorService(
 ) {
     private val authorityLock = Any()
     private val objectiveLocks = ConcurrentHashMap<Long, Mutex>()
+    private val activeAnalyses = mutableSetOf<Long>()
     private val setupLocks = ConcurrentHashMap<Long, Mutex>()
     private val activeBuildRepairs = mutableSetOf<Int>()
 
@@ -667,19 +716,23 @@ class ConversationConductorService(
                     synchronized(authorityLock) { activeBuildRepairs.remove(projectId) }
                 }
             }
-            val requirement = synchronized(authorityLock) {
+            val intake = synchronized(authorityLock) {
                 val events = store.events()
-                val source = events.objectiveSource(currentObjective) ?: return@synchronized null
-                val refined = source.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT
-                val original = if (refined) events.originalObjectiveSource(currentObjective) ?: return@synchronized null else source
-                original.content to refined
+                val original = events.originalObjectiveSource(currentObjective) ?: return@synchronized null
+                val sources = events.intakeSources(currentObjective).takeIf { it.firstOrNull() == original } ?: return@synchronized null
+                val draft = events.asReversed().firstNotNullOfOrNull { event ->
+                    event.objective?.takeIf { it.objectiveId == objectiveId && it.state == OBJECTIVE_AWAITING_ADMISSION }
+                }
+                val analysis = events.mapNotNull { it.activity }.singleOrNull {
+                    it.objectiveId == objectiveId && it.authorityHash == draft?.hash && it.authorityType == REQUIREMENT_ANALYSIS
+                }
+                sources to analysis
             }
-            if (requirement == null) {
+            if (intake == null) {
                 val diagnostic = "The admitted objective's original user requirement could not be resolved."
                 appendAssistant(source.conversationId, source, objectiveId, diagnostic)
                 return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
             }
-            val (originalRequirement, refined) = requirement
             if (attempts != null) {
                 val projectId = requireNotNull(currentObjective.projectId)
                 synchronized(authorityLock) { check(activeBuildRepairs.add(projectId)) }
@@ -690,7 +743,19 @@ class ConversationConductorService(
                     synchronized(authorityLock) { activeBuildRepairs.remove(projectId) }
                 }
             }
-            val proposal = workflow.propose(currentObjective, originalRequirement, refined)
+            val (sources, analysis) = intake
+            val review = sources.reviewProposal(currentObjective)
+            val background = if (analysis == null && review.openIndexes.isEmpty()) sources.first().content
+                else sources.joinToString("\n") { it.content }
+            val assignment = review.planningAssignment() ?: if (sources.first().intent == MESSAGE_INTENT_PROJECT_INTAKE) {
+                currentObjective.intakePlan(null).verification
+            } else null
+            val planning = if (analysis == null || assignment == null) assignment else {
+                val roles = analysis.obligations().joinToString { "${it.criterionIndexes.single()}:${it.claim.capability}" }
+                assignment.copy(constraint = assignment.constraint +
+                    " Candidate user passage roles in clause order ($roles). Check against admitted scope; labels are not authority.")
+            }
+            val proposal = workflow.propose(currentObjective, background, sources.size > 1, planning)
             if (synchronized(authorityLock) { latestObjectives(store.events()).single { it.objectiveId == objectiveId }.hash } != currentObjective.hash) {
                 val diagnostic = "Objective authority changed while project setup was preparing its next transition."
                 appendAssistant(source.conversationId, source, objectiveId, diagnostic)
@@ -1062,6 +1127,65 @@ class ConversationConductorService(
         )
     }
 
+    suspend fun analyzeRequirements(objectiveId: Long, request: AnalyzeRequirementsRequest): ConversationOperationResult {
+        val events = synchronized(authorityLock) { store.events() }
+        val objective = latestObjectives(events).singleOrNull { it.objectiveId == objectiveId }
+            ?: return ConversationOperationResult(ConversationOperationStatus.NOT_FOUND)
+        val id = objective.conversationId
+        val current = requireNotNull(project(events, id))
+        val attention = current.requirementAttention
+        val original = events.originalObjectiveSource(objective)
+        if (objective.hash != request.expectedObjectiveHash || !objective.canRefineIntake() ||
+            current.activities.any { it.authorityHash == objective.hash && it.authorityType == REQUIREMENT_ANALYSIS_FAILED } ||
+            attention?.assignment == null || original == null || current.pendingClarification(objective) != null
+        ) {
+            return ConversationOperationResult(ConversationOperationStatus.REJECTED, current, "No current requirement assignment for this revision.")
+        }
+        synchronized(authorityLock) {
+            val latest = store.events()
+            if (latestObjectives(latest, id).singleOrNull()?.hash != objective.hash ||
+                latest.any { event -> event.activity?.let {
+                    it.authorityHash == objective.hash && it.authorityType in setOf(REQUIREMENT_ANALYSIS, REQUIREMENT_ANALYSIS_FAILED)
+                } == true } || !activeAnalyses.add(objectiveId)
+            ) {
+                return ConversationOperationResult(ConversationOperationStatus.REJECTED, project(latest, id),
+                    "The conversation changed or analysis is already active.")
+            }
+        }
+        try {
+            val context = ConversationContextManifest(id, objectiveId, emptyList(), emptyList(), emptyList(),
+                emptyList(), emptyList(), intakeAssignment = attention.assignment,
+                requirementPassages = attention.passages.map { it.text })
+            val result = interpretMessage(context, original) { turn ->
+                val clauses = turn.requirementClauses.orEmpty()
+                val error = attention.validate(clauses)
+                synchronized(authorityLock) {
+                    val latest = store.events()
+                    if (latestObjectives(latest, id).singleOrNull()?.hash != objective.hash) {
+                        return@synchronized ConversationOperationResult(ConversationOperationStatus.REJECTED, project(latest, id),
+                            "Objective changed during requirement analysis.", turn.modelProvenance)
+                    }
+                    if (error != null) {
+                        return@synchronized ConversationOperationResult(ConversationOperationStatus.REJECTED, project(latest, id),
+                            "$REQUIREMENT_CONTRACT VALIDATION: $error", turn.modelProvenance)
+                    }
+                    appendActivity(id, objectiveId, ACTIVITY_ATTENTION,
+                        "${clauses.size} candidate clauses; ${clauses.count { it.question != null }} open questions. Review meaning before admission.",
+                        REQUIREMENT_ANALYSIS, objectiveId.toString(), objective.hash, turn.modelProvenance, clauses)
+                    ConversationOperationResult(ConversationOperationStatus.RECORDED, project(store.events(), id))
+                }
+            }
+            if (result.status != ConversationOperationStatus.RECORDED) {
+                appendActivity(id, objectiveId, ACTIVITY_ATTENTION, result.diagnostic.ifBlank { result.status.name },
+                    REQUIREMENT_ANALYSIS_FAILED, objectiveId.toString(), objective.hash, result.rejectedGeneration)
+                return result.copy(projection = projection(id))
+            }
+            return result
+        } finally {
+            synchronized(authorityLock) { activeAnalyses.remove(objectiveId) }
+        }
+    }
+
     suspend fun submitMessage(
         conversationId: Long,
         request: SubmitConversationMessageRequest,
@@ -1075,6 +1199,28 @@ class ConversationConductorService(
             store.events()
         }
         val objective = resolveObjective(events, conversationId, request.objectiveId)
+        if (request.intent == MESSAGE_INTENT_PROJECT_INTAKE) {
+            return proposeObjective(userMessage, ConversationInterpretation(
+                SPEECH_PROPOSE_OBJECTIVE, "The original request is preserved for review. No feasibility or delivery claim has been verified.",
+                objective = ObjectiveCandidate(title = recordedProjection.conversation.title, outcome = userMessage.content),
+            ))
+        }
+        if (request.intent == MESSAGE_INTENT_PROJECT_PROPOSAL) {
+            if (objective == null || objective.hash != request.expectedObjectiveHash ||
+                recordedProjection.intakePlan?.proposalReady != true
+            ) {
+                return ConversationOperationResult(ConversationOperationStatus.REJECTED, recordedProjection,
+                    "The admitted objective or project creation procedure changed.")
+            }
+            val payload = CreateWorkItemCapabilityPayload(
+                entityTypeId = ENTITY_PROJECT, title = objective.title,
+                content = (listOf(objective.outcome) + objective.constraints).joinToString("\n"),
+            )
+            return proposeOrExecuteCommand(userMessage, objective, ConversationInterpretation(
+                SPEECH_PROPOSE_DOMAIN_ACTION, "Review the project metadata before admitting creation.",
+                capabilityId = CAPABILITY_CREATE_WORK_ITEM, payloadJson = Json.encodeToString(payload),
+            ), readOnlyRequired = false)
+        }
         val context = if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
             val original = objective?.let { events.originalObjectiveSource(it) }
             if (objective == null || objective.hash != request.expectedObjectiveHash || original == null) {
@@ -1082,10 +1228,18 @@ class ConversationConductorService(
                 appendAssistant(conversationId, userMessage, objective?.objectiveId, diagnostic)
                 return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(conversationId), diagnostic)
             }
+            val sources = events.intakeSources(objective)
+            val pending = recordedProjection.pendingClarification(objective)
+            val exchange = if (pending == null) emptyList() else recordedProjection.messages.filter {
+                it.hash == pending.authorityHash || it.replyToMessageId?.toString() == pending.authorityId
+            }
             ConversationContextManifest(
-                conversationId, objective.objectiveId, listOf(original), listOf(objective),
+                conversationId, objective.objectiveId, sources, listOf(objective),
                 commandStates = emptyList(), summaries = emptyList(), capabilities = emptyList(),
                 conversationTitle = recordedProjection.conversation.title,
+                intakeAssignment = (sources + exchange.filter { it.role == MESSAGE_ROLE_USER } + userMessage)
+                    .reviewProposal(objective).assignment(),
+                pendingClarification = exchange,
             )
         } else contextCompiler.compile(
             events,
@@ -1094,16 +1248,47 @@ class ConversationConductorService(
             capabilities.descriptors().filterNot { it.id in buildSetupCapabilities },
             sourceMessage = userMessage,
         )
-        val turn = runCatching { interpreter.interpret(context, userMessage) }.getOrElse { error ->
-            appendAssistant(conversationId, userMessage, objective?.objectiveId, "I could not interpret that request safely: ${error.message.orEmpty()}")
+        return interpretMessage(context, userMessage) { turn ->
+            turn.providerFingerprint?.let { fingerprint ->
+                appendActivity(conversationId, objective?.objectiveId, ACTIVITY_INFO,
+                    "Conversation turn interpreted with ${turn.promptTokens} input units, ${turn.completionTokens} output units, and resource decision ${turn.resourceDecision}.",
+                    "MODEL_BINDING", fingerprint, fingerprint, turn.modelProvenance)
+            }
+            applyInterpretation(userMessage, objective, turn.interpretation, request.intent)
+        }
+    }
+
+    private suspend fun interpretMessage(
+        context: ConversationContextManifest,
+        userMessage: ConversationMessage,
+        apply: suspend (InterpretedConversationTurn) -> ConversationOperationResult,
+    ): ConversationOperationResult {
+        val conversationId = context.conversationId
+        val objectiveId = context.selectedObjectiveId
+        val turn = try {
+            interpreter.interpret(context, userMessage)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: RejectedAnalysis) {
+            val diagnostic = "INVALID_MODEL_OUTPUT: $REQUIREMENT_CONTRACT ${error.reason}"
+            appendAssistant(conversationId, userMessage, objectiveId, diagnostic)
+            return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(conversationId),
+                diagnostic, error.provenance)
+        } catch (_: SerializationException) {
+            val diagnostic = "INVALID_MODEL_OUTPUT: response did not match the conversation contract. No proposal was applied."
+            appendAssistant(conversationId, userMessage, objectiveId, diagnostic)
+            return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(conversationId), diagnostic)
+        } catch (error: java.io.IOException) {
+            appendAssistant(conversationId, userMessage, objectiveId, "I could not interpret that request safely: ${error.message.orEmpty()}")
             return ConversationOperationResult(ConversationOperationStatus.MODEL_UNAVAILABLE, projection(conversationId), error.message.orEmpty())
+        } catch (error: IllegalStateException) {
+            appendAssistant(conversationId, userMessage, objectiveId, "Conversation unavailable: ${error.message.orEmpty()}")
+            return ConversationOperationResult(ConversationOperationStatus.MODEL_UNAVAILABLE, projection(conversationId), error.message.orEmpty())
+        } catch (error: IllegalArgumentException) {
+            appendAssistant(conversationId, userMessage, objectiveId, "Conversation rejected: ${error.message.orEmpty()}")
+            return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(conversationId), error.message.orEmpty())
         }
-        turn.providerFingerprint?.let { fingerprint ->
-            appendActivity(conversationId, objective?.objectiveId, ACTIVITY_INFO,
-                "Conversation turn interpreted with ${turn.promptTokens} input units, ${turn.completionTokens} output units, and resource decision ${turn.resourceDecision}.",
-                "MODEL_BINDING", fingerprint, fingerprint, turn.modelProvenance)
-        }
-        return applyInterpretation(userMessage, objective, turn.interpretation, request.intent)
+        return apply(turn)
     }
 
     suspend fun admitCommand(commandId: Long, request: AdmitConversationCommandRequest): ConversationOperationResult {
@@ -1130,6 +1315,10 @@ class ConversationConductorService(
         rejectUnsuppliedRepositorySource(command.capabilityId, command.payloadJson, source)?.let { return it }
         synchronized(authorityLock) {
             val current = store.events()
+            if (!current.currentProjectProposal(command)) {
+                return ConversationOperationResult(ConversationOperationStatus.REJECTED, project(current, command.conversationId),
+                    "Objective revision changed after the project proposal.")
+            }
             if (current.none { it.admission?.commandId == commandId }) {
                 val admission = newConversationAdmission(ConversationCommandAdmission(
                     nextAdmissionId(current), commandId, command.hash, request.actor.trim(), now(), "",
@@ -1452,7 +1641,10 @@ class ConversationConductorService(
             val events = store.events()
             val prior = latestObjectives(events).singleOrNull { it.objectiveId == objectiveId }
                 ?: return@synchronized ConversationOperationResult(ConversationOperationStatus.NOT_FOUND)
-            if (request.expectedObjectiveHash != null && request.expectedObjectiveHash != prior.hash) {
+            if ((request.expectedObjectiveHash != null || request.action == OBJECTIVE_CONTROL_ADMIT &&
+                    events.originalObjectiveSource(prior)?.intent == MESSAGE_INTENT_PROJECT_INTAKE) &&
+                request.expectedObjectiveHash != prior.hash
+            ) {
                 return@synchronized ConversationOperationResult(
                     ConversationOperationStatus.REJECTED, project(events, prior.conversationId), "Objective revision has changed.",
                 )
@@ -1503,11 +1695,30 @@ class ConversationConductorService(
             )
             if (
                 request.content.isBlank() || request.actor.isBlank() ||
-                request.intent !in setOf(MESSAGE_INTENT_STANDARD, MESSAGE_INTENT_ADVISORY, MESSAGE_INTENT_OBJECTIVE_REFINEMENT)
+                request.intent !in setOf(MESSAGE_INTENT_STANDARD, MESSAGE_INTENT_ADVISORY, MESSAGE_INTENT_PROJECT_INTAKE,
+                    MESSAGE_INTENT_PROJECT_PROPOSAL, MESSAGE_INTENT_OBJECTIVE_REFINEMENT)
             ) {
                 return@synchronized ConversationOperationResult(ConversationOperationStatus.INVALID_REQUEST, project(events, conversationId))
             }
-            if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
+            if (request.intent == MESSAGE_INTENT_PROJECT_INTAKE &&
+                (sequence != 1L || request.objectiveId != null || latestObjectives(events, conversationId).isNotEmpty())
+            ) {
+                return@synchronized ConversationOperationResult(
+                    ConversationOperationStatus.REJECTED, project(events, conversationId), "Project intake requires an empty conversation.",
+                )
+            }
+            if (request.intent == MESSAGE_INTENT_PROJECT_PROPOSAL) {
+                val current = requireNotNull(project(events, conversationId))
+                val objective = current.objectives.singleOrNull()
+                if (objective == null || objective.objectiveId != request.objectiveId || objective.hash != request.expectedObjectiveHash ||
+                    current.intakePlan?.proposalReady != true || current.messages.any {
+                        it.objectiveId == objective.objectiveId && it.role == MESSAGE_ROLE_USER && it.intent != MESSAGE_INTENT_OBJECTIVE_REFINEMENT
+                    }
+                ) {
+                    return@synchronized ConversationOperationResult(ConversationOperationStatus.REJECTED, current,
+                        "Project proposal requires the exact admitted independent objective and no prior attempt.")
+                }
+            } else if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
                 val objective = latestObjectives(events, conversationId).singleOrNull()
                 if (objective == null || objective.objectiveId != request.objectiveId ||
                     !objective.canRefineIntake() || objective.hash != request.expectedObjectiveHash
@@ -1533,7 +1744,10 @@ class ConversationConductorService(
                 actor = request.actor.trim(),
                 createdAt = now(),
                 hash = "",
-                intent = if (request.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) request.intent else MESSAGE_INTENT_STANDARD,
+                intent = when (request.intent) {
+                    MESSAGE_INTENT_PROJECT_INTAKE, MESSAGE_INTENT_PROJECT_PROPOSAL, MESSAGE_INTENT_OBJECTIVE_REFINEMENT -> request.intent
+                    else -> MESSAGE_INTENT_STANDARD
+                },
             ))
             runCatching { store.appendMessage(message) }.fold(
                 onSuccess = { ConversationOperationResult(ConversationOperationStatus.RECORDED, project(store.events(), conversationId)) },
@@ -1548,15 +1762,22 @@ class ConversationConductorService(
         messageIntent: String,
     ): ConversationOperationResult {
         if (messageIntent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT) {
-            if (interpretation.speechAct == SPEECH_REVISE_OBJECTIVE &&
-                interpretation.capabilityId == null && interpretation.payloadJson == null &&
+            val candidate = interpretation.objective
+            if (interpretation.capabilityId == null && interpretation.payloadJson == null &&
                 interpretation.commandId == null && interpretation.commandHash == null
             ) {
-                return reviseObjective(source, selectedObjective, interpretation.objective)
+                if (interpretation.speechAct == SPEECH_REVISE_OBJECTIVE) {
+                    return reviseObjective(source, selectedObjective, candidate)
+                }
+                if (interpretation.speechAct == SPEECH_CLARIFY && candidate == null && interpretation.response.isNotBlank()) {
+                    appendAssistant(source.conversationId, source, selectedObjective?.objectiveId, interpretation.response)
+                    appendActivity(source.conversationId, selectedObjective?.objectiveId, ACTIVITY_ATTENTION,
+                        "Unresolved refinement: ${interpretation.response}", "REFINEMENT_QUESTION",
+                        source.messageId.toString(), source.hash)
+                    return ConversationOperationResult(ConversationOperationStatus.RECORDED, projection(source.conversationId))
+                }
             }
-            val diagnostic = if (interpretation.speechAct == SPEECH_CLARIFY && interpretation.response.isNotBlank()) {
-                interpretation.response
-            } else "Refinement can propose only an objective revision, not a command or authority change."
+            val diagnostic = "Refinement can propose only an objective revision, not a command or authority change."
             appendAssistant(source.conversationId, source, selectedObjective?.objectiveId, diagnostic)
             return ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(source.conversationId), diagnostic)
         }
@@ -1634,7 +1855,7 @@ class ConversationConductorService(
                 state = OBJECTIVE_AWAITING_ADMISSION,
                 sourceMessageId = source.messageId,
                 sourceMessageHash = source.hash,
-                actor = "MODEL_PROPOSAL",
+                actor = if (source.intent == MESSAGE_INTENT_PROJECT_INTAKE) "ORCHARD_PROPOSAL" else "MODEL_PROPOSAL",
                 createdAt = now(),
                 hash = "",
             ))
@@ -1644,7 +1865,7 @@ class ConversationConductorService(
             }
             appendAssistantLocked(source, objective.objectiveId, interpretation.response.ifBlank {
                 "Objective ${objective.objectiveId} is awaiting explicit admission."
-            })
+            } + if (objective.canRefineIntake()) listOf(source).reviewProposal(objective).notice() else "")
             ConversationOperationResult(ConversationOperationStatus.ADMISSION_REQUIRED, project(store.events(), source.conversationId))
         }
 
@@ -1692,7 +1913,8 @@ class ConversationConductorService(
         ))
         return@synchronized runCatching { store.appendObjective(revision) }.fold(
             onSuccess = {
-                appendAssistantLocked(source, revision.objectiveId, "Objective ${revision.objectiveId} revision ${revision.revision} awaits admission.")
+                appendAssistantLocked(source, revision.objectiveId, "Objective ${revision.objectiveId} revision ${revision.revision} awaits admission." +
+                    if (revision.canRefineIntake()) store.events().intakeSources(revision).reviewProposal(revision).notice() else "")
                 ConversationOperationResult(ConversationOperationStatus.ADMISSION_REQUIRED, project(store.events(), source.conversationId))
             },
             onFailure = { ConversationOperationResult(ConversationOperationStatus.REJECTED, project(store.events(), source.conversationId), it.message.orEmpty()) },
@@ -1761,6 +1983,12 @@ class ConversationConductorService(
         }
         val command = synchronized(authorityLock) {
             val events = store.events()
+            if (source.intent == MESSAGE_INTENT_PROJECT_PROPOSAL &&
+                latestObjectives(events, source.conversationId).singleOrNull()?.hash != selectedObjective?.hash
+            ) {
+                return ConversationOperationResult(ConversationOperationStatus.REJECTED, project(events, source.conversationId),
+                    "Objective changed during project proposal.")
+            }
             newConversationCommand(ConversationCommandProposal(
                 commandId = nextCommandId(events),
                 conversationId = source.conversationId,
@@ -1830,6 +2058,10 @@ class ConversationConductorService(
                 return@withLock ConversationOperationResult(ConversationOperationStatus.ADMISSION_REQUIRED, projection(command.conversationId))
             }
             val source = current.mapNotNull { it.message }.single { it.messageId == command.sourceMessageId }
+            if (!current.currentProjectProposal(command)) {
+                return@withLock ConversationOperationResult(ConversationOperationStatus.REJECTED, projection(command.conversationId),
+                    "Objective revision changed before project creation.")
+            }
             rejectUnsuppliedRepositorySource(command.capabilityId, command.payloadJson, source)?.let { rejected ->
                 synchronized(authorityLock) { appendExecutionLocked(command, COMMAND_FAILED, diagnostic = rejected.diagnostic) }
                 return@withLock rejected.copy(projection = projection(command.conversationId))
@@ -1906,11 +2138,12 @@ class ConversationConductorService(
         authorityId: String?,
         authorityHash: String?,
         modelProvenance: ConversationModelProvenance? = null,
+        requirementClauses: List<RequirementClause>? = null,
     ) = synchronized(authorityLock) {
         val events = store.events()
         store.appendActivity(newConversationActivity(ConversationActivity(
             nextActivityId(events), conversationId, objectiveId, kind, summary,
-            authorityType, authorityId, authorityHash, now(), "", modelProvenance,
+            authorityType, authorityId, authorityHash, now(), "", modelProvenance, requirementClauses,
         )))
     }
 
@@ -1962,6 +2195,36 @@ class ConversationConductorService(
             .singleOrNull()
     }
 
+    private fun ConversationObjectiveRevision.intakePlan(proposal: String?): IntakePlan {
+        val procedure = capabilities.resolve(CAPABILITY_CREATE_WORK_ITEM)?.descriptor?.takeIf {
+            it.mutation && it.admissionRule == "EXACT_COMMAND_HASH" && OBJECTIVE_READY in it.allowedObjectiveStates
+        }
+        return planIntake(hash, listOf(outcome) + constraints,
+            procedure?.let { "${it.owningService}:${it.id}:${it.admissionRule}" },
+            hash.takeIf { state == OBJECTIVE_READY }, proposal)
+    }
+
+    private fun project(events: List<ConversationEvent>, conversationId: Long, afterEventId: Long = 0): ConversationProjection? {
+        val projection = projectConversation(events, conversationId, afterEventId) ?: return null
+        val objective = projection.objectives.singleOrNull()?.takeIf {
+            it.projectId == null && it.dependencyObjectiveIds.isEmpty() &&
+                (it.canRefineIntake() || it.state == OBJECTIVE_READY)
+        } ?: return projection
+        val proposal = projection.commands.firstOrNull {
+            it.proposal.objectiveId == objective.objectiveId && it.proposal.mutation
+        }?.proposal
+        val requirements = if (objective.canRefineIntake() &&
+            events.originalObjectiveSource(objective)?.intent == MESSAGE_INTENT_PROJECT_INTAKE
+        ) {
+            val receipt = projection.activities.singleOrNull {
+                it.authorityHash == objective.hash && it.authorityType == REQUIREMENT_ANALYSIS
+            }
+            requirementAttention(events.intakeSources(objective).requirementTexts(), objective.hash,
+                receipt?.hash, receipt?.obligations().orEmpty())
+        } else null
+        return projection.copy(intakePlan = objective.intakePlan(proposal?.hash), requirementAttention = requirements)
+    }
+
     private fun controlledObjective(
         prior: ConversationObjectiveRevision,
         request: ControlConversationObjectiveRequest,
@@ -1980,6 +2243,19 @@ class ConversationConductorService(
 internal fun ConversationObjectiveRevision.canRefineIntake(): Boolean =
     state == OBJECTIVE_AWAITING_ADMISSION && projectId == null && dependencyObjectiveIds.isEmpty()
 
+internal fun List<ConversationEvent>.currentProjectProposal(command: ConversationCommandProposal): Boolean {
+    if (command.capabilityId != CAPABILITY_CREATE_WORK_ITEM) return true
+    val source = firstOrNull { it.message?.messageId == command.sourceMessageId } ?: return false
+    if (source.message?.intent != MESSAGE_INTENT_PROJECT_PROPOSAL) return true
+    return none { it.eventId > source.eventId && it.objective?.objectiveId == command.objectiveId }
+}
+
+internal fun ConversationProjection.pendingClarification(objective: ConversationObjectiveRevision) =
+    activities.lastOrNull {
+        it.objectiveId == objective.objectiveId && it.authorityType == "REFINEMENT_QUESTION" &&
+            (it.authorityId?.toLongOrNull() ?: 0) > objective.sourceMessageId
+    }
+
 private fun List<ConversationEvent>.objectiveSource(objective: ConversationObjectiveRevision): ConversationMessage? =
     asSequence().mapNotNull { it.message }.singleOrNull {
         it.conversationId == objective.conversationId && it.messageId == objective.sourceMessageId &&
@@ -1991,20 +2267,58 @@ private fun List<ConversationEvent>.originalObjectiveSource(objective: Conversat
         it.objectiveId == objective.objectiveId && it.conversationId == objective.conversationId && it.revision == 1
     }?.let { objectiveSource(it) }
 
-private fun project(events: List<ConversationEvent>, conversationId: Long, afterEventId: Long = 0): ConversationProjection? {
+private fun List<ConversationEvent>.intakeSources(objective: ConversationObjectiveRevision): List<ConversationMessage> {
+    val messages = asSequence().mapNotNull { it.message }
+        .filter { it.conversationId == objective.conversationId && it.role == MESSAGE_ROLE_USER }
+        .associateBy { it.messageId }
+    val revisions = asSequence().mapNotNull { it.objective }.filter { it.objectiveId == objective.objectiveId }
+    var previous: ConversationObjectiveRevision? = null
+    return revisions.mapNotNull { revision ->
+        val prior = previous
+        previous = revision
+        val source = messages[revision.sourceMessageId]
+        source?.takeIf {
+            it.hash == revision.sourceMessageHash && (prior == null ||
+                revision.state == OBJECTIVE_AWAITING_ADMISSION && (it.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT ||
+                    prior.outcome != revision.outcome || prior.constraints != revision.constraints))
+        }
+    }.distinctBy { it.messageId }.toList()
+}
+
+private fun List<ConversationMessage>.requirementTexts() = associate { "message:${it.messageId}@${it.hash}" to it.content }
+
+private fun List<ConversationMessage>.reviewProposal(objective: ConversationObjectiveRevision): IntakeReview =
+    reviewIntake(
+        requirementTexts(),
+        listOf(objective.outcome) + objective.constraints,
+    )
+
+internal fun IntakeReview.notice(): String {
+    val gap = next?.requirement ?: return ""
+    return " ${openIndexes.size} of $passageCount user requirement passages are not carried verbatim. " +
+        (if (ungroundedFields.isEmpty()) "" else "Check fields $ungroundedFields for added assumptions (0 = outcome). ") +
+        "Review omissions, paraphrases and superseded instructions before admission. " +
+        "First check ${gap.claim.scope}: ${gap.purpose.orEmpty().take(240)}"
+}
+
+private fun projectConversation(events: List<ConversationEvent>, conversationId: Long, afterEventId: Long = 0): ConversationProjection? {
     val conversation = events.mapNotNull { it.conversation }.singleOrNull { it.conversationId == conversationId } ?: return null
     val commands = events.mapNotNull { it.command }.filter { it.conversationId == conversationId }
     val admissions = events.mapNotNull { it.admission }.associateBy { it.commandId }
     val executions = events.mapNotNull { it.execution }.groupBy { it.commandId }
+    val objectives = latestObjectives(events, conversationId)
     return ConversationProjection(
         conversation,
         events.mapNotNull { it.message }.filter { it.conversationId == conversationId },
-        latestObjectives(events, conversationId),
+        objectives,
         commands.map { ConversationCommandView(it, admissions[it.commandId], executions[it.commandId].orEmpty()) },
         events.mapNotNull { it.summary }.filter { it.conversationId == conversationId },
         events.mapNotNull { it.activity }.filter { it.conversationId == conversationId },
         events.filter { it.eventId > afterEventId && eventConversationId(it, commands) == conversationId },
         events.lastOrNull()?.eventId ?: 0,
+        objectives.singleOrNull()?.takeIf { it.canRefineIntake() }?.let { objective ->
+            events.intakeSources(objective).takeIf { it.isNotEmpty() }?.reviewProposal(objective)
+        },
     )
 }
 

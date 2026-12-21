@@ -9,6 +9,7 @@ import com.orchard.backend.agent.LocalCodingWorkspaceGateway
 import com.orchard.backend.agent.observeGradleRecoveryApi
 import com.orchard.backend.attention.activeReleaseJavaCompilerMajor
 import com.orchard.backend.attention.javaPrerequisite
+import com.orchard.backend.attention.ModelAssignment
 import com.orchard.backend.vector.ModelOutputContract
 import com.orchard.backend.workspace.ENTITY_EPIC
 import com.orchard.backend.workspace.GENESIS_ADMISSION
@@ -249,13 +250,14 @@ class ProjectSetupWorkflow(
         objective: ConversationObjectiveRevision,
         originalRequirement: String,
         refined: Boolean = false,
+        planningAssignment: ModelAssignment? = null,
     ): ProjectSetupProposal {
         val state = state(objective.projectId)
         if (state.status != ProjectSetupStatus.READY) return ProjectSetupProposal.Blocked(state.diagnostic)
         val projectId = requireNotNull(state.projectId)
         val genesis = workspace.snapshot(MESSAGE_READY).projectGenesis.single { it.projectId == projectId }
         val content = (listOf(objective.outcome) + objective.constraints).joinToString("\n")
-        val requirement = if (refined) {
+        val requirement = if (refined && planningAssignment == null) {
             "Admitted objective (including clarifications):\n$content\n\nOriginal request (background):\n$originalRequirement"
         } else originalRequirement
         val step = requireNotNull(state.step)
@@ -277,7 +279,8 @@ class ProjectSetupWorkflow(
             ProjectSetupStep.DEFINE_BLUEPRINT -> {
                 val basis = generationBasisHash(objective)
                 val background = if (genesis.revision?.productIntent == content) originalRequirement else requirement
-                val result = architect.propose(projectId, GenesisProposalRequest(background, recoverInvalidOutput = true))
+                val result = architect.propose(projectId, GenesisProposalRequest(background, recoverInvalidOutput = true,
+                    planningAssignment = planningAssignment))
                 val proposal = result.proposal
                     ?: return ProjectSetupProposal.Blocked("${result.status}: ${result.diagnostic}",
                         basis.takeIf { result.recoveryExhausted || result.status == GenesisProposalStatus.CONTEXT_BUDGET_EXCEEDED })
@@ -300,7 +303,8 @@ class ProjectSetupWorkflow(
             }
             ProjectSetupStep.PLAN_FIRST_SLICE -> {
                 val basis = generationBasisHash(objective)
-                val result = definitionIntelligence?.propose(requireNotNull(state.workItemId), originalRequirement = requirement)
+                val result = definitionIntelligence?.propose(requireNotNull(state.workItemId), originalRequirement = requirement,
+                    planningAssignment = planningAssignment)
                     ?: return ProjectSetupProposal.Blocked("Initial file planning is unavailable.", basis)
                 val next = state(projectId)
                 if (next.step != ProjectSetupStep.ADMIT_FIRST_SLICE) {

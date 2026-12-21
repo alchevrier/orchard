@@ -2,6 +2,7 @@ package com.orchard.backend.engineering
 
 import com.orchard.backend.agent.CodingContextFile
 import com.orchard.backend.agent.CodingRepositoryContext
+import com.orchard.backend.agent.isRepositoryExecutablePath
 import com.orchard.backend.ledger.sha256Utf8
 import com.orchard.backend.workspace.REPOSITORY_EVIDENCE_MATCH_ALL
 import com.orchard.backend.workspace.RepositoryEvidenceSelector
@@ -63,6 +64,29 @@ interface RepositoryReader {
         currentRevision: String,
         relevantPaths: List<String>,
     ): Boolean = false
+}
+
+/** A name and Git executable bit identify a review lead, never a command or proof of capability. */
+internal fun RepositoryReader.pinnedProcedureSources(
+    workspacePath: String, revision: String, kind: String, anchors: List<String>,
+): List<String> {
+    val name = kind.lowercase()
+    if (!isRepositoryExecutablePath(name) || '/' in name) return emptyList()
+    val paths = linkedSetOf<String>()
+    for (anchor in anchors) {
+        var directory = anchor.substringBeforeLast('/', "")
+        while (directory.isNotEmpty()) {
+            val path = "$directory/$name"
+            if (path.length <= MAX_PATH_LENGTH && isRepositoryExecutablePath(path)) paths += path
+            directory = directory.substringBeforeLast('/', "")
+        }
+    }
+    paths += name
+    val entries = pinnedFileIdentities(workspacePath, revision, paths)
+    return paths.asSequence().mapNotNull { path ->
+        val identity = entries[path]?.takeIf { it.startsWith("100755 blob ") } ?: return@mapNotNull null
+        "git:$path#${identity.substringAfterLast(' ')}"
+    }.take(3).toList()
 }
 
 class LocalRepositoryReader : RepositoryReader {

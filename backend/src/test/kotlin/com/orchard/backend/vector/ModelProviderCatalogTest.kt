@@ -42,6 +42,20 @@ import kotlinx.serialization.json.jsonPrimitive
 
 class ModelProviderCatalogTest {
     @Test
+    fun `mandatory schema cannot silently downgrade to JSON mode`() = runTest {
+        val catalog = defaultLocalModelProviderCatalog()
+        val endpoint = catalog.endpoints.single().copy(protocol = PROVIDER_PROTOCOL_OPENAI_COMPATIBLE)
+        val engine = MockEngine { error("Unexpected request without schema") }
+        CatalogModelProvider(endpoint, catalog.bindings.single(), engine = engine).use { provider ->
+            val error = assertFailsWith<IllegalStateException> {
+                provider.executeStructured("classify", 256, 4096, com.orchard.backend.conversation.requirementFormat)
+            }
+            assertTrue(error.message.orEmpty().contains("mandatory schema"))
+            assertTrue(engine.requestHistory.isEmpty())
+        }
+    }
+
+    @Test
     fun `greenfield coding keeps the native batch schema and accounts for final-channel framing`() = runTest {
         val requiredPaths = setOf("src/Service.java", "src/ServiceTest.java")
         var wirePrompt = ""

@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.SerialKind
 import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -115,7 +116,7 @@ internal fun pinnedEvidenceArraySchema(schema: JsonObject, evidenceHashes: Map<S
 @OptIn(ExperimentalSerializationApi::class)
 internal fun serializedOutputSchema(descriptor: SerialDescriptor, arrayLimits: Map<String, Int> = emptyMap()): JsonObject = buildJsonObject {
     val type = when (descriptor.kind) {
-        PrimitiveKind.STRING -> "string"
+        PrimitiveKind.STRING, SerialKind.ENUM -> "string"
         PrimitiveKind.INT -> "integer"
         StructureKind.CLASS -> "object"
         StructureKind.LIST -> "array"
@@ -123,6 +124,10 @@ internal fun serializedOutputSchema(descriptor: SerialDescriptor, arrayLimits: M
     }
     put("type", if (descriptor.isNullable) JsonArray(listOf(JsonPrimitive(type), JsonPrimitive("null"))) else JsonPrimitive(type))
     when (descriptor.kind) {
+        SerialKind.ENUM -> put("enum", buildJsonArray {
+            for (index in 0 until descriptor.elementsCount) add(JsonPrimitive(descriptor.getElementName(index)))
+            if (descriptor.isNullable) add(kotlinx.serialization.json.JsonNull)
+        })
         StructureKind.CLASS -> {
             put("additionalProperties", false)
             put("required", buildJsonArray {

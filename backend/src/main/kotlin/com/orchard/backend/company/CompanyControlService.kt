@@ -1,12 +1,21 @@
 package com.orchard.backend.company
 
+import com.orchard.backend.agent.CODING_EVIDENCE_PRODUCER
 import com.orchard.backend.agent.CodingStaffing
 import com.orchard.backend.agent.CodingStaffingResult
 import com.orchard.backend.agent.CodingWorkspaceGateway
 import com.orchard.backend.agent.LocalCodingWorkspaceGateway
+import com.orchard.backend.agent.ResolvedToolchainPolicy
+import com.orchard.backend.agent.matchesProcedure
+import com.orchard.backend.attention.CapabilityDecision
+import com.orchard.backend.attention.InputOmissionTrial
+import com.orchard.backend.engineering.procedureRuntimeHash
+import com.orchard.backend.attention.admittedCommands
+import com.orchard.backend.attention.policyKind
 import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.modelBindingFingerprint
 import com.orchard.backend.workspace.GENESIS_READY
+import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.MESSAGE_READY
 import com.orchard.backend.workspace.ModelCapabilityProfile
 import com.orchard.backend.workspace.ProjectGenesisRevision
@@ -18,6 +27,7 @@ import com.orchard.backend.workspace.TransientRepositoryBindingStore
 import com.orchard.backend.workspace.WorkflowStartStatus
 import com.orchard.backend.workspace.WorkflowRunView
 import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.methodRequirementHash
 import kotlinx.serialization.Serializable
 
 const val PHASE_PORTFOLIO_PLANNING = "PORTFOLIO_PLANNING"
@@ -450,8 +460,8 @@ class CompanyControlService(
             runId = runId,
             acceptanceId = acceptance.acceptanceId,
             candidateRevision = acceptance.candidateRevision,
-            commands = promotionVerification.map { it.command },
-            outputHashes = promotionVerification.map { it.outputHash },
+            commands = promotionVerification.map { it.second.command },
+            outputHashes = promotionVerification.map { it.second.outputHash },
             hash = "",
         )
         try {
@@ -459,6 +469,7 @@ class CompanyControlService(
                 CompanyControlEvent(
                     verificationDraft.verificationId,
                     promotionVerification = verificationDraft.copy(hash = companyRecordHash(verificationDraft.toString())),
+                    verificationRequirementHashes = promotionVerification.map { it.first },
                 ),
             )
         } catch (_: Exception) {
@@ -621,43 +632,75 @@ class CompanyControlService(
 
     private fun run(runId: Long): WorkflowRunView? = workspace.snapshot(MESSAGE_READY).workflowRuns.singleOrNull { it.runId == runId }
 
+    private data class PromotionCheck(
+        val requirement: EvidenceRequirement, val command: String, val policy: ResolvedToolchainPolicy?,
+        val trial: InputOmissionTrial?,
+    )
+
     private fun verifyAcceptedCandidate(
         run: WorkflowRunView,
         candidateRevision: String,
-    ): List<com.orchard.backend.agent.VerificationObservation>? {
+    ): List<Pair<String, com.orchard.backend.agent.VerificationObservation>>? {
         val workspacePath = run.context.workspaceReservation?.path ?: return null
+        val acceptance = run.workDefinition?.definition?.acceptanceCriteria?.map { it.verification }.orEmpty()
         val requiredEvidence = run.workflow.evidenceContract.requirements.filter {
             it.kind != "SOURCE_DIFF" && it.gate != com.orchard.backend.workspace.CRITERION_HUMAN
         }
         val commands = requiredEvidence.flatMap { requirement ->
-            val command = run.evidence.lastOrNull {
+            val evidence = run.evidence.lastOrNull {
                 it.kind == requirement.kind && it.revision == candidateRevision && it.passed && it.command.isNotBlank()
-            }?.command ?: return null
-            val admitted = requirement.verification?.takeIf(String::isNotBlank)?.let(::listOf)
-                ?: if (requirement.kind == "ACCEPTANCE") {
-                    com.orchard.backend.workspace.admittedAcceptanceVerifications(
-                        run.workDefinition?.definition?.acceptanceCriteria?.map { it.verification }.orEmpty(),
-                    ).ifEmpty { listOf(command) }
-                } else listOf(command)
-            admitted.map { requirement.kind to it }
-        }.distinct()
+            } ?: return null
+            val admitted = requirement.admittedCommands(acceptance)
+            val policy = if (admitted.isEmpty() && evidence.producer == CODING_EVIDENCE_PRODUCER) {
+                currentMethodPolicy(workspacePath, requirement, evidence.command, candidateRevision, evidence.inputTrial) ?: return null
+            } else null
+            if (evidence.verificationSource != null &&
+                policy?.commands?.get(requirement.policyKind)?.repositorySource != evidence.verificationSource) return null
+            admitted.ifEmpty { listOf(evidence.command) }.map { PromotionCheck(requirement, it, policy, evidence.inputTrial) }
+        }.distinctBy { (requirement, command) -> requirement.kind to command }
         if (commands.isEmpty()) return null
         return buildList {
-            for ((kind, command) in commands) {
+            for ((requirement, command, policy, trial) in commands) {
                 if (workspaceGateway.currentRevision(workspacePath) != candidateRevision) return null
+                if (policy != null && currentMethodPolicy(workspacePath, requirement, command, candidateRevision, trial) != policy) return null
+                val method = policy?.commands?.getValue(requirement.policyKind)
                 val observation = runCatching {
+                    val parsed = workspaceGateway.parseVerificationCommand(command)
+                    if (method != null && method.copy(executableBlob = null, inputOmissionTrial = null) != parsed) return null
                     workspaceGateway.executeVerification(
                         workspacePath,
-                        workspaceGateway.parseVerificationCommand(command),
+                        method ?: parsed,
                         command,
                     )
                 }.getOrNull() ?: return null
                 if (observation.exitCode != 0 || workspaceGateway.currentRevision(workspacePath) != candidateRevision) return null
-                if (com.orchard.backend.agent.jvmTestEvidenceDiagnostic(kind, observation) != null) return null
-                add(observation)
+                if (com.orchard.backend.agent.jvmTestEvidenceDiagnostic(requirement.kind, observation) != null) return null
+                if (observation.command != command) return null
+                add(run.workflow.evidenceContract.methodRequirementHash(requirement, policy?.methodSource(requirement.policyKind)) to observation)
             }
         }
     }
+
+    private fun currentMethodPolicy(
+        path: String, requirement: EvidenceRequirement, command: String, revision: String, trial: InputOmissionTrial?,
+    ): ResolvedToolchainPolicy? =
+        try {
+            workspaceGateway.resolveToolchainPolicy(path)?.takeIf { policy ->
+                val method = policy.commands[requirement.policyKind] ?: return@takeIf false
+                method.canonical() == command && when {
+                    method.inputOmissionTrial == null -> trial == null
+                    trial?.decision != CapabilityDecision.SUPPORTED -> false
+                    else -> workspaceGateway.matchesProcedure(path, revision, method) &&
+                        trial.runtimeHash == procedureRuntimeHash(path, method)
+                }
+            }
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        } catch (_: java.io.IOException) {
+            null
+        }
 
     private fun append(event: CompanyControlEvent, projectId: Int): CompanyMutationResult = try {
         store.append(event)

@@ -67,6 +67,7 @@ import com.orchard.backend.company.CompanyMutationStatus
 import com.orchard.backend.company.CompanyProjectView
 import com.orchard.backend.company.FileCompanyAuditAttemptStore
 import com.orchard.backend.company.FileCompanyControlStore
+import com.orchard.backend.knowledge.VerificationHistory
 import com.orchard.backend.conversation.ConversationConductorService
 import com.orchard.backend.conversation.ConversationContextCompiler
 import com.orchard.backend.conversation.ProjectSetupWorkflow
@@ -282,10 +283,11 @@ fun main() {
         repositoryIntelligenceImporter,
         modelProfileSettingsStore,
     )
+    val companyStore = FileCompanyControlStore(OrchardPaths.WORKSPACE_DIR)
     val companyControl = CompanyControlService(
         workspace,
         modelProviders,
-        FileCompanyControlStore(OrchardPaths.WORKSPACE_DIR),
+        companyStore,
         repositoryBindings,
     )
     val companyCircuit = CompanyCircuitService(workspace, companyControl, OrchardPaths.LOCAL_REPOSITORIES_DIR)
@@ -421,6 +423,7 @@ fun main() {
         dispositionService = candidatePullRequestDispositions,
         designInvalidationStore = workPackageDesignInvalidations,
         persistenceStopStore = FilePersistenceStopStore(OrchardPaths.WORKSPACE_DIR),
+        verificationHistory = VerificationHistory(companyStore),
     )
     val companyAudit = CompanyAuditService(
         workspace,

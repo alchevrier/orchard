@@ -74,6 +74,17 @@ class CompanyControlStoreTest {
         assertFailsWith<IllegalArgumentException> {
             store.append(CompanyControlEvent(8, acceptance = stale))
         }
+        val draft = PromotionVerification(8, 1, 11, 7, revision, listOf("verify"), listOf(diffHash), hash = "")
+        val legacy = CompanyControlEvent(8, promotionVerification = draft.copy(hash = companyRecordHash(draft.toString())))
+        assertFailsWith<IllegalArgumentException> {
+            store.append(legacy.copy(verificationRequirementHashes = listOf(genesisHash, diffHash)))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            store.append(legacy.copy(verificationRequirementHashes = listOf("invalid")))
+        }
+        store.append(legacy)
+        assertEquals(legacy, FileCompanyControlStore(directory).loadEvents().last())
+        assertEquals(false, Files.readString(directory.resolve("company-control.jsonl")).contains("verificationRequirementHashes"))
     }
 
     @Test

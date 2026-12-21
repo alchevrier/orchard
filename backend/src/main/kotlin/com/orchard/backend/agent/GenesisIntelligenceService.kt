@@ -1,6 +1,7 @@
 package com.orchard.backend.agent
 
 import com.orchard.backend.engineering.RepositoryReader
+import com.orchard.backend.attention.ModelAssignment
 import com.orchard.backend.analysis.RepositoryCapabilityClaim
 import com.orchard.backend.analysis.RepositoryClaimEvidence
 import com.orchard.backend.analysis.RepositoryObjectiveAssessment
@@ -81,6 +82,7 @@ data class GenesisProposalRequest(
     val prompt: String,
     val outputMode: GenesisOutputMode = GenesisOutputMode.NATIVE_SCHEMA_FINAL,
     val recoverInvalidOutput: Boolean = false,
+    @kotlinx.serialization.Transient val planningAssignment: ModelAssignment? = null,
 )
 
 @Serializable
@@ -310,7 +312,8 @@ class GenesisIntelligenceService(
         if (request.prompt.isBlank() || request.prompt.encodeToByteArray().size > MAX_PROMPT_BYTES) {
             return GenesisProposalResult(GenesisProposalStatus.INVALID_OUTPUT)
         }
-        val objective = genesisObjectiveForContinuation(request.prompt)
+        val objective = if (request.planningAssignment == null) genesisObjectiveForContinuation(request.prompt)
+            else request.prompt.replace(LEGACY_EVIDENCE_QUESTION_DIRECTIVE, " ").trim()
         if (objective.isBlank()) return GenesisProposalResult(GenesisProposalStatus.INVALID_OUTPUT)
         val snapshot = workspace.snapshot(0)
         val genesis = snapshot.projectGenesis.singleOrNull { it.projectId == projectId }
@@ -361,6 +364,7 @@ class GenesisIntelligenceService(
         val promptContext = fitPromptContext(
             genesis = genesis,
             userMessage = objective,
+            planningAssignment = request.planningAssignment,
             availableFirstEpics = availableFirstEpics,
             repositoryObservation = repositoryObservation,
             priorAssessment = priorAssessment,
@@ -523,6 +527,7 @@ class GenesisIntelligenceService(
     private fun fitPromptContext(
         genesis: ProjectGenesisView,
         userMessage: String,
+        planningAssignment: ModelAssignment?,
         availableFirstEpics: List<GenesisEpicOption>,
         repositoryObservation: GenesisRepositoryObservation?,
         priorAssessment: RepositoryObjectiveAssessment?,
@@ -544,6 +549,7 @@ class GenesisIntelligenceService(
                 allowedAction = if (assessmentOnly) "ASSESS_REPOSITORY_BASELINE" else "PROPOSE_CURRENT_GENESIS_TRANSITION",
                 current = genesis,
                 userMessage = userMessage,
+                planningAssignment = planningAssignment,
                 requiredSubmissionShape = if (assessmentOnly) {
                     "no Genesis transition; submission contains only the supplied baseRevision and baseHash"
                 } else {
@@ -965,6 +971,9 @@ private data class GenesisProposalEnvelope(
     ),
     val current: ProjectGenesisView,
     val userMessage: String,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val planningAssignment: ModelAssignment? = null,
     val requiredSubmissionShape: String,
     val requiredOutputExample: JsonElement,
     val availableFirstEpics: List<GenesisEpicOption>,

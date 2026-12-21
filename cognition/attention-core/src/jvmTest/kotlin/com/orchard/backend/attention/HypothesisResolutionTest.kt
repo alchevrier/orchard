@@ -6,6 +6,44 @@ import kotlin.test.assertTrue
 
 class HypothesisResolutionTest {
     @Test
+    fun `intake preserves exact values and treats paraphrase as unresolved not contradicted`() {
+        val sources = linkedMapOf("original" to "Support v1.2. Keep Case.\nRecord failures.", "feedback" to "Use local storage.")
+        val review = reviewIntake(sources, listOf("Support v1.2. Keep case.", "Log failures.", "Use local storage."))
+        assertEquals(listOf(1, 2), review.openIndexes)
+        val next = requireNotNull(review.next)
+        assertEquals(AttentionDecision.INVESTIGATE, next.decision)
+        assertEquals(listOf("original"), next.evidenceReferences)
+        assertEquals("Keep Case.", next.requirement.purpose)
+        assertEquals(listOf(1, 2), next.suspendedOrders)
+        assertEquals(null, reviewIntake(sources, sources.values.toList()).assignment())
+    }
+
+    @Test
+    fun `an unsupported proposal choice remains a question even after all source passages are present`() {
+        val source = mapOf("request" to "Save records.")
+        val review = reviewIntake(source, listOf("Save records.", "Use a hosted database."))
+        assertTrue(review.openIndexes.isEmpty())
+        assertEquals(listOf(1), review.ungroundedFields)
+        assertEquals("Use a hosted database.", review.next?.requirement?.purpose)
+        assertTrue(requireNotNull(review.planningAssignment()).question.contains("necessary"))
+        assertEquals(listOf(1), verificationPlanningAssignment("basis", "Save records.\nReject duplicates.",
+            listOf("Save records."))?.openIndexes)
+        assertEquals(null, verificationPlanningAssignment("basis", "Save records.", listOf("Save records.")))
+    }
+
+    @Test
+    fun `input sensitivity requires a successful positive and an ordinary negative exit`() {
+        val trial = InputOmissionTrial("src/task", "a".repeat(40), "b".repeat(64),
+            0, "c".repeat(64), 1, "d".repeat(64))
+        assertEquals(CapabilityDecision.SUPPORTED, trial.decision)
+        assertEquals(CapabilityDecision.CONTRADICTED, trial.copy(absentExit = 0).decision)
+        assertEquals(CapabilityDecision.UNRESOLVED, trial.copy(presentExit = 1).decision)
+        for (failure in listOf(124, 126, 127, 137)) {
+            assertEquals(CapabilityDecision.UNRESOLVED, trial.copy(absentExit = failure).decision)
+        }
+    }
+
+    @Test
     fun `investigate an open input before its mandatory consumer and retire it once established`() {
         fun check(subject: String, parents: List<Int> = emptyList(), condition: AttentionCondition = AttentionCondition.AVAILABLE) =
             HypothesisCheck(OutcomeHypothesis(subject, "readable", "read succeeds", "read fails"),

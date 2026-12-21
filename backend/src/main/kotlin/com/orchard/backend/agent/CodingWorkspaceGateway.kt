@@ -94,6 +94,21 @@ internal fun CodingWorkspaceGateway.observeProtectedFiles(
     }
 }
 
+internal fun CodingWorkspaceGateway.matchesProcedure(
+    workspacePath: String, revision: String, command: VerificationCommand,
+): Boolean {
+    val blob = requireNotNull(command.executableBlob)
+    command.validateStructure()
+    val path = command.executable.removePrefix("./")
+    if (pinnedFileIdentities(workspacePath, revision, setOf(path))[path] != "100755 blob $blob") return false
+    val root = validatedRoot(workspacePath)
+    val file = validatedRelative(root, path, mustExist = false)
+    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !Files.isExecutable(file)) return false
+    val observed = runWorkspaceCommand(root, listOf("git", "hash-object", "--no-filters", "--", path), GIT_COMMAND_TIMEOUT_SECONDS)
+    check(observed.exitCode == 0) { "Cannot read the verification executable identity." }
+    return observed.output == blob
+}
+
 interface CodingWorkspaceGateway : RepositoryReader {
     fun observeWorkerAccess(workspacePath: String, path: String, action: String): WorkerAccess =
         WorkerAccess(null, "no worker filesystem observer")
@@ -443,6 +458,11 @@ class LocalCodingWorkspaceGateway(
             }
         }
         val revision = currentRevision(workspacePath)
+        if (command.executableBlob != null) {
+            require(revision != null && matchesProcedure(workspacePath, revision, command)) {
+                "Verification executable no longer matches ${command.repositorySource}."
+            }
+        }
         val startedAtMillis = System.currentTimeMillis()
         val result = runWorkspaceCommand(root, listOf(command.executable) + command.arguments, VERIFICATION_TIMEOUT_SECONDS)
         val tests = testEvidence.collect(root, command, startedAtMillis, revision)

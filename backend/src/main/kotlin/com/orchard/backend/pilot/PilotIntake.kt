@@ -9,12 +9,18 @@ import com.orchard.backend.conversation.ConversationCommandProposal
 import com.orchard.backend.conversation.ConversationCommandView
 import com.orchard.backend.conversation.ConversationProjection
 import com.orchard.backend.conversation.CreateWorkItemCapabilityPayload
-import com.orchard.backend.conversation.MESSAGE_INTENT_ADVISORY
+import com.orchard.backend.conversation.MESSAGE_INTENT_PROJECT_PROPOSAL
 import com.orchard.backend.conversation.MESSAGE_INTENT_OBJECTIVE_REFINEMENT
+import com.orchard.backend.conversation.MESSAGE_INTENT_PROJECT_INTAKE
 import com.orchard.backend.conversation.MESSAGE_ROLE_USER
 import com.orchard.backend.conversation.OBJECTIVE_CONTROL_ADMIT
 import com.orchard.backend.conversation.OBJECTIVE_READY
+import com.orchard.backend.conversation.REQUIREMENT_ANALYSIS
+import com.orchard.backend.conversation.REQUIREMENT_ANALYSIS_FAILED
 import com.orchard.backend.conversation.canRefineIntake
+import com.orchard.backend.conversation.currentProjectProposal
+import com.orchard.backend.conversation.notice
+import com.orchard.backend.conversation.pendingClarification
 import com.orchard.backend.workspace.ENTITY_PROJECT
 import java.time.Instant
 import kotlinx.serialization.SerializationException
@@ -64,13 +70,13 @@ internal fun compilePilotIntake(
     if (conversation.messages.isEmpty()) return decision(
         "ACTION_REQUIRED", "Submit just the project description to propose an objective.",
         PilotAction(
-            "propose-intake-objective", "POST", messagePath, "MODEL_CONVERSATION",
-            "Propose an objective from the supplied description; this cannot admit an objective or command.",
+            "propose-intake-objective", "POST", messagePath, "DETERMINISTIC",
+            "Preserve the supplied description as a tentative objective and evaluate its prerequisites. No admission.",
             buildJsonObject {
                 put("expectedSequence", sequence)
                 put("clientMessageId", "pilot-intake-description")
                 put("actor", "HUMAN")
-                put("intent", MESSAGE_INTENT_ADVISORY)
+                put("intent", MESSAGE_INTENT_PROJECT_INTAKE)
             },
             requiredInputs = listOf("content"),
         ),
@@ -81,8 +87,25 @@ internal fun compilePilotIntake(
     if (objective.projectId == null && objective.dependencyObjectiveIds.isNotEmpty()) {
         return decision("BLOCKED", "An independent new project cannot start through intake with objective dependencies.")
     }
+    val plan = conversation.intakePlan
+    val clarification = conversation.pendingClarification(objective)
+    val analysis = conversation.activities.lastOrNull {
+        it.authorityHash == objective.hash && it.authorityType in setOf(REQUIREMENT_ANALYSIS, REQUIREMENT_ANALYSIS_FAILED)
+    }
+    val recommended = if (conversation.requirementAttention?.assignment != null && analysis == null && clarification == null) {
+        listOf(PilotAction(
+            "analyze-intake-requirements", "POST", "/api/conversation-objectives/${objective.objectiveId}/requirements",
+            "MODEL_CONVERSATION", "Classify the user's requirements before admission. No repository or implementation is needed.",
+            buildJsonObject { put("expectedObjectiveHash", objective.hash) },
+        ))
+    } else emptyList()
     if (objective.canRefineIntake()) return decision(
-        "ACTION_REQUIRED", "Review the current objective. Submit feedback to refine it, or admit this exact revision.",
+        "ACTION_REQUIRED", listOfNotNull(
+            recommended.firstOrNull()?.reason, analysis?.summary,
+            plan?.next?.requirement?.purpose, clarification?.summary,
+            "Submit feedback to refine the objective, or explicitly admit the unchanged revision.",
+        ).joinToString(" ") + conversation.intakeReview?.notice().orEmpty(),
+        *recommended.toTypedArray(),
         PilotAction(
             "admit-intake-objective", "POST", "/api/conversation-objectives/${objective.objectiveId}/control", "HUMAN_AUTHORITY",
             "Admit this objective from its exact source message; this does not create a project.",
@@ -144,6 +167,9 @@ internal fun compilePilotIntake(
         if (!command.createsNewProject()) {
             return decision("BLOCKED", "Command ${command.commandId} does not propose a new project; do not admit it.", reject)
         }
+        if (!conversation.events.currentProjectProposal(command)) {
+            return decision("BLOCKED", "Objective revision changed after project proposal ${command.commandId}.", reject)
+        }
         return decision(
             "ACTION_REQUIRED", "Review the exact project creation proposal before admitting it.",
             PilotAction("admit-intake-project", "POST", "$path/admission", "HUMAN_AUTHORITY",
@@ -156,18 +182,22 @@ internal fun compilePilotIntake(
     }) {
         return decision("BLOCKED", "The project proposal was not produced or was rejected. Review the conversation; do not repeat it automatically.")
     }
+    if (plan?.proposalReady != true) {
+        return decision("BLOCKED", plan?.next?.requirement?.purpose ?: "No current project proposal basis.")
+    }
     return decision(
-        "ACTION_REQUIRED", "The objective is admitted; propose creating its local project.",
+        "ACTION_REQUIRED", requireNotNull(plan.next?.requirement?.purpose),
         PilotAction(
-            "propose-intake-project", "POST", messagePath, "MODEL_CONVERSATION",
-            "Generate a project-creation proposal for the admitted objective and original description, not a repository import.",
+            "propose-intake-project", "POST", messagePath, "DETERMINISTIC",
+            "Prepare project metadata from this admitted revision. Creating the project still requires exact command admission.",
             buildJsonObject {
-                put("content", "Propose creating the new project for this admitted objective. Preserve its approved outcome and constraints; use the original description as background. Do not bind a repository or propose another objective.")
+                put("content", "Propose creating the new project for this admitted objective.")
+                put("expectedObjectiveHash", objective.hash)
                 put("expectedSequence", sequence)
                 put("clientMessageId", "pilot-intake-project-${objective.objectiveId}")
                 put("objectiveId", objective.objectiveId)
                 put("actor", "HUMAN")
-                put("intent", MESSAGE_INTENT_ADVISORY)
+                put("intent", MESSAGE_INTENT_PROJECT_PROPOSAL)
             },
         ),
     )

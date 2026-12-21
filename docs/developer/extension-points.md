@@ -58,6 +58,14 @@ Only the selected profile supplies policy commands. When a required method is mi
 
 A pack should define recognized repository/toolchain evidence and allowlisted verification behavior without enabling arbitrary shell execution. Preserve canonical path checks, working-directory containment, timeouts, and captured evidence hashes.
 
+For a reviewed repository-local command, set `executableBlob` alongside `executable` and `arguments` to the full lowercase 40-character Git blob ID, not the commit ID. For example, verify `git rev-parse HEAD:tools/check` against the reviewed revision before pinning `./tools/check`. This field is optional for existing profiles and invalid for commands resolved through `PATH`. A discovery reference never installs a pack.
+
+For pinned commands, Orchard checks the tracked executable mode and blob, actual file bytes and execute permission before invocation. A mismatch blocks execution; review and explicitly update the policy for an intended change. The pin does not cover interpreters, dependencies or concurrent replacement after the check. A successful process exit alone does not prove method adequacy.
+
+For a pinned, argument-free script, adding `"inputOmissionTrial": {"runtimeTools": ["awk"]}` explicitly authorizes **two additional local executions** before the normal check. Omit this field unless the script is trusted to run in disposable directories with the worker's host permissions. These directories are not a sandbox. Each trial has a ten-second process timeout. The script must use a direct absolute shebang. List up to eight distinct executable names resolved through `PATH`; Orchard fingerprints those binaries and the interpreter, not arbitrary transitive dependencies.
+
+The trial requires one changed regular text input in the admitted exact scope. Both directories receive the pinned script; only one receives the input. An ordinary failure without the input and success with it support input sensitivity. A timeout, unavailable runtime, ambiguous target or success in both cases cannot satisfy this control. Existing profiles without the opt-in do not run additional commands.
+
 Add tests with a temporary repository for detection, allowed commands, rejected commands, and deterministic output.
 
 ## Add a Coding Operation

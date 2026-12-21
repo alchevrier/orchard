@@ -49,7 +49,12 @@ import com.orchard.backend.agent.LocalCodingWorkspaceGateway
 import com.orchard.backend.agent.TransientCodingWorkerAttemptStore
 import com.orchard.backend.agent.TransientCodingWorkerStore
 import com.orchard.backend.agent.TransientCandidatePullRequestStore
+import com.orchard.backend.agent.FileToolchainPolicyCatalog
+import com.orchard.backend.agent.ToolchainPolicyPack
+import com.orchard.backend.agent.ToolchainProfile
+import com.orchard.backend.agent.VerificationCommand
 import com.orchard.backend.api.DocumentIntent
+import com.orchard.backend.knowledge.VerificationHistory
 import com.orchard.backend.vector.MODEL_CAPABILITY_STRICT_JSON
 import com.orchard.backend.vector.ModelBindingProfile
 import com.orchard.backend.vector.ModelGeneration
@@ -84,6 +89,7 @@ import com.orchard.backend.workspace.ProjectGenesisStatus
 import com.orchard.backend.workspace.ProjectGenesisSubmission
 import com.orchard.backend.workspace.RepositoryBlueprint
 import com.orchard.backend.workspace.WorkspaceStore
+import com.orchard.backend.workspace.methodRequirementHash
 import java.nio.file.Files
 import java.nio.file.Path
 import io.ktor.client.engine.mock.respond
@@ -1684,14 +1690,29 @@ class CompanyCircuitTest {
     fun `company repairs failed work and audit violations before local promotion`() = runTest {
         val state = createTempDirectory("orchard-company-acceptance-state-")
         val projects = createTempDirectory("orchard-company-acceptance-projects-")
+        val policies = createTempDirectory("orchard-company-procedures-")
+        val local = LocalCodingWorkspaceGateway(FileToolchainPolicyCatalog(policies))
         val bindings = FileRepositoryBindingStore(state)
         val workspace = workspace(state, bindings)
         createProjectAndEpic(workspace)
         admitGenesis(workspace)
         val staff = ScenarioStaffModel()
-        val company = CompanyControlService(workspace, listOf(staff), FileCompanyControlStore(state), bindings)
+        val company = CompanyControlService(workspace, listOf(staff), FileCompanyControlStore(state), bindings, local)
         val circuit = CompanyCircuitService(workspace, company, projects)
         assertEquals(CompanyCircuitStatus.STARTED, circuit.start(1).status)
+        val reservation = requireNotNull(workspace.snapshot(MESSAGE_READY).workflowRuns.single().context.workspaceReservation)
+        val wrapper = local.pinnedFileIdentities(reservation.path, reservation.baseRevision, setOf("gradlew"))
+            .getValue("gradlew").substringAfterLast(' ')
+        val build = VerificationCommand("./gradlew", listOf("assemble", "--no-daemon"))
+        val check = VerificationCommand("./gradlew", listOf("check", "--no-daemon", "--console=plain"), wrapper)
+        val profile = ToolchainProfile("local", priority = 200, allFiles = listOf("gradlew"),
+            commands = mapOf("BUILD" to build, "TEST" to check))
+        val reference = ToolchainPolicyPack(1, "reference", 1, listOf(profile))
+        val restricted = ToolchainPolicyPack(1, "restricted", 1,
+            listOf(profile.copy(priority = 300, commands = mapOf("BUILD" to build))))
+        val restriction = policies.resolve("restricted.json")
+        Files.writeString(restriction, Json.encodeToString(restricted))
+        Files.writeString(policies.resolve("reference.json"), Json.encodeToString(reference))
         val analysis = RepositoryAnalysisService(
             workspace,
             listOf(staff),
@@ -1706,7 +1727,7 @@ class CompanyCircuitTest {
             workspace = workspace,
             modelProviders = listOf(staff),
             workerStore = TransientCodingWorkerStore(),
-            workspaceGateway = LocalCodingWorkspaceGateway(),
+            workspaceGateway = local,
             companyControl = company,
             repositoryAnalysis = analysis,
             retryBudget = 5,
@@ -1718,6 +1739,16 @@ class CompanyCircuitTest {
         assertEquals(CodingWorkerTickStatus.ANALYSIS_REQUIRED, worker.tick().status)
         assertEquals(RepositoryAnalysisTickStatus.PLAN_CREATED, analysis.tick().status)
         assertEquals(DISPOSITION_SCAFFOLD_ONLY, analysis.plans().single().content.disposition)
+        val delivery = workspace.snapshot(MESSAGE_READY).workflowRuns.single()
+        val path = requireNotNull(delivery.context.workspaceReservation).path
+        val discovery = assertNotNull(worker.verificationBlocker(delivery, analysis.plans().single()))
+        assertTrue("reference@1/local:TEST#" in discovery && check.canonical() !in discovery, discovery)
+        assertTrue(worker.executions().isEmpty() && worker.attempts().isEmpty())
+        // Only the fixture operator changes policy; discovery cannot select a fallback.
+        Files.delete(restriction)
+        val selected = assertNotNull(local.resolveToolchainPolicy(path))
+        assertTrue("reference@1/local:TEST#${selected.policyHash}" in discovery)
+        assertEquals(null, worker.verificationBlocker(delivery, analysis.plans().single()))
         val reservedPath = Path.of(workspace.snapshot(MESSAGE_READY).workflowRuns.single().context.repository.path)
         val initialRevision = LocalCodingWorkspaceGateway().currentRevision(reservedPath.toString())
         val initialReadme = Files.readString(reservedPath.resolve("README.md"))
@@ -1884,12 +1915,31 @@ class CompanyCircuitTest {
             listOf(staff),
             FileCompanyControlStore(state),
             bindings,
-            object : CodingWorkspaceGateway by LocalCodingWorkspaceGateway() {
+            object : CodingWorkspaceGateway by local {
                 override fun currentRevision(workspacePath: String): String = "0".repeat(40)
             },
         )
         assertEquals(CompanyMutationStatus.EVIDENCE_STALE, driftedCompany.promote(runId).status)
         assertTrue(driftedCompany.projectView(1).promotions.isEmpty())
+
+        Files.writeString(restriction, Json.encodeToString(restricted))
+        var recheckStarted = false
+        val revoked = CompanyControlService(workspace, listOf(staff), FileCompanyControlStore(state), bindings,
+            object : CodingWorkspaceGateway by local {
+                override fun executeVerification(workspacePath: String, command: VerificationCommand, evidenceCommand: String): Nothing {
+                    recheckStarted = true
+                    error("Do not start rechecks after TEST authority was withdrawn.")
+                }
+            })
+        assertEquals(CompanyMutationStatus.EVIDENCE_STALE, revoked.promote(runId).status)
+        assertFalse(recheckStarted)
+        assertTrue(FileCompanyControlStore(state).loadEvents().none { it.promotionVerification != null })
+        Files.delete(restriction)
+        val unpinned = profile.copy(commands = profile.commands + ("TEST" to check.copy(executableBlob = null)))
+        Files.writeString(policies.resolve("reference.json"), Json.encodeToString(reference.copy(profiles = listOf(unpinned))))
+        assertEquals(CompanyMutationStatus.EVIDENCE_STALE, revoked.promote(runId).status)
+        assertFalse(recheckStarted)
+        Files.writeString(policies.resolve("reference.json"), Json.encodeToString(reference))
 
         assertEquals(
             CompanyMutationStatus.RECORDED,
@@ -1898,6 +1948,39 @@ class CompanyCircuitTest {
         val promoted = company.projectView(1).promotions.single()
         assertEquals(repairedRevision, promoted.destinationRevision)
         assertEquals(repairedRevision, bindings.resolveHead(1)?.commitHash)
+
+        val reloaded = FileCompanyControlStore(state)
+        val history = VerificationHistory(reloaded)
+        val contract = run.workflow.evidenceContract
+        val test = contract.requirements.single { it.kind == "TEST" }
+        val source = selected.methodSource("TEST")
+        val key = contract.methodRequirementHash(test, source)
+        val candidates = mapOf(key to source)
+        val prior = assertNotNull(history.methodSource(1, repairedRevision, candidates))
+        val recheck = reloaded.loadEvents().single { it.promotionVerification != null }
+        val index = recheck.verificationRequirementHashes.indexOf(key)
+        assertEquals(check.canonical(), assertNotNull(recheck.promotionVerification).commands[index])
+        assertTrue("command indexes [$index]" in prior)
+        assertEquals(null, history.methodSource(2, repairedRevision, candidates))
+        assertEquals(null, history.methodSource(1, assertNotNull(initialRevision), candidates))
+        val changed = contract.copy(version = contract.version + 1)
+        assertEquals(null, history.methodSource(1, repairedRevision, mapOf(changed.methodRequirementHash(test, source) to source)))
+
+        Files.writeString(restriction, Json.encodeToString(restricted))
+        val restarted = CodingWorkerService(workspace, listOf(staff), workspaceGateway = local, verificationHistory = history)
+        val nextPlan = analysis.plans().last().copy(baseRevision = repairedRevision)
+        val blocker = assertNotNull(restarted.verificationBlocker(run, nextPlan))
+        assertTrue(prior in blocker && "grants no authority" in blocker, blocker)
+        assertFalse("Target: [build.gradle.kts, .]" in blocker)
+        val replacement = profile.copy(commands = profile.commands + ("TEST" to VerificationCommand("other-check")))
+        Files.writeString(policies.resolve("reference.json"), Json.encodeToString(reference.copy(profiles = listOf(replacement))))
+        val refreshed = assertNotNull(restarted.verificationBlocker(run, nextPlan))
+        assertTrue("reference@1/local:TEST#" in refreshed && source !in refreshed && "promotion-verification:" !in refreshed, refreshed)
+        Files.delete(policies.resolve("reference.json"))
+        val removed = assertNotNull(restarted.verificationBlocker(run, nextPlan))
+        assertTrue("reference@1" !in removed && "promotion-verification:" !in removed, removed)
+        assertEquals(prior, history.methodSource(1, repairedRevision, candidates))
+        assertTrue(restarted.executions().isEmpty() && restarted.attempts().isEmpty())
     }
 
     @Test

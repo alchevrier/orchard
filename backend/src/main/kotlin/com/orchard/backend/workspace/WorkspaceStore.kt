@@ -4,6 +4,7 @@ import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.api.ConversationCommandReference
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.attention.DependencyAction
+import com.orchard.backend.attention.InputOmissionTrial
 import com.orchard.backend.attention.OutcomeChallenge
 import com.orchard.backend.attention.ProjectCompletionContract
 import com.orchard.backend.attention.PurposeClaimAcceptance
@@ -1977,11 +1978,18 @@ class WorkspaceStore(
 
     internal fun submitWorkerVerification(
         runId: Long, submission: EvidenceSubmission, plan: RepositoryExecutionPlan? = null,
-    ): WorkflowMutationResult = submitEvidence(runId, submission, workerVerification = true, plan = plan)
+        verificationBasis: String? = null,
+        verificationSource: String? = null,
+        inputTrial: InputOmissionTrial? = null,
+    ): WorkflowMutationResult = submitEvidence(runId, submission, workerVerification = true, plan = plan,
+        verificationBasis = verificationBasis, verificationSource = verificationSource, inputTrial = inputTrial)
 
     @Synchronized
     private fun submitEvidence(
         runId: Long, submission: EvidenceSubmission, workerVerification: Boolean, plan: RepositoryExecutionPlan? = null,
+        verificationBasis: String? = null,
+        verificationSource: String? = null,
+        inputTrial: InputOmissionTrial? = null,
     ): WorkflowMutationResult {
         val run = workflowRuns.firstOrNull { it.runId == runId }
             ?: return workflowMutationFailure(WorkflowMutationStatus.RUN_NOT_FOUND, "The workflow run does not exist.")
@@ -2048,6 +2056,9 @@ class WorkspaceStore(
             passed = passed,
             recordedAt = now,
             canonicalOutput = kind == "SOURCE_DIFF" && revision.diffHash != null,
+            verificationBasis = verificationBasis,
+            verificationSource = verificationSource,
+            inputTrial = inputTrial,
         )
         val satisfaction = gateSatisfaction(run, revision.commitHash, pendingEvidence = evidence)
         val completed = satisfaction.satisfiedCount == step.evidenceContract.requirements.size
@@ -2756,6 +2767,23 @@ class WorkspaceStore(
                 "Workflow event ${event.eventId} contains conflicting artifacts"
             }
             event.evidence?.let { evidence ->
+                require(evidence.verificationBasis == null ||
+                    (evidence.kind != "SOURCE_DIFF" && evidence.verificationBasis?.matches(SHA256) == true)) {
+                    "Workflow event ${event.eventId} has an invalid verification basis."
+                }
+                evidence.verificationSource?.let { source ->
+                    require(evidence.verificationBasis != null && evidence.command.startsWith("./") &&
+                        source.substringBefore('#') == "git:${evidence.command.substringBefore(' ').removePrefix("./")}" &&
+                        source.substringAfter('#').matches(GIT_HASH)) {
+                        "Workflow event ${event.eventId} has an invalid verification source."
+                    }
+                }
+                evidence.inputTrial?.let { trial ->
+                    require(evidence.verificationSource != null && trial.path in
+                        exactRepositoryScopePaths(requireNotNull(run.workDefinition).definition.scope)) {
+                        "Workflow event ${event.eventId} contains an out-of-scope verification trial."
+                    }
+                }
                 val requirement = deliveryStep(run).evidenceContract.requirements.singleOrNull {
                     it.kind == evidence.kind
                 }

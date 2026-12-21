@@ -89,7 +89,7 @@ private fun boundedOutput(bytes: ByteArray, truncated: Boolean, suffix: String):
 
 internal data class ProcessResult(val exitCode: Int, val output: String)
 
-private const val MAX_PATH_LENGTH = 512
+internal const val MAX_PATH_LENGTH = 512
 private const val MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
 internal const val GIT_COMMAND_TIMEOUT_SECONDS = 30L
 internal val GIT_HASH = Regex("[0-9a-fA-F]{40,64}")

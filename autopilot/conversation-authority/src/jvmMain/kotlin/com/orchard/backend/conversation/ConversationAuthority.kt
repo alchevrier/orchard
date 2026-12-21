@@ -163,6 +163,20 @@ data class ConversationModelProvenance(
 )
 
 @Serializable
+enum class RequirementRole {
+    OUTCOME, BEHAVIOR, QUALITY, CONSTRAINT, PROHIBITION, ACCEPTANCE, DECISION, ASSUMPTION, UNSPECIFIED, AMBIGUITY,
+}
+
+@Serializable
+data class RequirementClause(
+    val passage: Int,
+    val quote: String,
+    val role: RequirementRole,
+    val question: String? = null,
+)
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class ConversationActivity(
     val activityId: Long,
     val conversationId: Long,
@@ -175,6 +189,8 @@ data class ConversationActivity(
     val recordedAt: String,
     val hash: String,
     val modelProvenance: ConversationModelProvenance? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val requirementClauses: List<RequirementClause>? = null,
 )
 
 @Serializable
@@ -444,16 +460,27 @@ private fun validateConversationEvent(existing: List<ConversationEvent>, event: 
         require(value.hash == newConversationSummary(value.copy(hash = "")).hash) { "Conversation summary hash is invalid" }
     }
     event.activity?.let { value ->
+        value.requirementClauses?.let { clauses ->
+            val basis = objectives.lastOrNull { it.objectiveId == value.objectiveId }
+            require(basis != null && basis.conversationId == value.conversationId && basis.hash == value.authorityHash &&
+                basis.state == OBJECTIVE_AWAITING_ADMISSION && value.authorityType == "REQUIREMENT_ANALYSIS" &&
+                clauses.isNotEmpty() && clauses.all { it.passage >= 0 && it.quote.isNotBlank() }) {
+                "Requirement analysis must cite the current tentative objective."
+            }
+        }
         require(conversations.any { it.conversationId == value.conversationId } && value.activityId > 0 && value.kind in ACTIVITY_KINDS &&
             value.summary.isNotBlank() && value.recordedAt.isNotBlank() &&
             (value.authorityHash == null || value.authorityHash.matches(SHA256))) { "Conversation activity is invalid" }
         value.modelProvenance?.let { provenance ->
+            val rejectedAnalysis = value.authorityType == "REQUIREMENT_ANALYSIS_FAILED" && value.requirementClauses == null
             require(provenance.executionProfileId.isNotBlank() && provenance.executionProfileVersion > 0 &&
                 provenance.providerFingerprint.matches(SHA256) && provenance.bindingId.isNotBlank() &&
                 provenance.provider.isNotBlank() && provenance.model.isNotBlank() && provenance.configurationHash.matches(SHA256) &&
                 provenance.promptHash.matches(SHA256) && provenance.outputHash.matches(SHA256) &&
-                provenance.promptTokens in 0..provenance.inputBudgetTokens &&
-                provenance.completionTokens in 0..provenance.outputBudgetTokens && provenance.latencyMillis >= 0 &&
+                provenance.promptTokens >= 0 && provenance.completionTokens >= 0 &&
+                provenance.inputBudgetTokens >= 0 && provenance.outputBudgetTokens >= 0 &&
+                (rejectedAnalysis || (provenance.promptTokens <= provenance.inputBudgetTokens &&
+                    provenance.completionTokens <= provenance.outputBudgetTokens)) && provenance.latencyMillis >= 0 &&
                 provenance.resourceDecision.isNotBlank()) { "Conversation model provenance is invalid" }
         }
         value.objectiveId?.let { objectiveId -> require(objectives.any { it.conversationId == value.conversationId && it.objectiveId == objectiveId }) }

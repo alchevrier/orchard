@@ -26,6 +26,14 @@ import com.orchard.backend.vector.ModelBindingProfile
 import com.orchard.backend.vector.ModelExecutionProfile
 import com.orchard.backend.vector.ModelGeneration
 import com.orchard.backend.vector.ModelProvider
+import com.orchard.backend.vector.ModelResponseFormat
+import com.orchard.backend.vector.CatalogModelProvider
+import com.orchard.backend.vector.defaultLocalModelProviderCatalog
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.content.TextContent
+import io.ktor.http.headersOf
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.workspace.ACTION_CREATE
@@ -50,6 +58,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class ConversationConductorTest {
     @Test
@@ -242,6 +253,250 @@ class ConversationConductorTest {
         assertEquals("EXACT_COMMAND_HASH", descriptors.getValue(CAPABILITY_REGISTER_MODEL).admissionRule)
         assertTrue(descriptors.getValue(CAPABILITY_ASSIGN_MODEL_PROFILE).allowedObjectiveStates.isEmpty())
         modelRegistry.close()
+    }
+
+    @Test
+    fun `project intake preserves intent without inference and identifies a missing creation procedure`() = runBlocking {
+        val interpreter = QueueInterpreter(commandTurn("MUTATE_TEST"))
+        val service = service(TransientConversationStore(), interpreter, testCapability("MUTATE_TEST", mutation = true) {
+            error("Intake must not dispatch commands")
+        })
+        val id = requireNotNull(service.create(CreateConversationRequest("New project")).projection).conversation.conversationId
+        val result = service.submitMessage(id, SubmitConversationMessageRequest(
+            "client-intake-0001", 1, "Create a local service.", intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        ))
+        assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, result.status)
+        assertEquals(0, interpreter.calls.get())
+        val projection = assertNotNull(result.projection)
+        assertTrue(projection.commands.isEmpty())
+        val objective = projection.objectives.single()
+        assertEquals("Create a local service.", objective.outcome)
+        assertEquals(1, projection.intakePlan?.next?.requirement?.order)
+        assertEquals(ConversationOperationStatus.REJECTED, service.controlObjective(objective.objectiveId,
+            ControlConversationObjectiveRequest(OBJECTIVE_CONTROL_ADMIT, objective.sourceMessageId, objective.sourceMessageHash)).status)
+    }
+
+    @Test
+    fun `a changed intake objective cannot authorize a stale project proposal`() = runBlocking {
+        val workspace = WorkspaceStore()
+        val conductor = ConversationConductorService(TransientConversationStore(),
+            ModelConversationInterpreter(emptyList()), defaultConversationCapabilities(workspace))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Export")).projection).conversation.conversationId
+        val proposal = conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "project-description", 1, "Export local records.", intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        ))
+        val draft = assertNotNull(proposal.projection).objectives.single()
+        val admission = conductor.controlObjective(draft.objectiveId, ControlConversationObjectiveRequest(
+            OBJECTIVE_CONTROL_ADMIT, draft.sourceMessageId, draft.sourceMessageHash, expectedObjectiveHash = draft.hash,
+        ))
+        val ready = assertNotNull(admission.projection).objectives.single()
+        val prepared = conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "project-proposal", 3, "Propose creation.", ready.objectiveId,
+            intent = MESSAGE_INTENT_PROJECT_PROPOSAL, expectedObjectiveHash = ready.hash,
+        ))
+        val command = assertNotNull(prepared.projection).commands.single().proposal
+        val changed = conductor.controlObjective(ready.objectiveId, ControlConversationObjectiveRequest(
+            OBJECTIVE_CONTROL_SET_PRIORITY, ready.sourceMessageId, ready.sourceMessageHash, priority = 75,
+            expectedObjectiveHash = ready.hash,
+        ))
+        assertEquals(ConversationOperationStatus.RECORDED, changed.status)
+        val rejected = conductor.admitCommand(command.commandId, AdmitConversationCommandRequest(command.hash))
+        assertEquals(ConversationOperationStatus.REJECTED, rejected.status)
+        assertNull(assertNotNull(rejected.projection).commands.single().admission)
+        assertEquals(0, workspace.entityCount)
+    }
+
+    private fun localInterpreter(prompts: MutableList<String>, outputs: ArrayDeque<String>, tokens: Int = 60): ModelConversationInterpreter {
+        val provider = object : ModelProvider {
+            override suspend fun triage(prompt: String): String = error("unused")
+            override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
+            override fun bindingProfile() = ModelBindingProfile("local-model", "ollama-local", "qwen3-coder:30b",
+                131_072, setOf(MODEL_CAPABILITY_STRICT_JSON))
+            override suspend fun executeStructured(
+                prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
+            ): ModelGeneration {
+                assertEquals(requirementFormat, format)
+                return executeConversation(prompt, maxOutputTokens, contextWindowTokens)
+            }
+            override suspend fun executeConversation(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
+                prompts += prompt
+                val output = outputs.removeFirstOrNull() ?: throw java.io.IOException("Provider offline")
+                return ModelGeneration(output, 100, tokens)
+            }
+        }
+        return ModelConversationInterpreter(listOf(provider))
+    }
+
+    @Test
+    fun `greenfield attention derives tentative obligations only from user requirements and survives restart`() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("orchard-requirements-")
+        try {
+            val prompts = mutableListOf<String>()
+            val interpreter = localInterpreter(prompts, ArrayDeque(listOf(
+                """{"clauses":[{"passage":0,"quote":"Export records;","role":"BEHAVIOR"},
+                    {"passage":0,"quote":"never send them online.","role":"PROHIBITION"},
+                    {"passage":1,"quote":"Choose a format.","role":"UNSPECIFIED","question":"Which format meets the constraints?"}]}""",
+                """{"speechAct":"REVISE_OBJECTIVE","response":"Updated","objective":{"title":"Export","outcome":"Export records."}}""",
+            )))
+            fun reopen() = service(FileConversationStore(directory), interpreter)
+            val id = assertNotNull(reopen().create(CreateConversationRequest("Unrelated title")).projection).conversation.conversationId
+            val result = reopen().submitMessage(id, SubmitConversationMessageRequest("initial-request", 1,
+                "Export records; never send them online.\nChoose a format.", intent = MESSAGE_INTENT_PROJECT_INTAKE))
+            val draft = assertNotNull(result.projection).objectives.single()
+            val request = AnalyzeRequirementsRequest(draft.hash)
+            val analyzed = reopen().analyzeRequirements(draft.objectiveId, request)
+            assertEquals(ConversationOperationStatus.RECORDED, analyzed.status, analyzed.diagnostic)
+            val projection = assertNotNull(reopen().projection(id))
+            val attention = assertNotNull(projection.requirementAttention)
+            assertNull(attention.assignment)
+            assertEquals(listOf("BEHAVIOR", "PROHIBITION", "UNSPECIFIED"), attention.obligations.map { it.claim.capability })
+            assertEquals("never send them online.", attention.obligations[1].purpose)
+            assertTrue(attention.passages.all { draft.sourceMessageHash in it.messageReference })
+            assertTrue("Unrelated title" !in prompts.single() && "never send them online." in prompts.single())
+            assertEquals(draft, projection.objectives.single())
+            assertTrue(projection.commands.isEmpty())
+            assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId, request).status)
+            val revised = reopen().submitMessage(id, SubmitConversationMessageRequest("refine-request", 3, "Use CSV.",
+                draft.objectiveId, intent = MESSAGE_INTENT_OBJECTIVE_REFINEMENT, expectedObjectiveHash = draft.hash))
+            val changed = assertNotNull(revised.projection?.requirementAttention)
+            assertEquals("Use CSV.", changed.passages.last().text)
+            assertTrue(changed.obligations.isEmpty())
+            assertNotNull(changed.assignment)
+            assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId, request).status)
+            assertEquals(2, prompts.size)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `intake sends mandatory clause schema to Ollama and independently rejects missing role`() = runBlocking {
+        val requests = mutableListOf<String>()
+        val engine = MockEngine { request ->
+            requests += (request.body as TextContent).text
+            respond(
+                """{"response":"{\"clauses\":[{\"passage\":0,\"quote\":\"Keep data.\"}]}","done":true}""",
+                headers = headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+        }
+        val catalog = defaultLocalModelProviderCatalog()
+        CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single(), engine = engine).use { provider ->
+            val conductor = service(TransientConversationStore(), ModelConversationInterpreter(listOf(provider)))
+            val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
+            val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,
+                "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
+            val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+            assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
+            assertTrue("MISSING_FIELD at clauses[0].role" in result.diagnostic, result.diagnostic)
+            val root = Json.parseToJsonElement(requests.single()).jsonObject.getValue("format").jsonObject
+            assertEquals(listOf("clauses"), root.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+            val clause = root.getValue("properties").jsonObject.getValue("clauses").jsonObject.getValue("items").jsonObject
+            assertEquals("false", clause.getValue("additionalProperties").jsonPrimitive.content)
+            assertEquals(listOf("passage", "quote", "role"), clause.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+            val roles = clause.getValue("properties").jsonObject.getValue("role").jsonObject.getValue("enum").jsonArray
+            assertEquals(RequirementRole.entries.map { it.name }, roles.map { it.jsonPrimitive.content })
+        }
+    }
+
+    @Test
+    fun `rejected requirement generations retain safe attributable diagnostics across restart`() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("orchard-rejections-")
+        try {
+            for ((output, reason) in listOf(
+                """{"clauses":["private""" to "INVALID_JSON",
+                "[]" to "EXPECTED_OBJECT at root",
+                """{"clauses":[{"quote":"private"}]}""" to "MISSING_FIELD at clauses[0].passage",
+                """{"clauses":[],"private":"secret"}""" to "UNKNOWN_FIELD at root",
+                """{"clauses":[{"passage":[],"quote":"private","role":"OUTCOME"}]}""" to "EXPECTED_INTEGER at clauses[0].passage",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"private"}]}""" to "INVALID_ROLE at clauses[0].role",
+                """{"clauses":[]}""" to "VALIDATION: Incomplete coverage",
+                "{}" to "BUDGET_EXCEEDED: completionTokens",
+            )) {
+                val tokens = if (output == "{}") 4001 else 60
+                val prompts = mutableListOf<String>()
+                val interpreter = localInterpreter(prompts, ArrayDeque(listOf(output)), tokens)
+                fun reopen() = service(FileConversationStore(directory), interpreter)
+                val id = assertNotNull(reopen().create(CreateConversationRequest("Retention")).projection).conversation.conversationId
+                val draft = assertNotNull(reopen().submitMessage(id, SubmitConversationMessageRequest("request-$id", 1,
+                    "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
+                val result = reopen().analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+                assertEquals(ConversationOperationStatus.REJECTED, result.status)
+                val projection = assertNotNull(reopen().projection(id))
+                val failure = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS_FAILED }
+                assertTrue("RequirementAnalysis/v1 $reason" in failure.summary, failure.summary)
+                assertTrue("private" !in projection.toString())
+                val provenance = assertNotNull(failure.modelProvenance)
+                assertEquals(conversationAuthorityHash(output), provenance.outputHash)
+                assertEquals(conversationAuthorityHash(prompts.single()), provenance.promptHash)
+                assertEquals(tokens, provenance.completionTokens)
+                assertEquals("qwen3-coder:30b", provenance.model)
+                assertEquals(draft, projection.objectives.single())
+                assertNull(failure.requirementClauses)
+                assertTrue(projection.commands.isEmpty())
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `semantic analysis refuses omissions contradictions and invented requirements without repeated inference`() = runBlocking {
+        for (quote in listOf("Keep", "Delete data.", "Keep data. Add tracking.")) {
+            val prompts = mutableListOf<String>()
+            val interpreter = localInterpreter(prompts, ArrayDeque(listOf(
+                """{"clauses":[{"passage":0,"quote":"$quote","role":"BEHAVIOR"}]}""",
+            )))
+            val conductor = service(TransientConversationStore(), interpreter)
+            val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
+            val result = conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,
+                "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE))
+            val draft = assertNotNull(result.projection).objectives.single()
+            repeat(2) {
+                val rejected = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+                assertEquals(ConversationOperationStatus.REJECTED, rejected.status)
+                assertEquals(draft, rejected.projection?.objectives?.single())
+                assertTrue(assertNotNull(rejected.projection?.requirementAttention).obligations.isEmpty())
+            }
+            assertEquals(1, prompts.size)
+        }
+    }
+
+    @Test
+    fun `real conversation decoder keeps clarification distinct from an invalid response and provider failure`() = runBlocking {
+        val outputs = ArrayDeque(listOf(
+            """{"speechAct":"CLARIFY","question":"Which destination?"}""",
+            """{"speechAct":"CLARIFY","question":"Which?","capabilityId":"MUTATE_TEST"}""",
+            """{"speechAct":"REVISE_OBJECTIVE","response":"Updated","objective":{"title":"Export","outcome":"Export records.","constraints":["Use local storage."]}}""",
+        ))
+        val prompts = mutableListOf<String>()
+        val interpreter = localInterpreter(prompts, outputs)
+        val store = TransientConversationStore()
+        fun reopen() = service(store, interpreter)
+        val id = assertNotNull(reopen().create(CreateConversationRequest("Export")).projection).conversation.conversationId
+        val intake = reopen().submitMessage(id, SubmitConversationMessageRequest(
+            "initial-request", 1, "Export records.", intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        ))
+        assertTrue(prompts.isEmpty())
+        val original = assertNotNull(intake.projection).objectives.single()
+        suspend fun refine(sequence: Long, feedback: String, basis: ConversationObjectiveRevision = original) =
+            reopen().submitMessage(id, SubmitConversationMessageRequest("feedback-$sequence", sequence, feedback,
+                basis.objectiveId, intent = MESSAGE_INTENT_OBJECTIVE_REFINEMENT, expectedObjectiveHash = basis.hash))
+        val clarification = refine(3, "Set the destination.")
+        assertEquals(ConversationOperationStatus.RECORDED, clarification.status)
+        assertEquals("Which destination?", assertNotNull(clarification.projection).messages.last().content)
+        val malformed = refine(5, "Do not change anything.")
+        assertEquals(ConversationOperationStatus.REJECTED, malformed.status)
+        assertTrue(malformed.diagnostic.startsWith("INVALID_MODEL_OUTPUT"))
+        assertEquals(original, assertNotNull(malformed.projection).objectives.single())
+        assertTrue(malformed.projection.commands.isEmpty())
+        val updated = assertNotNull(refine(7, "Use local storage.").projection)
+        assertTrue("Which destination?" in prompts.last() && "Set the destination." in prompts.last())
+        assertTrue("Do not change anything." !in prompts.last())
+        val revised = updated.objectives.single()
+        assertNull(updated.pendingClarification(revised))
+        assertEquals(OBJECTIVE_AWAITING_ADMISSION, revised.state)
+        assertEquals(ConversationOperationStatus.MODEL_UNAVAILABLE, refine(9, "Change destination.", revised).status)
+        assertEquals(4, prompts.size)
     }
 
     @Test

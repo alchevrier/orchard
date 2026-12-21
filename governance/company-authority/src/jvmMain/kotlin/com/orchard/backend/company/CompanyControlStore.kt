@@ -164,6 +164,8 @@ data class CompanyControlEvent(
     val promotion: LocalPromotion? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val promotionVerification: PromotionVerification? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val verificationRequirementHashes: List<String> = emptyList(),
 )
 
 interface CompanyControlStore {
@@ -264,6 +266,12 @@ private fun validateCompanyControlEvent(
     preceding: List<CompanyControlEvent>,
 ) {
     require(event.eventId == expectedEventId) { "Expected company control event ID $expectedEventId" }
+    if (event.verificationRequirementHashes.isNotEmpty()) {
+        require(event.verificationRequirementHashes.size == event.promotionVerification?.commands?.size &&
+            event.verificationRequirementHashes.all { it.matches(SHA256) }) {
+            "Each promotion verification command requires a corresponding requirement hash."
+        }
+    }
     require(listOfNotNull(
         event.ruleSet,
         event.assignment,

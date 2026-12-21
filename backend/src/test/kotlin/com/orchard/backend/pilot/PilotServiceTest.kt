@@ -25,7 +25,6 @@ import com.orchard.backend.conversation.OBJECTIVE_ACTIVE
 import com.orchard.backend.conversation.OBJECTIVE_AWAITING_ADMISSION
 import com.orchard.backend.conversation.OBJECTIVE_READY
 import com.orchard.backend.conversation.SPEECH_PROPOSE_DOMAIN_ACTION
-import com.orchard.backend.conversation.SPEECH_PROPOSE_OBJECTIVE
 import com.orchard.backend.conversation.SPEECH_REVISE_OBJECTIVE
 import com.orchard.backend.conversation.TransientConversationStore
 import com.orchard.backend.conversation.defaultConversationCapabilities
@@ -212,7 +211,7 @@ class PilotServiceTest {
 
             val proposeObjective = status(conversationId).authorizedActions.single()
             assertEquals(listOf("content"), proposeObjective.requiredInputs)
-            assertTrue(proposeObjective.costClass.startsWith("MODEL"))
+            assertEquals("DETERMINISTIC", proposeObjective.costClass)
             val description = "Deliver a new service and verify persisted content with tests."
             val proposed = perform(proposeObjective, HttpStatusCode.Conflict, "content" to JsonPrimitive(description))
             val objective = requireNotNull(proposed.projection).objectives.single()
@@ -221,6 +220,12 @@ class PilotServiceTest {
             assertEquals(0, workspace.entityCount)
 
             suspend fun action(id: String) = status(conversationId).authorizedActions.single { it.id == id }
+            val analyze = status(conversationId).authorizedActions.first()
+            assertEquals("analyze-intake-requirements", analyze.id)
+            assertEquals("MODEL_CONVERSATION", analyze.costClass)
+            val analyzed = perform(analyze, HttpStatusCode.OK)
+            assertEquals(objective, analyzed.projection?.objectives?.single())
+            assertTrue(status(conversationId).authorizedActions.none { it.id == analyze.id })
             val originalAdmission = action("admit-intake-objective")
             val refine = action("refine-intake-objective")
             assertEquals(listOf("content"), refine.requiredInputs)
@@ -228,7 +233,7 @@ class PilotServiceTest {
             val feedback = "Use Liquibase and return 404 for a missing ID."
             val wrongBasis = perform(refine, HttpStatusCode.UnprocessableEntity,
                 "expectedObjectiveHash" to JsonPrimitive("0".repeat(64)), "content" to JsonPrimitive(feedback))
-            assertEquals(proposed.projection, wrongBasis.projection)
+            assertEquals(analyzed.projection, wrongBasis.projection)
 
             val invalid = perform(refine, HttpStatusCode.UnprocessableEntity, "content" to JsonPrimitive("Create the project instead."))
             assertEquals(objective, requireNotNull(invalid.projection).objectives.single())
@@ -256,8 +261,13 @@ class PilotServiceTest {
                 "sourceMessageId" to JsonPrimitive(objective.sourceMessageId), "sourceMessageHash" to JsonPrimitive(objective.sourceMessageHash))
             perform(admitObjective, HttpStatusCode.OK)
             val proposeProject = status(conversationId).authorizedActions.single()
-            assertTrue(proposeProject.costClass.startsWith("MODEL"))
-            perform(proposeProject, HttpStatusCode.Conflict)
+            assertEquals("DETERMINISTIC", proposeProject.costClass)
+            perform(proposeProject, HttpStatusCode.UnprocessableEntity, "expectedObjectiveHash" to JsonPrimitive(objective.hash))
+            val prepared = perform(proposeProject, HttpStatusCode.Conflict)
+            val command = requireNotNull(prepared.projection).commands.single().proposal
+            val payload = Json.decodeFromString<CreateWorkItemCapabilityPayload>(command.payloadJson)
+            assertEquals("$description\n$feedback", payload.content)
+            assertEquals(ENTITY_PROJECT, payload.entityTypeId)
             assertEquals(0, workspace.entityCount)
 
             val admitProject = status(conversationId).authorizedActions.single { it.id == "admit-intake-project" }
@@ -275,6 +285,51 @@ class PilotServiceTest {
             assertTrue(workspace.snapshot(MESSAGE_READY).repositories.isEmpty())
             assertTrue(workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
         }
+
+    @Test
+    fun `intake preserves the request without inference then checks refinement against the original`() = testApplication {
+        val workspace = WorkspaceStore()
+        val store = TransientConversationStore()
+        val interpreter = ConversationInterpreter { context, message ->
+            assertTrue(context.capabilities.isEmpty())
+            val assignment = assertNotNull(context.intakeAssignment)
+            assertEquals(listOf(3), assignment.openIndexes)
+            InterpretedConversationTurn(ConversationInterpretation(SPEECH_REVISE_OBJECTIVE, "Review.",
+                objective = ObjectiveCandidate(title = context.objectives.single().title, outcome = "Export events.",
+                    constraints = listOf("Run tests.", message.content))))
+        }
+        fun conductor() = ConversationConductorService(store, interpreter, defaultConversationCapabilities(workspace))
+        val service = conductor()
+        val id = requireNotNull(service.create(com.orchard.backend.conversation.CreateConversationRequest("Export")).projection)
+            .conversation.conversationId
+        fun status() = assertNotNull(PilotService(workspace, conversationConductor = conductor(),
+            operationMode = OrchardOperationMode.PILOTED).intakeStatus(id))
+        suspend fun submit(action: PilotAction, content: String): ConversationApiResponse {
+            val request = Json.decodeFromJsonElement(com.orchard.backend.conversation.SubmitConversationMessageRequest.serializer(),
+                JsonObject(action.requestBody + ("content" to JsonPrimitive(content))))
+            return service.submitMessage(id, request).toApiResponse()
+        }
+        val proposed = submit(status().authorizedActions.single(), "Export events. Preserve timestamps.\nRun tests.")
+        val projection = assertNotNull(proposed.projection)
+        val review = assertNotNull(projection.intakeReview)
+        assertTrue(review.openIndexes.isEmpty())
+        val plan = assertNotNull(projection.intakePlan)
+        assertEquals(listOf(0, 1, 2), plan.verification.openIndexes)
+        assertEquals(listOf(2, 3, 4, 5), plan.next?.suspendedOrders)
+        assertFalse(plan.proposalReady)
+        assertEquals(review, conductor().projection(id, projection.lastEventId)?.intakeReview)
+        assertEquals(OBJECTIVE_AWAITING_ADMISSION, projection.objectives.single().state)
+        val actions = status().authorizedActions
+        assertEquals("HUMAN_AUTHORITY", actions.single { it.id == "admit-intake-objective" }.costClass)
+        val revised = submit(actions.single { it.id == "refine-intake-objective" }, "Keep the timezone.")
+        val updated = assertNotNull(revised.projection)
+        assertEquals(listOf(1), assertNotNull(updated.intakeReview).openIndexes)
+        assertEquals("Preserve timestamps.", updated.intakeReview?.next?.requirement?.purpose)
+        assertTrue("Preserve timestamps." in assertNotNull(status().currentOperation).diagnostic)
+        assertEquals(OBJECTIVE_AWAITING_ADMISSION, updated.objectives.single().state)
+        assertTrue(updated.commands.isEmpty())
+        assertEquals(0, workspace.entityCount)
+    }
 
     @Test
     fun `intake cannot admit a nonproject proposal or retry it after rejection`() = testApplication {
@@ -295,7 +350,7 @@ class PilotServiceTest {
 
         assertEquals(HttpStatusCode.Conflict, perform(action(), JsonObject(mapOf("content" to JsonPrimitive("New service")))))
         assertEquals(HttpStatusCode.OK, perform(action("admit-intake-objective")))
-        assertEquals(HttpStatusCode.Conflict, perform(action()))
+        assertEquals(HttpStatusCode.Conflict, perform(action(), JsonObject(mapOf("intent" to JsonPrimitive("ADVISORY")))))
         val reject = action()
         assertEquals("reject-intake-project", reject.id)
         assertEquals(HttpStatusCode.OK, perform(reject))
@@ -310,10 +365,17 @@ class PilotServiceTest {
     private fun intakeConductor(workspace: WorkspaceStore, entityType: Int) = ConversationConductorService(
         TransientConversationStore(),
         ConversationInterpreter { context, message ->
+            if (context.requirementPassages.isNotEmpty()) {
+                return@ConversationInterpreter InterpretedConversationTurn(
+                    ConversationInterpretation("DISCUSS", "Candidate"),
+                    requirementClauses = listOf(com.orchard.backend.conversation.RequirementClause(
+                        0, context.requirementPassages.single(), com.orchard.backend.conversation.RequirementRole.OUTCOME,
+                    )),
+                )
+            }
             InterpretedConversationTurn(
                 when {
-                    message.objectiveId == null -> ConversationInterpretation(SPEECH_PROPOSE_OBJECTIVE, "Review the objective.",
-                        objective = ObjectiveCandidate(title = "New local service", outcome = message.content, priority = 90))
+                    message.objectiveId == null -> error("Opening intake cannot require a model")
                     message.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT && message.content != "Create the project instead." -> {
                         val prior = context.objectives.single()
                         assertEquals(prior.outcome, context.recentMessages.single().content)

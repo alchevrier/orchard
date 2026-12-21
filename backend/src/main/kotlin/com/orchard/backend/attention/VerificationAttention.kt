@@ -1,13 +1,17 @@
 package com.orchard.backend.attention
 
 import com.orchard.backend.agent.ResolvedToolchainPolicy
+import com.orchard.backend.agent.VerificationCommand
 import com.orchard.backend.agent.VerificationKnowledge
 import com.orchard.backend.analysis.PLAN_OPERATION_CREATE
+import com.orchard.backend.analysis.PLAN_OPERATION_VERIFY
 import com.orchard.backend.analysis.RepositoryExecutionPlan
 import com.orchard.backend.workspace.CRITERION_HUMAN
+import com.orchard.backend.workspace.EvidenceRecord
 import com.orchard.backend.workspace.EvidenceRequirement
 import com.orchard.backend.workspace.WorkflowRunView
 import com.orchard.backend.workspace.admittedAcceptanceVerifications
+import com.orchard.backend.workspace.methodRequirementHash
 import com.orchard.backend.workspace.stagedPlanHash
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -33,18 +37,73 @@ internal data class VerificationInvestigation(
         "Pinned sources: $sources. Known methods: $knownMethods. Required: $requiredEvidence $authority"
 }
 
-internal data class VerificationAttention(
+internal const val OBSERVED_VERIFICATION = "observed-verification-v1"
+internal data class VerificationMethod(val command: String, val source: String? = null)
+
+internal class VerificationAttention(
     val evaluation: AttentionEvaluation,
     val investigation: VerificationInvestigation?,
     val knowledge: VerificationKnowledge?,
-)
+    private val inquiries: List<HypothesisCheck>,
+    private val observations: List<AttentionEvidence>,
+    private val commands: Map<String, VerificationMethod>,
+    private val runtimes: Map<String, String>,
+) {
+    // Authorization is a prerequisite of observing a check, not evidence that it passed.
+    fun feedback(revision: String, evidence: List<EvidenceRecord>): VerificationFeedback {
+        val facts = observations.toMutableList()
+        val results = inquiries.mapIndexed { index, inquiry ->
+            val method = inquiry.claims.values.single()
+            val reference = observations.singleOrNull {
+                it.claim == method && it.fact.decision == CapabilityDecision.SUPPORTED
+            }?.fact?.reference
+            val runtime = runtimes[method.capability]
+            val controls = listOfNotNull(OBSERVED_VERIFICATION, runtime?.let { INPUT_OMISSION_CONTROL })
+            val check = HypothesisCheck(
+                OutcomeHypothesis(method.scope, method.capability, "A passing check at $revision.", "The check failed."),
+                "${method.environment}:$reference:$revision", controls, parents = listOf(index + 1),
+            )
+            val claim = check.claims.getValue(OBSERVED_VERIFICATION)
+            val receipt = evidence.lastOrNull { it.kind == method.capability && it.revision == revision }
+            if (reference != null && receipt != null && receipt.verificationBasis == claim.environment &&
+                VerificationMethod(receipt.command, receipt.verificationSource) == commands[method.capability]) {
+                facts += AttentionEvidence(claim, AttentionFact(AttentionEvidenceKind.LOCAL,
+                    "evidence:${receipt.evidenceId}#${receipt.outputHash}",
+                    if (receipt.passed) CapabilityDecision.SUPPORTED else CapabilityDecision.CONTRADICTED))
+                receipt.inputTrial?.takeIf { it.runtimeHash == runtime }?.let { trial ->
+                    facts += AttentionEvidence(check.claims.getValue(INPUT_OMISSION_CONTROL),
+                        AttentionFact(AttentionEvidenceKind.LOCAL,
+                            "trial:${receipt.evidenceId}#${stagedPlanHash(Json.encodeToString(trial))}", trial.decision))
+                }
+            }
+            check
+        }
+        return VerificationFeedback(resolveHypotheses(inquiries + results, facts).evaluation, results, runtimes)
+    }
+}
+
+internal class VerificationFeedback(
+    val evaluation: AttentionEvaluation,
+    private val results: List<HypothesisCheck>,
+    val runtimes: Map<String, String>,
+) {
+    fun result(kind: String): AttentionOperation? {
+        val index = results.indexOfFirst { it.hypothesis.prediction == kind }
+        if (index == -1) return null
+        return evaluation.project(listOf(results.size + index + 1)).last()
+    }
+}
 
 /** These claims concern permission to verify, never the outcome of verification. */
 internal fun compileVerificationAttention(
     run: WorkflowRunView,
     plan: RepositoryExecutionPlan?,
     policy: ResolvedToolchainPolicy?,
+    priorMethod: (String, Map<String, String>) -> String? = { _, _ -> null },
     methodSources: (String) -> List<String> = { emptyList() },
+    repositorySources: (String, String, List<String>) -> List<String> = { _, _, _ -> emptyList() },
+    matchesProcedure: (String, VerificationCommand) -> Boolean = { _, _ -> false },
+    runtimeHash: (VerificationCommand) -> String = { error("Verification runtime evidence unavailable.") },
     pinnedSources: (String, List<String>) -> Map<String, String> = { _, _ -> emptyMap() },
 ): VerificationAttention {
     val manifest = requireNotNull(run.workDefinition)
@@ -59,27 +118,46 @@ internal fun compileVerificationAttention(
     }
     val inquiries = checks.map { check ->
         val scope = check.criterionId ?: check.kind
-        val basis = stagedPlanHash("${manifest.hash}:$revision:${plan?.hash.orEmpty()}:${Json.encodeToString(check)}")
+        val requirement = run.workflow.evidenceContract.methodRequirementHash(check, null)
+        val basis = stagedPlanHash("${manifest.hash}:$revision:${plan?.hash.orEmpty()}:$requirement")
         HypothesisCheck(OutcomeHypothesis(scope, check.kind, check.description, "No applicable authorized procedure."),
             basis, listOf("authorized-verification-v1"), AttentionCondition.AVAILABLE)
     }
     val methods = mutableListOf<String>()
+    val commands = mutableMapOf<String, VerificationMethod>()
+    val runtimes = mutableMapOf<String, String>()
+    val stale = mutableMapOf<Int, String>()
     val observations = inquiries.mapIndexedNotNull { index, inquiry ->
         val check = checks[index]
         val explicit = check.admittedCommands(acceptance)
         val reference = when {
             explicit.isNotEmpty() -> manifest.hash
-            policy?.commands?.containsKey(check.policyKind) == true ->
-                stagedPlanHash("${policy.packId}:${policy.profileId}:${Json.encodeToString(policy.commands.getValue(check.policyKind))}")
+            policy?.commands?.containsKey(check.policyKind) == true -> {
+                val command = policy.commands.getValue(check.policyKind)
+                val identity = stagedPlanHash("${policy.packId}:${policy.packVersion}:${policy.profileId}:${Json.encodeToString(command)}")
+                val source = command.repositorySource
+                if (source == null) identity else {
+                    if (!matchesProcedure(revision, command)) {
+                        stale[index + 1] = source
+                        return@mapIndexedNotNull null
+                    }
+                    val runtime = if (command.inputOmissionTrial != null) runtimeHash(command).also {
+                        runtimes[check.kind] = it
+                    } else null
+                    listOfNotNull("$source@$identity", hostKnowledge().hostPlatform, runtime).joinToString(":")
+                }
+            }
             else -> return@mapIndexedNotNull null
         }
         methods += check.kind
+        if (explicit.size <= 1) commands[check.kind] = explicit.singleOrNull()?.let { VerificationMethod(it) }
+            ?: requireNotNull(policy).commands.getValue(check.policyKind).let { VerificationMethod(it.canonical(), it.repositorySource) }
         AttentionEvidence(inquiry.claims.values.single(), AttentionFact(AttentionEvidenceKind.LOCAL, reference, CapabilityDecision.SUPPORTED))
-    }
-    val evaluation = resolveHypotheses(inquiries, observations).evaluation
-    val gap = evaluation.nextObjective()?.requirement
-    val investigation = gap?.let { missing ->
-        val operations = plan?.content?.operations.orEmpty()
+    }.toMutableList()
+    var evaluation = resolveHypotheses(inquiries, observations).evaluation
+    val investigation = evaluation.nextObjective()?.let { objective ->
+        val missing = objective.requirement
+        val operations = plan?.content?.operations.orEmpty().filterNot { it.action == PLAN_OPERATION_VERIFY }
         val affected = operations.filter { missing.purpose in it.acceptanceCriteria }.ifEmpty { operations }
         val paths = affected.map { it.path }.distinct().ifEmpty {
             compileRepositoryAnalysisAttentionFrame("DELIVER_CHANGE", revision, manifest, emptySet())
@@ -97,13 +175,29 @@ internal fun compileVerificationAttention(
         val remaining = anchors - sources.keys
         val pinned = if (remaining.isEmpty()) sources else sources + pinnedSources(revision, remaining)
             .filter { (path, hash) -> path in remaining && hash.isNotBlank() }
-        val candidates = if (policy != null && anchors.isNotEmpty() && pinned.keys.containsAll(anchors)) {
-            methodSources(checks[missing.order - 1].policyKind)
+        val check = checks[missing.order - 1]
+        val mismatch = stale[missing.order]
+        val lookup = if (mismatch == null) objective.verificationLookup(anchors, pinned.keys) else null
+        val candidates = if (lookup != null && policy != null) {
+            methodSources(check.policyKind)
         } else emptyList()
+        val prior = if (candidates.isEmpty()) null else priorMethod(revision, candidates.associateBy {
+            run.workflow.evidenceContract.methodRequirementHash(check, it)
+        })
+        val sourcesForReview = if (lookup != null && candidates.isEmpty()) {
+            repositorySources(revision, check.policyKind, lookup)
+        } else candidates
+        val leads = pinned.map { (path, hash) -> "anchor:$path#$hash" } + sourcesForReview + listOfNotNull(prior, mismatch)
+        observations += leads.map { reference ->
+            AttentionEvidence(missing.claim, AttentionFact(AttentionEvidenceKind.LOCAL, reference, CapabilityDecision.UNRESOLVED))
+        }
+        evaluation = resolveHypotheses(inquiries, observations).evaluation
+        val dependency = requireNotNull(evaluation.nextObjective())
         VerificationInvestigation(definition.requestedOutcome, revision, paths,
-            missing.verificationQuestion(definition.requestedOutcome, candidates, anchors, pinned.keys),
+            dependency.verificationQuestion(definition.requestedOutcome, anchors, pinned.keys, prior, mismatch),
             "An admitted verification method for ${missing.purpose}", methods, pinned)
     }
     return VerificationAttention(evaluation, investigation,
-        policy?.takeIf { investigation == null }?.let { VerificationKnowledge(it.policyHash, methods) })
+        policy?.takeIf { investigation == null }?.let { VerificationKnowledge(it.policyHash, methods) },
+        inquiries, observations, commands, runtimes)
 }

@@ -41,6 +41,15 @@ import com.orchard.backend.attention.AttentionAuthorityReference
 import com.orchard.backend.attention.evaluatePersistence
 import com.orchard.backend.attention.newPersistenceStopRecord
 import com.orchard.backend.company.StaffAssignment
+import com.orchard.backend.engineering.pinnedProcedureSources
+import com.orchard.backend.engineering.observeInputOmission
+import com.orchard.backend.engineering.procedureRuntimeHash
+import com.orchard.backend.attention.INPUT_OMISSION_CONTROL
+import com.orchard.backend.attention.OBSERVED_VERIFICATION
+import com.orchard.backend.attention.InputOmissionTrial
+import com.orchard.backend.attention.omissionTarget
+import com.orchard.backend.workspace.exactRepositoryScopePaths
+import com.orchard.backend.knowledge.VerificationHistory
 import com.orchard.backend.resource.MachineResourceController
 import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.resource.ResourceAdmissionDecision
@@ -68,6 +77,7 @@ import com.orchard.backend.attention.PrerequisiteFinding
 import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.admittedCommands
 import com.orchard.backend.attention.compileVerificationAttention
+import com.orchard.backend.attention.VerificationAttention
 import com.orchard.backend.workspace.admittedOutcomeDesign
 import com.orchard.backend.workspace.matchesOutcomeAuthority
 import com.orchard.backend.analysis.endpointPaths
@@ -122,6 +132,7 @@ data class CodingWorkerTickResult(
     val status: CodingWorkerTickStatus,
     val execution: CodingWorkerExecutionView? = null,
     val diagnostic: String? = null,
+    val verificationObjective: com.orchard.backend.attention.AttentionObjective? = null,
 )
 
 @Serializable
@@ -252,6 +263,7 @@ class CodingWorkerService(
     private val designInvalidationStore: WorkPackageDesignInvalidationStore = TransientWorkPackageDesignInvalidationStore(),
     private val persistenceBudget: PersistenceBudget = defaultCodingPersistenceBudget(retryBudget),
     private val persistenceStopStore: PersistenceStopStore = TransientPersistenceStopStore(),
+    private val verificationHistory: VerificationHistory? = null,
 ) {
     private val runMutexes = ConcurrentHashMap<Long, Mutex>()
     private val strictOutputJson = Json { encodeDefaults = true }
@@ -308,8 +320,18 @@ class CodingWorkerService(
         run: WorkflowRunView, plan: RepositoryExecutionPlan?, policy: ResolvedToolchainPolicy?, unavailable: (String) -> Nothing,
     ) = readVerificationInputs(unavailable) {
         val path = requireNotNull(run.context.workspaceReservation).path
-        compileVerificationAttention(run, plan, policy, methodSources = { kind ->
+        compileVerificationAttention(run, plan, policy, priorMethod = { revision, sourcesByHash ->
+            if (verificationHistory != null && workspaceGateway.currentRevision(path) == revision) {
+                verificationHistory.methodSource(run.context.projectId, revision, sourcesByHash)
+            } else null
+        }, methodSources = { kind ->
             workspaceGateway.verificationMethodSources(path, requireNotNull(policy), kind)
+        }, repositorySources = { revision, kind, anchors ->
+            workspaceGateway.pinnedProcedureSources(path, revision, kind, anchors)
+        }, matchesProcedure = { revision, command ->
+            workspaceGateway.matchesProcedure(path, revision, command)
+        }, runtimeHash = { command ->
+            procedureRuntimeHash(path, command)
         }) { revision, paths ->
             workspaceGateway.collectIntelligenceContext(path, revision, paths).files.associate { it.path to it.contentHash }
         }
@@ -856,7 +878,9 @@ class CodingWorkerService(
             }
         }
         if (verification?.investigation != null) {
-            return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = verification.investigation.diagnostic)
+            val pending = verification.feedback(verification.investigation.revision, emptyList())
+            return CodingWorkerTickResult(CodingWorkerTickStatus.PLAN_BLOCKED, diagnostic = verification.investigation.diagnostic,
+                verificationObjective = pending.evaluation.nextObjective())
         }
         val defaultProfile = DefaultModelExecutionProfiles.boundedCodingPatch
         val profileOverride = runCatching { profileSettingsStore.load() }.getOrElse {
@@ -1633,7 +1657,7 @@ class CodingWorkerService(
             }
             return failed
         }
-        val evidenceResult = submitEvidence(run, candidate, toolchainPolicy, requiredGradleProjects, gradleSuites, executionPlan)
+        val evidenceResult = submitEvidence(run, candidate, toolchainPolicy, requiredGradleProjects, gradleSuites, executionPlan, verification)
         return if (evidenceResult == null) {
             if (workPackage != null) {
                 val pullRequest = runCatching {
@@ -1686,7 +1710,8 @@ class CodingWorkerService(
                 candidate,
             )
         } else {
-            if (workPackage != null) {
+            val procedureBlocked = evidenceResult.startsWith(PROCEDURE_BLOCKED_PREFIX)
+            if (workPackage != null && !procedureBlocked) {
                 val plan = requireNotNull(executionPlan)
                 val repairFromEvidence = feedbackAuthority != null &&
                     executions.none { it.claim.feedbackContinuationAttemptId == feedbackAuthority.attemptId } &&
@@ -1715,8 +1740,8 @@ class CodingWorkerService(
             }
             val failed = finish(
                 claim,
-                CODING_EXECUTION_FAILED,
-                CodingWorkerTickStatus.VERIFICATION_FAILED,
+                if (procedureBlocked) CODING_EXECUTION_BLOCKED else CODING_EXECUTION_FAILED,
+                if (procedureBlocked) CodingWorkerTickStatus.PLAN_BLOCKED else CodingWorkerTickStatus.VERIFICATION_FAILED,
                 evidenceResult,
                 modelExecution.executionId,
                 proposalHash,
@@ -1778,6 +1803,9 @@ class CodingWorkerService(
                 val latestPullRequest = pullRequests.lastOrNull { it.runId == run.runId }
                 val latestExecution = executions.lastOrNull { it.claim.runId == run.runId }
                 val currentPlan = repositoryAnalysis?.currentPlan(run.runId)
+                if (currentPlan == null && latestExecution?.claim?.executionPlanId == null &&
+                    latestExecution?.result?.diagnostic?.startsWith(PROCEDURE_BLOCKED_PREFIX) == true &&
+                    codingExecutionBlockRemains(latestExecution.result?.status, null)) return@filter false
                 val latestExecutionUsesCurrentPlan = latestExecution?.claim?.let { claim ->
                     currentPlan?.let { plan ->
                         claim.executionPlanId == plan.planId && claim.executionPlanHash == plan.hash
@@ -1919,8 +1947,10 @@ class CodingWorkerService(
         requiredGradleProjects: List<String>,
         requiredGradleSuites: Set<GradleTestSuite>,
         executionPlan: RepositoryExecutionPlan?,
+        verification: VerificationAttention?,
     ): String? {
         val requirements = run.workflow.evidenceContract.requirements
+        var feedback = verification?.feedback(candidate.revision, run.evidence)
         val workspacePath = requireNotNull(run.context.workspaceReservation).path
         val delivery = run.workDefinition?.definition?.greenfieldDelivery
         val revision = delivery?.successor?.takeIf { it.revisionObjective != null }
@@ -1948,7 +1978,10 @@ class CodingWorkerService(
             if (requirement.gate == CRITERION_HUMAN) continue
             val verifyModules = requirement.kind == "BUILD" && requiredGradleProjects.isNotEmpty()
             val verifySuites = requirement.kind in setOf("TEST", "REGRESSION_TEST") && requiredGradleSuites.isNotEmpty()
-            if (!verifyModules && !verifySuites && run.evidence.any { it.kind == requirement.kind && it.revision == candidate.revision && it.passed }) continue
+            val dependency = feedback?.result(requirement.kind)
+            val retained = if (dependency != null) dependency.decision == AttentionDecision.RETAIN
+                else run.evidence.any { it.kind == requirement.kind && it.revision == candidate.revision && it.passed }
+            if (!verifyModules && !verifySuites && retained) continue
             val buildProof = if (verifyModules) {
                 if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
                     return "Gradle project registration is not running at candidate revision ${candidate.revision}."
@@ -1961,6 +1994,8 @@ class CodingWorkerService(
                 proof
             } else if (requirement.kind == "BUILD") omissionProof else null
             var singleVerification = false
+            var verificationSource: String? = null
+            var inputTrial: InputOmissionTrial? = null
             val observation = if (requirement.kind == "SOURCE_DIFF") {
                 VerificationObservation("", 0, sha256(candidate.changedPaths.joinToString("\n")), "Candidate source diff was committed.")
             } else if (buildProof != null && buildProof.exitCode != 0) {
@@ -1978,11 +2013,44 @@ class CodingWorkerService(
                     }
                 if (commands.isEmpty()) return "Evidence ${requirement.kind} has no admitted or repository verification command."
                 singleVerification = commands.size == 1 && buildProof == null
-                val observations = commands.map { command ->
-                        if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
-                            return "Verification ${requirement.kind} is not running at candidate revision ${candidate.revision}."
+                if (singleVerification && dependency != null) verificationSource = commands.single().command.repositorySource
+                val trialCommand = commands.singleOrNull()?.command?.takeIf { it.inputOmissionTrial != null }
+                if (trialCommand != null) {
+                    val control = dependency?.prerequisites?.singleOrNull {
+                        it.requirement.claim.method == INPUT_OMISSION_CONTROL
+                    }
+                    val target = control?.omissionTarget(exactRepositoryScopePaths(
+                        run.workDefinition?.definition?.scope.orEmpty()), candidate.changedPaths)
+                    val runtime = feedback?.runtimes?.get(requirement.kind)
+                    if (!singleVerification || target == null || runtime == null) {
+                        return "${PROCEDURE_BLOCKED_PREFIX}${requirement.kind} needs one admitted changed input for its omission control."
+                    }
+                    inputTrial = readVerificationInputs({ return PROCEDURE_BLOCKED_PREFIX + it }) {
+                        workspaceGateway.observeInputOmission(workspacePath, candidate.revision, trialCommand, target, runtime) {
+                            check(workspaceGateway.currentRevision(workspacePath) == candidate.revision &&
+                                workspaceGateway.resolveToolchainPolicy(workspacePath) == toolchainPolicy &&
+                                workspaceGateway.matchesProcedure(workspacePath, candidate.revision, trialCommand)) {
+                                "Verification authority changed during input omission."
+                            }
                         }
+                    }
+                    if (inputTrial.decision != CapabilityDecision.SUPPORTED) {
+                        return "${PROCEDURE_BLOCKED_PREFIX}${requirement.kind} input sensitivity is ${inputTrial.decision} for $target " +
+                            "(present ${inputTrial.presentExit}, absent ${inputTrial.absentExit})."
+                    }
+                }
+                val observations = commands.map { command ->
+                    if (workspaceGateway.currentRevision(workspacePath) != candidate.revision) {
+                        return "Verification ${requirement.kind} is not running at candidate revision ${candidate.revision}."
+                    }
                     runCatching {
+                        if (command.command.executableBlob != null &&
+                            workspaceGateway.resolveToolchainPolicy(workspacePath) != toolchainPolicy) {
+                            return "${PROCEDURE_BLOCKED_PREFIX}${requirement.kind} policy changed before invocation."
+                        }
+                        if (inputTrial != null && procedureRuntimeHash(workspacePath, command.command) != inputTrial.runtimeHash) {
+                            return "${PROCEDURE_BLOCKED_PREFIX}${requirement.kind} runtime changed before invocation."
+                        }
                         workspaceGateway.executeVerification(
                             workspacePath,
                             command.command,
@@ -2038,13 +2106,22 @@ class CodingWorkerService(
                 summary = observation.summary,
                 producer = CODING_EVIDENCE_PRODUCER,
             )
-            val result = if (singleVerification) workspace.submitWorkerVerification(run.runId, submission, executionPlan)
+            val basis = dependency?.prerequisites?.single { it.requirement.claim.method == OBSERVED_VERIFICATION }
+                ?.requirement?.claim?.environment
+            val result = if (singleVerification) workspace.submitWorkerVerification(run.runId, submission, executionPlan,
+                basis, verificationSource, inputTrial)
                 else workspace.submitEvidence(run.runId, submission)
             if (result.status != WorkflowMutationStatus.RECORDED) {
                 return "Evidence ${requirement.kind} was rejected with ${result.status}."
             }
-            val recorded = result.snapshot.workflowRuns.single { it.runId == run.runId }.evidence
-                .last { it.kind == requirement.kind && it.revision == candidate.revision }
+            val records = result.snapshot.workflowRuns.single { it.runId == run.runId }.evidence
+            val recorded = records.last { it.kind == requirement.kind && it.revision == candidate.revision }
+            if (singleVerification && dependency != null) {
+                feedback = requireNotNull(verification).feedback(candidate.revision, records)
+                if (feedback.result(requirement.kind)?.decision == AttentionDecision.INVESTIGATE) {
+                    return "Verification ${requirement.kind} did not match its admitted method at ${candidate.revision}."
+                }
+            }
             if (!recorded.passed) return failedVerificationDiagnostic(recorded)
         }
         return null
@@ -2418,9 +2495,9 @@ class CodingWorkerService(
     }
 
     private companion object {
+        const val PROCEDURE_BLOCKED_PREFIX = "VERIFICATION_INVESTIGATION: "
         const val CODING_PROPOSAL_SCHEMA = "coding-patch-proposal-v2"
         const val BOUNDED_TOOL_BATCH_SCHEMA = "bounded-coding-tool-batch-v1"
-        const val CODING_EVIDENCE_PRODUCER = "orchard-coding-worker-v1"
         const val DEFAULT_RETRY_BUDGET = 3
         const val MAX_RETRY_BUDGET = 10
         const val MAX_DIAGNOSTIC_LENGTH = 4_096
@@ -2441,6 +2518,7 @@ class CodingWorkerService(
 internal fun codingExecutionBlockRemains(executionStatus: String?, authorityState: String?): Boolean =
     executionStatus == CODING_EXECUTION_BLOCKED && authorityState != CODING_ATTEMPT_RETRY_AUTHORIZED
 
+internal const val CODING_EVIDENCE_PRODUCER = "orchard-coding-worker-v1"
 internal const val CODING_PROVIDER_FORMAT_DIAGNOSTIC =
     "PROVIDER_FORMAT_UNAVAILABLE: automatic provider templates have no verified input accounting."
 internal const val LEGACY_CODING_SOURCE_EVIDENCE_DIAGNOSTIC =

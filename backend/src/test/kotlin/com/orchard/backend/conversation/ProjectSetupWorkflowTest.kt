@@ -2579,6 +2579,28 @@ class ProjectSetupWorkflowTest {
     }
 
     @Test
+    fun `source gaps survive admission and restart as planning questions not new authority`() = runTest {
+        Fixture(graphAdmission = true, proposedOutcome = "Provide content lookup.").use { fixture ->
+            fixture.advance()
+            fixture.reload()
+            fixture.advance()
+            val envelope = assertNotNull(fixture.model.lastGenesisEnvelope)
+            val assignment = envelope.getValue("planningAssignment").jsonObject
+            assertEquals("[0]", assignment.getValue("openIndexes").toString())
+            assertEquals(REQUIREMENT, envelope.getValue("userMessage").jsonPrimitive.content)
+            assertEquals("Provide content lookup.", envelope.getValue("current").jsonObject.getValue("revision")
+                .jsonObject.getValue("productIntent").jsonPrimitive.content)
+            repeat(5) { fixture.advance() }
+            assertEquals(ProjectSetupStep.PLAN_FIRST_SLICE, fixture.state().step)
+            val planned = fixture.conductor.continueProjectSetup(fixture.objectiveId, "HUMAN")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, planned.status, planned.diagnostic)
+            assertTrue("\"planningAssignment\"" in fixture.model.lastPlanPrompt)
+            assertTrue("\"verificationAssignment\"" in fixture.model.lastPlanPrompt)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+    }
+
+    @Test
     fun `refined blueprint retains the approved constraint once and overflow requires a changed budget`() = runTest {
         val constraint = "The seeded ID 1 must return exactly Hello World and a missing ID must return 404."
         Fixture(refinedConstraint = constraint).use { fixture ->
@@ -2643,6 +2665,7 @@ class ProjectSetupWorkflowTest {
         gradleModule: String? = null,
         private val buildReadiness: Boolean = false,
         refinedConstraint: String? = null,
+        proposedOutcome: String = REQUIREMENT,
         private val buildGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
         private val publicBuildResearch: (suspend (String, Int) -> SpringBootBuildResearch)? = null,
     ) : AutoCloseable {
@@ -2674,7 +2697,7 @@ class ProjectSetupWorkflowTest {
             store.appendMessage(source)
             val first = newConversationObjective(ConversationObjectiveRevision(
                 objectiveId = 1, revision = 1, conversationId = conversationId, projectId = 1,
-                title = "Deliver local content", outcome = REQUIREMENT, constraints = emptyList(),
+                title = "Deliver local content", outcome = proposedOutcome, constraints = emptyList(),
                 priority = 100, dependencyObjectiveIds = emptyList(), state = OBJECTIVE_AWAITING_ADMISSION,
                 sourceMessageId = source.messageId, sourceMessageHash = source.hash, actor = "MODEL_PROPOSAL",
                 createdAt = "2026-06-21T00:00:00Z", hash = "",

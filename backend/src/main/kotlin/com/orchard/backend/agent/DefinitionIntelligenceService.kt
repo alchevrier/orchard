@@ -4,6 +4,8 @@ import com.orchard.backend.engineering.GradlePlanningFacts
 import com.orchard.backend.attention.CapabilityDecision
 import com.orchard.backend.attention.AttentionObjective
 import com.orchard.backend.attention.AttentionTransition
+import com.orchard.backend.attention.ModelAssignment
+import com.orchard.backend.attention.verificationPlanningAssignment
 import com.orchard.backend.workspace.DependencyJustification
 import com.orchard.backend.attention.PrerequisiteFinding
 import com.orchard.backend.workspace.PackageAlternative
@@ -184,11 +186,12 @@ class DefinitionIntelligenceService(
         conversationCommand: ConversationCommandReference? = null,
         originalRequirement: String? = null,
         successor: com.orchard.backend.workspace.CompileSuccessor? = null,
+        planningAssignment: ModelAssignment? = null,
     ): ProposalGenerationResult {
         val mutex = workItemMutexes.computeIfAbsent(workItemId) { Mutex() }
         if (!mutex.tryLock()) return result(ProposalGenerationStatus.BUSY)
         return try {
-            generate(workItemId, conversationCommand, originalRequirement, successor)
+            generate(workItemId, conversationCommand, originalRequirement, successor, planningAssignment)
         } finally {
             mutex.unlock()
         }
@@ -199,6 +202,7 @@ class DefinitionIntelligenceService(
         conversationCommand: ConversationCommandReference?,
         originalRequirement: String?,
         successor: com.orchard.backend.workspace.CompileSuccessor?,
+        planningAssignment: ModelAssignment?,
     ): ProposalGenerationResult {
         val context = workspace.definitionStepContext(workItemId)
             ?: return result(ProposalGenerationStatus.WORK_ITEM_NOT_FOUND)
@@ -285,6 +289,9 @@ class DefinitionIntelligenceService(
                 greenfield.basis, greenfield.trackedPaths.sorted(), greenfield.editablePaths,
                 greenfield.inspection?.planningFacts(successor?.missingPackage),
                 challenges,
+                planningAssignment,
+                verificationPlanningAssignment(greenfield.genesis.hash, greenfield.genesis.productIntent,
+                    greenfield.definition.acceptanceCriteria.map { it.description }),
             ),
         )
         val blueprint = greenfield?.genesis?.blueprint
@@ -646,6 +653,12 @@ private data class GreenfieldPlanningEnvelope(
     val editablePaths: List<String>,
     val gradle: GradlePlanningFacts?,
     val challenges: List<PrerequisiteFinding>,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val planningAssignment: ModelAssignment? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val verificationAssignment: ModelAssignment? = null,
 )
 
 @Serializable

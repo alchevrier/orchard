@@ -28,7 +28,14 @@ data class ModelResponseFormat(
     val allowPlainRetry: Boolean,
     val finalChannel: Boolean = false,
     val lowReasoning: Boolean = false,
+    val requireNativeSchema: Boolean = false,
 ) {
+    init {
+        require(!requireNativeSchema || (schema != null && !allowPlainRetry)) {
+            "Mandatory structured output requires a schema and forbids plain retries"
+        }
+    }
+
     companion object {
         val JSON = ModelResponseFormat("json-object-v1", null, allowPlainRetry = true)
     }
@@ -54,8 +61,10 @@ interface ModelProvider : AutoCloseable {
         executeWorkDefinition(prompt, maxOutputTokens)
     suspend fun executeStructured(
         prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
-    ): ModelGeneration =
-        executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
+    ): ModelGeneration {
+        check(!format.requireNativeSchema) { "Provider does not support mandatory schema ${format.versionedId}" }
+        return executeWorkDefinition(prompt, maxOutputTokens, contextWindowTokens)
+    }
     suspend fun executeCircuitSynthesis(
         prompt: String,
         maxOutputTokens: Int,

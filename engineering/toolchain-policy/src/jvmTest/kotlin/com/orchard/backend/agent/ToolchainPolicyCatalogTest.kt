@@ -10,6 +10,18 @@ import kotlin.test.assertTrue
 
 class ToolchainPolicyCatalogTest {
     @Test
+    fun `only a repository executable can be pinned to a full blob identity`() {
+        val command = VerificationCommand("./tools/check", executableBlob = "1".repeat(40))
+        command.validateStructure()
+        assertFailsWith<IllegalArgumentException> { command.copy(executable = "check").validateStructure() }
+        assertFailsWith<IllegalArgumentException> { command.copy(executableBlob = "HEAD").validateStructure() }
+        val trial = command.copy(inputOmissionTrial = InputOmissionPolicy(listOf("runtime")))
+        assertFailsWith<IllegalArgumentException> { trial.copy(executableBlob = null).validateStructure() }
+        assertFailsWith<IllegalArgumentException> { trial.copy(arguments = listOf("extra")).validateStructure() }
+        assertFailsWith<IllegalArgumentException> { trial.copy(inputOmissionTrial = InputOmissionPolicy(listOf("../tool"))).validateStructure() }
+    }
+
+    @Test
     fun `method discovery considers only matching profiles without merging commands or using a stale selection`() {
         val repository = createTempDirectory("orchard-methods-")
         Files.createFile(repository.resolve("project.marker"))

@@ -4,6 +4,8 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.security.MessageDigest
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -26,11 +28,21 @@ data class ToolchainProfile(
 )
 
 @Serializable
+data class InputOmissionPolicy(val runtimeTools: List<String>)
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class VerificationCommand(
     val executable: String,
     val arguments: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val executableBlob: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputOmissionTrial: InputOmissionPolicy? = null,
 ) {
     fun canonical(): String = (listOf(executable) + arguments).joinToString(" ")
+
+    val repositorySource: String? get() = executableBlob?.let { "git:${executable.removePrefix("./")}#$it" }
 }
 
 @Serializable
@@ -40,7 +52,15 @@ data class ResolvedToolchainPolicy(
     val profileId: String,
     val policyHash: String,
     val commands: Map<String, VerificationCommand>,
-)
+) {
+    fun methodSource(kind: String): String {
+        require(kind in commands) { "No policy method for $kind." }
+        return methodReference(packId, packVersion, profileId, kind, policyHash)
+    }
+}
+
+private fun methodReference(packId: String, version: Int, profileId: String, kind: String, hash: String) =
+    "$packId@$version/$profileId:$kind#$hash"
 
 interface ToolchainPolicyCatalog {
     fun resolve(repository: Path): ResolvedToolchainPolicy?
@@ -91,7 +111,7 @@ class FileToolchainPolicyCatalog(
             "The verification policy changed during investigation."
         }
         return matches.asSequence().drop(1).filter { kind in it.profile.commands }.take(3).map { (pack, profile) ->
-            "${pack.packId}@${pack.packVersion}/${profile.id}:$kind#${toolchainPolicyHash(pack, profile)}"
+            methodReference(pack.packId, pack.packVersion, profile.id, kind, toolchainPolicyHash(pack, profile))
         }.toList()
     }
 
@@ -171,9 +191,21 @@ private fun validateDetector(detector: String) {
     require(path.firstOrNull()?.toString() !in FORBIDDEN_POLICY_ROOTS) { "Toolchain detector targets reserved metadata" }
 }
 
+fun isRepositoryExecutablePath(path: String): Boolean = EXECUTABLE.matches("./$path")
+
 /** Checks command shape only. Repository access and execution authority belong to the caller. */
 fun VerificationCommand.validateStructure() {
     require(executable.matches(EXECUTABLE)) { "Toolchain executable $executable is invalid" }
+    require(executableBlob == null || (executable.startsWith("./") && executableBlob.matches(Regex("[0-9a-f]{40}")))) {
+        "A verification blob must identify a repository-local executable by its full Git object ID."
+    }
+    inputOmissionTrial?.let { trial ->
+        require(executableBlob != null && arguments.isEmpty() && trial.runtimeTools.size <= 8 &&
+            trial.runtimeTools.distinct() == trial.runtimeTools &&
+            trial.runtimeTools.all { '/' !in it && it.matches(EXECUTABLE) }) {
+            "Input omission requires a pinned, argument-free executable and bounded runtime tool names."
+        }
+    }
     require(arguments.size <= MAX_COMMAND_ARGUMENTS) { "Toolchain command has too many arguments" }
     arguments.forEach { argument ->
         require(argument.isNotBlank() && argument.length <= MAX_ARGUMENT_LENGTH && argument.none { it == '\u0000' || it == '\n' || it == '\r' }) {

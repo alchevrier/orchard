@@ -244,6 +244,7 @@ class CatalogModelProvider(
                 completed.evalCount ?: accountModelOutput(completed.response, bindingProfile()).totalTokens,
             )
         }
+        check(!format.requireNativeSchema) { "Adapter ${endpoint.protocol} does not support mandatory schema ${format.versionedId}" }
         val trace = currentCoroutineContext()[ModelTraceSink]
         val requestId = UUID.randomUUID().toString()
         val traceDetails = mapOf(
