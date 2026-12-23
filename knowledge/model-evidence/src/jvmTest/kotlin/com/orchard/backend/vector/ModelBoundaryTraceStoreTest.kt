@@ -26,9 +26,20 @@ class ModelBoundaryTraceStoreTest {
         assertTrue(event.truncated)
         assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(path))
         assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(directory))
-        val error = assertFailsWith<ModelBoundaryTraceException> { store.newGenesisTrace(44).record("MODEL_GENERATION", "next") }
+        val error = assertFailsWith<ModelBoundaryTraceException> { store.newRequirementTrace(1, 2).record("MODEL_GENERATION", "next") }
         assertTrue(error.message.orEmpty().contains("file quota"))
         assertEquals(1L, Files.list(directory).use { it.count() })
+    }
+
+    @Test
+    fun `requirement traces share the quota with existing trace types`() {
+        val directory = createTempDirectory("orchard-requirements-trace-quota-")
+        val store = ModelBoundaryTraceStore(directory, maxTraces = 1)
+        store.newRequirementTrace(1, 2).record("REQUIREMENT_START", "")
+        val error = assertFailsWith<ModelBoundaryTraceException> {
+            store.newGenesisTrace(44).record("MODEL_GENERATION", "next")
+        }
+        assertTrue(error.message.orEmpty().contains("file quota"))
     }
 
     @Test

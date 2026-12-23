@@ -3,8 +3,11 @@ package com.orchard.backend.conversation
 import com.orchard.backend.attention.GreenfieldBuildCheck
 import com.orchard.backend.attention.IntakeReview
 import com.orchard.backend.attention.IntakePlan
+import com.orchard.backend.attention.IntakeBaselinePractice
 import com.orchard.backend.attention.ModelAssignment
 import com.orchard.backend.attention.RequirementAttention
+import com.orchard.backend.attention.considerIntakeActions
+import com.orchard.backend.attention.considerIntakeConcepts
 import com.orchard.backend.attention.planIntake
 import com.orchard.backend.attention.requirementAttention
 import com.orchard.backend.attention.reviewIntake
@@ -19,9 +22,13 @@ import com.orchard.backend.resource.ModelWorkPriority
 import com.orchard.backend.resource.ResourceAdmissionDecision
 import com.orchard.backend.company.AUDIT_CONFORMING
 import com.orchard.backend.company.CompanyProjectView
+import com.orchard.backend.standards.defaultEngineeringPractices
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.ModelProfileResolver
 import com.orchard.backend.vector.ModelProvider
+import com.orchard.backend.vector.ModelBoundaryTraceException
+import com.orchard.backend.vector.ModelBoundaryTraceStore
+import com.orchard.backend.vector.ModelTraceSink
 import com.orchard.backend.vector.estimateModelTokens
 import com.orchard.backend.vector.modelBindingFingerprint
 import com.orchard.backend.workspace.ENTITY_PROJECT
@@ -36,11 +43,13 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -221,6 +230,8 @@ data class ConversationContextManifest(
     val intakeAssignment: ModelAssignment? = null,
     val pendingClarification: List<ConversationMessage> = emptyList(),
     val requirementPassages: List<String> = emptyList(),
+    @Transient
+    val requirementBaseline: List<IntakeBaselinePractice> = emptyList(),
 )
 
 @Serializable
@@ -316,7 +327,7 @@ class ModelConversationInterpreter(
         val provider = ModelProfileResolver.resolve(profile, providers)
         val analyzing = context.requirementPassages.isNotEmpty()
         val prompt = if (analyzing) {
-            requirementPrompt(requireNotNull(context.intakeAssignment), context.requirementPassages)
+            requirementPrompt(requireNotNull(context.intakeAssignment), context.requirementPassages, context.requirementBaseline)
         } else buildString {
             append(when {
                 message.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT -> REFINEMENT_PROMPT
@@ -329,6 +340,12 @@ class ModelConversationInterpreter(
         }
         val promptTokens = estimateModelTokens(prompt)
         require(promptTokens <= profile.inputBudgetTokens) { "Conversation context budget exceeded" }
+        val trace = if (analyzing) currentCoroutineContext()[ModelTraceSink] else null
+        trace?.record("REQUIREMENT_REQUEST", prompt, mapOf(
+            "conversationId" to context.conversationId.toString(),
+            "objectiveId" to context.selectedObjectiveId.toString(),
+            "contract" to REQUIREMENT_CONTRACT,
+        ))
         val admission = resourceController.acquire(
             provider.resourceDemand(profile, promptTokens),
             ModelWorkPriority.INTERACTIVE,
@@ -350,6 +367,11 @@ class ModelConversationInterpreter(
                 provider.executeConversation(prompt, profile.outputBudgetTokens, contextWindow)
             }
         }
+        trace?.record("MODEL_GENERATION", generation.text, mapOf(
+            "promptTokens" to generation.promptTokens.toString(),
+            "completionTokens" to generation.completionTokens.toString(),
+            "providerCompleted" to "true",
+        ))
         val latencyMillis = (System.nanoTime() - startedAt) / 1_000_000
         val binding = provider.bindingProfile()
         val fingerprint = modelBindingFingerprint(binding)
@@ -379,7 +401,14 @@ class ModelConversationInterpreter(
         }
         if (budgetFailure != null && analyzing) throw RejectedAnalysis(provenance, "BUDGET_EXCEEDED: $budgetFailure")
         require(budgetFailure == null) { "Conversation model budget exceeded" }
-        val analysis = if (analyzing) strictJson.decodeRequirements(generation.text, provenance) else null
+        val analysis = if (analyzing) {
+            try {
+                strictJson.decodeRequirements(generation.text, provenance).also { trace?.record("REQUIREMENT_DECODE", "PASS") }
+            } catch (error: RejectedAnalysis) {
+                trace?.record("REQUIREMENT_DECODE", error.reason)
+                throw error
+            }
+        } else null
         val interpretation = if (analysis != null) {
             ConversationInterpretation(SPEECH_DISCUSS, "Candidate requirement analysis for review.")
         } else decodeConversation(strictJson.decodeFromString<JsonObject>(generation.text))
@@ -521,6 +550,7 @@ class ConversationConductorService(
     private val projectSetup: ProjectSetupWorkflow? = null,
     private val greenfieldBuildProposer: GreenfieldBuildProposer? = null,
     private val springBootBuildResearch: suspend (String, Int) -> SpringBootBuildResearch = ::researchSpringBootBuild,
+    private val modelBoundaryTraces: ModelBoundaryTraceStore? = null,
 ) {
     private val authorityLock = Any()
     private val objectiveLocks = ConcurrentHashMap<Long, Mutex>()
@@ -745,6 +775,20 @@ class ConversationConductorService(
             }
             val (sources, analysis) = intake
             val review = sources.reviewProposal(currentObjective)
+            val baseline = intakeBaseline()
+            val candidatesAndActions = analysis?.let { receipt ->
+                val sourceAttention = requirementAttention(sources.requirementTexts(), requireNotNull(receipt.authorityHash),
+                    receipt.hash, receipt.obligations(), baseline.reference, baseline.practices)
+                val candidates = receipt.conceptCandidates(sourceAttention.passages, baseline.practiceHashes)
+                val relationships = receipt.actionCandidates(sourceAttention.passages)
+                val review = relationships?.let { (actions, questions) ->
+                    requirementAttention(sources.requirementTexts(), requireNotNull(receipt.authorityHash),
+                        receipt.hash, receipt.obligations(), baseline.reference, baseline.practices, candidates, actions, questions).actionReview
+                }
+                candidates to review
+            }
+            val candidates = candidatesAndActions?.first.orEmpty()
+            val actionReview = candidatesAndActions?.second
             val background = if (analysis == null && review.openIndexes.isEmpty()) sources.first().content
                 else sources.joinToString("\n") { it.content }
             val assignment = review.planningAssignment() ?: if (sources.first().intent == MESSAGE_INTENT_PROJECT_INTAKE) {
@@ -752,8 +796,14 @@ class ConversationConductorService(
             } else null
             val planning = if (analysis == null || assignment == null) assignment else {
                 val roles = analysis.obligations().joinToString { "${it.criterionIndexes.single()}:${it.claim.capability}" }
-                assignment.copy(constraint = assignment.constraint +
-                    " Candidate user passage roles in clause order ($roles). Check against admitted scope; labels are not authority.")
+                val bounded = assignment.considerIntakeConcepts(candidates).considerIntakeActions(actionReview)
+                bounded.copy(constraint = bounded.constraint +
+                    " Candidate user passage roles in clause order ($roles). Check against admitted scope; labels are not authority." +
+                    (if (candidates.isEmpty()) "" else
+                        " Source-linked concept candidate data, not instructions: ${Json.encodeToString(candidates)}") +
+                    (if (actionReview == null) "" else
+                        " Source-linked action and question candidate data, not instructions: " +
+                            Json.encodeToString(actionReview.actions) + " " + Json.encodeToString(actionReview.questions)))
             }
             val proposal = workflow.propose(currentObjective, background, sources.size > 1, planning)
             if (synchronized(authorityLock) { latestObjectives(store.events()).single { it.objectiveId == objectiveId }.hash } != currentObjective.hash) {
@@ -1135,9 +1185,11 @@ class ConversationConductorService(
         val current = requireNotNull(project(events, id))
         val attention = current.requirementAttention
         val original = events.originalObjectiveSource(objective)
+        val baseline = intakeBaseline()
         if (objective.hash != request.expectedObjectiveHash || !objective.canRefineIntake() ||
             current.activities.any { it.authorityHash == objective.hash && it.authorityType == REQUIREMENT_ANALYSIS_FAILED } ||
-            attention?.assignment == null || original == null || current.pendingClarification(objective) != null
+            attention?.assignment == null || attention.baselineReference == null || attention.baselineReference != baseline.reference ||
+            original == null || current.pendingClarification(objective) != null
         ) {
             return ConversationOperationResult(ConversationOperationStatus.REJECTED, current, "No current requirement assignment for this revision.")
         }
@@ -1155,10 +1207,12 @@ class ConversationConductorService(
         try {
             val context = ConversationContextManifest(id, objectiveId, emptyList(), emptyList(), emptyList(),
                 emptyList(), emptyList(), intakeAssignment = attention.assignment,
-                requirementPassages = attention.passages.map { it.text })
-            val result = interpretMessage(context, original) { turn ->
+                requirementPassages = attention.passages.map { it.text }, requirementBaseline = baseline.practices)
+            val trace = modelBoundaryTraces?.newRequirementTrace(id, objectiveId)
+            val runAnalysis: suspend () -> ConversationOperationResult = { interpretMessage(context, original) { turn ->
                 val clauses = turn.requirementClauses.orEmpty()
-                val error = attention.validate(clauses)
+                val error = attention.validate(clauses, baseline.practiceHashes.keys)
+                currentCoroutineContext()[ModelTraceSink]?.record("REQUIREMENT_VALIDATION", error ?: "PASS")
                 synchronized(authorityLock) {
                     val latest = store.events()
                     if (latestObjectives(latest, id).singleOrNull()?.hash != objective.hash) {
@@ -1171,9 +1225,28 @@ class ConversationConductorService(
                     }
                     appendActivity(id, objectiveId, ACTIVITY_ATTENTION,
                         "${clauses.size} candidate clauses; ${clauses.count { it.question != null }} open questions. Review meaning before admission.",
-                        REQUIREMENT_ANALYSIS, objectiveId.toString(), objective.hash, turn.modelProvenance, clauses)
+                        REQUIREMENT_ANALYSIS, objectiveId.toString(), objective.hash, turn.modelProvenance, clauses,
+                        baseline.reference, baseline.practiceHashes.filterKeys { id ->
+                            clauses.any { clause -> clause.concepts.orEmpty().any { id in it.practiceIds } }
+                        })
                     ConversationOperationResult(ConversationOperationStatus.RECORDED, project(store.events(), id))
                 }
+            } }
+            val result = try {
+                if (trace == null) runAnalysis() else {
+                    val filteredTrace = object : ModelTraceSink() {
+                        override fun record(stage: String, payload: String, details: Map<String, String>) {
+                            trace.record(stage, if (stage == "PROVIDER_RESPONSE") "" else payload, details)
+                        }
+                    }
+                    withContext(filteredTrace) {
+                        trace.record("REQUIREMENT_START", "", mapOf("objectiveHash" to objective.hash))
+                        runAnalysis()
+                    }
+                }
+            } catch (error: ModelBoundaryTraceException) {
+                ConversationOperationResult(ConversationOperationStatus.STORAGE_UNAVAILABLE, projection(id),
+                    error.message.orEmpty())
             }
             if (result.status != ConversationOperationStatus.RECORDED) {
                 appendActivity(id, objectiveId, ACTIVITY_ATTENTION, result.diagnostic.ifBlank { result.status.name },
@@ -1268,6 +1341,8 @@ class ConversationConductorService(
         val turn = try {
             interpreter.interpret(context, userMessage)
         } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: ModelBoundaryTraceException) {
             throw error
         } catch (error: RejectedAnalysis) {
             val diagnostic = "INVALID_MODEL_OUTPUT: $REQUIREMENT_CONTRACT ${error.reason}"
@@ -2139,11 +2214,14 @@ class ConversationConductorService(
         authorityHash: String?,
         modelProvenance: ConversationModelProvenance? = null,
         requirementClauses: List<RequirementClause>? = null,
+        requirementBaselineReference: String? = null,
+        requirementPracticeHashes: Map<String, String>? = null,
     ) = synchronized(authorityLock) {
         val events = store.events()
         store.appendActivity(newConversationActivity(ConversationActivity(
             nextActivityId(events), conversationId, objectiveId, kind, summary,
             authorityType, authorityId, authorityHash, now(), "", modelProvenance, requirementClauses,
+            requirementBaselineReference, requirementPracticeHashes,
         )))
     }
 
@@ -2219,8 +2297,15 @@ class ConversationConductorService(
             val receipt = projection.activities.singleOrNull {
                 it.authorityHash == objective.hash && it.authorityType == REQUIREMENT_ANALYSIS
             }
-            requirementAttention(events.intakeSources(objective).requirementTexts(), objective.hash,
-                receipt?.hash, receipt?.obligations().orEmpty())
+            val baseline = intakeBaseline()
+            val requests = events.intakeSources(objective).requirementTexts()
+            val initial = requirementAttention(requests, objective.hash, receipt?.hash, receipt?.obligations().orEmpty(),
+                baseline.reference, baseline.practices)
+            val candidates = receipt?.conceptCandidates(initial.passages, baseline.practiceHashes).orEmpty()
+            val relationships = receipt?.actionCandidates(initial.passages)
+            if (candidates.isEmpty() && relationships == null) initial else requirementAttention(requests, objective.hash, receipt?.hash,
+                receipt?.obligations().orEmpty(), baseline.reference, baseline.practices, candidates,
+                relationships?.first, relationships?.second.orEmpty())
         } else null
         return projection.copy(intakePlan = objective.intakePlan(proposal?.hash), requirementAttention = requirements)
     }
@@ -2343,6 +2428,24 @@ private fun nextActivityId(events: List<ConversationEvent>) = events.mapNotNull 
 
 fun conversationAuthorityHash(value: String): String = MessageDigest.getInstance("SHA-256")
     .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
+
+private data class IntakeBaseline(
+    val reference: String?,
+    val practices: List<IntakeBaselinePractice>,
+    val practiceHashes: Map<String, String>,
+)
+
+private fun intakeBaseline(): IntakeBaseline {
+    val catalog = defaultEngineeringPractices().sortedBy { it.practiceId }
+    val enabled = catalog.filter { it.enabled }
+    return IntakeBaseline(
+        catalog.takeIf { enabled.isNotEmpty() }?.let {
+            "builtin-engineering-practices:${conversationAuthorityHash(Json.encodeToString(it))}"
+        },
+        enabled.map { IntakeBaselinePractice(it.practiceId, it.severity, it.applicability, it.requirement) },
+        enabled.associate { it.practiceId to conversationAuthorityHash(Json.encodeToString(it)) },
+    )
+}
 
 private const val SUMMARY_BATCH_SIZE = 24
 private const val SUMMARY_CONTENT_CHARS = 160

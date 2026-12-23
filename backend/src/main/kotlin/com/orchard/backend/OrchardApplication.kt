@@ -464,6 +464,7 @@ fun main() {
         projectSetup = ProjectSetupWorkflow(workspace, genesisIntelligence, definitionIntelligence = definitionIntelligence,
             allowPublicBuildResearch = allowPublicBuildResearch),
         greenfieldBuildProposer = ModelGreenfieldBuildProposer(modelProviders, resourceController),
+        modelBoundaryTraces = modelBoundaryTraces,
     )
     val pilotService = PilotService(
         workspace,

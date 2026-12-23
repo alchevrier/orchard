@@ -2,9 +2,94 @@ package com.orchard.backend.attention
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class HypothesisResolutionTest {
+    @Test
+    fun `candidate action dependencies select their unresolved source linked question`() {
+        val sources = linkedMapOf("message:1@source" to "Archive entries; show unprocessed first.",
+            "message:2@source" to "Unprocessed might exclude drafts.")
+        val question = IntakeQuestionCandidate(1, 1, "Unprocessed might exclude drafts.",
+            "Are drafts excluded?", "message:2@source", "analysis-hash")
+        val archive = IntakeActionCandidate(0, 0, 0, "Archive entries; show unprocessed first.",
+            "Archive entries", "message:1@source", "analysis-hash")
+        val show = IntakeActionCandidate(0, 0, 1, "Archive entries; show unprocessed first.",
+            "show unprocessed first", "message:1@source", "analysis-hash",
+            listOf(question), listOf(IntakeQualifierCandidate("unprocessed first", "prioritizes unprocessed entries")))
+        fun attention(actions: List<IntakeActionCandidate>, questions: List<IntakeQuestionCandidate>) =
+            requirementAttention(sources, "revision", "analysis-hash", emptyList(),
+                actionCandidates = actions, questionCandidates = questions)
+        val review = requireNotNull(attention(listOf(archive, show), listOf(question)).actionReview)
+        assertEquals(listOf(emptyList(), emptyList(), listOf(1)), review.dependencies.map { it.dependsOn })
+        assertEquals(question.question, review.next?.requirement?.purpose)
+        assertEquals("unprocessed first", review.actions[1].qualifiers.single().quote)
+        assertEquals(listOf(1, 3), review.next?.suspendedOrders)
+        assertTrue(review.dependencies.all { it.decision == AttentionDecision.INVESTIGATE &&
+            it.prerequisites.all { dependency -> dependency.evidence.isEmpty() && !dependency.requirement.mandatory } })
+        assertFailsWith<IllegalArgumentException> { attention(listOf(show.copy(quote = "Fabricated")), listOf(question)) }
+        assertFailsWith<IllegalArgumentException> {
+            attention(listOf(show.copy(qualifiers = listOf(IntakeQualifierCandidate("Fabricated", "priority")))), listOf(question))
+        }
+        assertFailsWith<IllegalArgumentException> { attention(listOf(show), listOf(question.copy(analysisReference = "other"))) }
+        assertFailsWith<IllegalArgumentException> {
+            attention(listOf(archive.copy(analysisReference = "old-receipt")), emptyList())
+        }
+        assertFailsWith<IllegalArgumentException> { attention(listOf(show), emptyList()) }
+    }
+
+    @Test
+    fun `source linked candidate questions do not establish baseline applicability`() {
+        val practice = IntakeBaselinePractice("PRACTICE_A", "REQUIRED", "When relevant", "Protect authority.")
+        val candidate = IntakeConceptCandidate(0, "Record a task.", "Durability", "A record may persist.",
+            listOf(practice.id), "message:1@source", "analysis-hash", "baseline-one")
+        val attention = requirementAttention(mapOf("message:1@source" to "Record a task."), "revision-one",
+            "analysis-hash", emptyList(), "baseline-two", listOf(practice), listOf(candidate))
+        val question = attention.baselineQuestions.single()
+        assertEquals(listOf(candidate), question.candidateConcepts)
+        assertEquals(AttentionDecision.INVESTIGATE, question.dependency.decision)
+        assertTrue(question.dependency.evidence.isEmpty())
+        val assignment = requireNotNull(reviewIntake(mapOf("source" to "Record a task."), listOf("Different.")).planningAssignment())
+        assertEquals(assignment, assignment.considerIntakeConcepts(emptyList()))
+        assertTrue("support or refutation" in assignment.considerIntakeConcepts(listOf(candidate)).question)
+        assertFailsWith<IllegalArgumentException> {
+            requirementAttention(mapOf("message:1@source" to "Record a task."), "revision-one", "analysis-hash",
+                emptyList(), "baseline-two", listOf(practice), listOf(candidate.copy(practiceIds = listOf("UNKNOWN"))))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            requirementAttention(mapOf("message:1@source" to "Record a task."), "revision-one", "analysis-hash",
+                emptyList(), "baseline-two", listOf(practice), listOf(candidate.copy(quote = "Fabricated.")))
+        }
+    }
+
+    @Test
+    fun `intake keeps baseline applicability unresolved and bound to the baseline and request revisions`() {
+        val practices = listOf(
+            IntakeBaselinePractice("PRACTICE_A", "REQUIRED", "When an authority is persisted", "Protect authority."),
+            IntakeBaselinePractice("PRACTICE_B", "ADVISORY", "When decisions exist", "Record evidence."),
+        )
+        fun attention(revision: String, baseline: String) = requirementAttention(
+            mapOf("message:1@source" to "Record a task."), revision, null, emptyList(), baseline, practices,
+        )
+        val initial = attention("revision-one", "baseline-one")
+        assertEquals(listOf(0), initial.assignment?.openIndexes)
+        assertEquals(practices, initial.baselineQuestions.map { it.practice })
+        assertTrue(initial.baselineQuestions.all {
+            it.dependency.decision == AttentionDecision.INVESTIGATE &&
+                it.dependency.evidence.isEmpty() && !it.dependency.requirement.mandatory &&
+                it.dependency.requirement.criterionIndexes.isEmpty()
+        })
+        val changedBaseline = attention("revision-one", "baseline-two")
+        val changedRequest = attention("revision-two", "baseline-one")
+        assertEquals(initial.next, changedBaseline.next)
+        assertTrue(initial.baselineQuestions.zip(changedBaseline.baselineQuestions).all { (before, after) ->
+            before.dependency.requirement.claim.environment != after.dependency.requirement.claim.environment
+        })
+        assertTrue(initial.baselineQuestions.zip(changedRequest.baselineQuestions).all { (before, after) ->
+            before.dependency.requirement.claim.scope != after.dependency.requirement.claim.scope
+        })
+    }
+
     @Test
     fun `intake preserves exact values and treats paraphrase as unresolved not contradicted`() {
         val sources = linkedMapOf("original" to "Support v1.2. Keep Case.\nRecord failures.", "feedback" to "Use local storage.")

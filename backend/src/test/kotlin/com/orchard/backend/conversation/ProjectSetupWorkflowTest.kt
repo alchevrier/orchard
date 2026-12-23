@@ -72,6 +72,7 @@ import com.orchard.backend.company.CompanyCircuitService
 import com.orchard.backend.company.CompanyControlService
 import com.orchard.backend.config.OrchardOperationMode
 import com.orchard.backend.pilot.PilotService
+import com.orchard.backend.standards.defaultEngineeringPractices
 import com.orchard.backend.vector.DefaultModelExecutionProfiles
 import com.orchard.backend.vector.FileModelProfileSettingsStore
 import com.orchard.backend.vector.ModelGeneration
@@ -2601,6 +2602,27 @@ class ProjectSetupWorkflowTest {
     }
 
     @Test
+    fun `source linked candidates reach planning after restart without becoming authority`() = runTest {
+        Fixture(graphAdmission = true, proposedOutcome = "Provide content lookup.", conceptCandidate = true,
+            refinedConstraint = "Which tests are required?").use { fixture ->
+            fixture.advance()
+            fixture.reload()
+            fixture.advance()
+            val envelope = assertNotNull(fixture.model.lastGenesisEnvelope)
+            val assignment = envelope.getValue("planningAssignment").jsonObject
+            assertTrue("support or refutation" in assignment.getValue("question").jsonPrimitive.content)
+            val constraint = assignment.getValue("constraint").jsonPrimitive.content
+            assertTrue("unverified candidates, not policy" in constraint)
+            assertTrue("Data durability" in constraint && REQUIREMENT in constraint && "AUTHORITY_INTEGRITY" in constraint)
+            assertTrue("separate evidence" in assignment.getValue("question").jsonPrimitive.content)
+            assertTrue("Deliver a local persisted content lookup service" in constraint && "Which tests are required?" in constraint)
+            assertTrue("limits where the service runs" in constraint)
+            assertTrue("do not resolve questions by assumption" in constraint)
+            assertTrue(fixture.workspace.snapshot(MESSAGE_READY).workflowRuns.isEmpty())
+        }
+    }
+
+    @Test
     fun `refined blueprint retains the approved constraint once and overflow requires a changed budget`() = runTest {
         val constraint = "The seeded ID 1 must return exactly Hello World and a missing ID must return 404."
         Fixture(refinedConstraint = constraint).use { fixture ->
@@ -2668,10 +2690,11 @@ class ProjectSetupWorkflowTest {
         proposedOutcome: String = REQUIREMENT,
         private val buildGateway: CodingWorkspaceGateway = LocalCodingWorkspaceGateway(),
         private val publicBuildResearch: (suspend (String, Int) -> SpringBootBuildResearch)? = null,
+        private val conceptCandidate: Boolean = false,
     ) : AutoCloseable {
         val directory = createTempDirectory("orchard-setup-fsm-")
         val profileSettings = FileModelProfileSettingsStore(directory)
-        val model = Architect(gradleModule)
+        val model = Architect(gradleModule, if (conceptCandidate) refinedConstraint else null)
         var releaseCompilerMajor = activeReleaseJavaCompilerMajor()
         var interpretations = 0
         lateinit var workspace: WorkspaceStore
@@ -2715,6 +2738,28 @@ class ProjectSetupWorkflowTest {
                 )).also(store::appendObjective)
             } ?: first
             objectiveId = objective.objectiveId
+            if (conceptCandidate) {
+                val catalog = defaultEngineeringPractices().sortedBy { it.practiceId }
+                val practice = catalog.single { it.practiceId == "AUTHORITY_INTEGRITY" }
+                store.appendActivity(newConversationActivity(ConversationActivity(
+                    activityId = 1, conversationId = conversationId, objectiveId = objectiveId, kind = ACTIVITY_ATTENTION,
+                    summary = "Unverified requirement candidate.", authorityType = REQUIREMENT_ANALYSIS,
+                    authorityId = objectiveId.toString(), authorityHash = objective.hash,
+                    recordedAt = "2026-06-21T00:00:00Z", hash = "",
+                    requirementClauses = listOf(RequirementClause(0, REQUIREMENT, RequirementRole.OUTCOME,
+                        concepts = listOf(RequirementConcept("Data durability", "The request says persisted.",
+                            listOf(practice.practiceId))),
+                        actions = listOf(RequirementAction("Deliver a local persisted content lookup service",
+                            listOf(RequirementQualifier("local", "limits where the service runs")))))) +
+                        listOfNotNull(refinedConstraint?.let {
+                            RequirementClause(1, it, RequirementRole.UNSPECIFIED, question = it, concepts = emptyList(),
+                                actions = emptyList(), questionTargets = listOf(
+                                    RequirementQuestionTarget(0, "Deliver a local persisted content lookup service")))
+                        }),
+                    requirementBaselineReference = "builtin-engineering-practices:${conversationAuthorityHash(Json.encodeToString(catalog))}",
+                    requirementPracticeHashes = mapOf(practice.practiceId to conversationAuthorityHash(Json.encodeToString(practice))),
+                )))
+            }
             assertEquals(ConversationOperationStatus.RECORDED, conductor.controlObjective(objectiveId,
                 ControlConversationObjectiveRequest(OBJECTIVE_CONTROL_ADMIT, objective.sourceMessageId, objective.sourceMessageHash,
                     expectedObjectiveHash = objective.hash)).status)
@@ -2794,7 +2839,7 @@ class ProjectSetupWorkflowTest {
         override fun close() { directory.toFile().deleteRecursively() }
     }
 
-    private class Architect(private val gradleModule: String?) : ModelProvider {
+    private class Architect(private val gradleModule: String?, private val refinedConstraint: String?) : ModelProvider {
         val phases = mutableListOf<String>()
         var lastGenesisEnvelope: JsonObject? = null
             private set
@@ -2913,7 +2958,8 @@ class ProjectSetupWorkflowTest {
             val envelope = Json.parseToJsonElement(prompt.substringAfter("Authoritative genesis envelope:\n")).jsonObject
             lastGenesisEnvelope = envelope
             val phase = envelope.getValue("current").jsonObject.getValue("phase").jsonPrimitive.content
-            assertEquals(REQUIREMENT, envelope.getValue("userMessage").jsonPrimitive.content)
+            assertEquals(listOfNotNull(REQUIREMENT, refinedConstraint).joinToString("\n"),
+                envelope.getValue("userMessage").jsonPrimitive.content)
             assertTrue(envelope.getValue("greenfieldToolchainConstraint").jsonPrimitive.content.contains("Maven"))
             assertTrue(envelope.getValue("supportedGreenfieldToolchains").jsonArray.any { it.jsonPrimitive.content == "gradle" })
             phases += phase

@@ -168,12 +168,80 @@ enum class RequirementRole {
 }
 
 @Serializable
+data class RequirementConcept(
+    val name: String,
+    val rationale: String,
+    val practiceIds: List<String>,
+)
+
+@Serializable
+data class RequirementQualifier(
+    val quote: String,
+    val relationship: String,
+)
+
+@Serializable
+data class RequirementAction(
+    val quote: String,
+    val qualifiers: List<RequirementQualifier>,
+)
+
+@Serializable
+data class RequirementQuestionTarget(
+    val passage: Int,
+    val action: String,
+)
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class RequirementClause(
     val passage: Int,
     val quote: String,
     val role: RequirementRole,
     val question: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val concepts: List<RequirementConcept>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val actions: List<RequirementAction>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val questionTargets: List<RequirementQuestionTarget>? = null,
 )
+
+fun requirementRelationshipError(clauses: List<RequirementClause>, requireActions: Boolean): String? {
+    if (!requireActions && clauses.all { it.actions == null && it.questionTargets == null }) return null
+    val uncertain = setOf(RequirementRole.ASSUMPTION, RequirementRole.UNSPECIFIED, RequirementRole.AMBIGUITY)
+    for ((index, clause) in clauses.withIndex()) {
+        val actions = clause.actions ?: return "Missing action list in clause $index."
+        if (actions.size > 8 || actions.map { it.quote }.distinct().size != actions.size) return "Invalid actions in clause $index."
+        var previous = -1
+        for (action in actions) {
+            val quote = action.quote
+            val offset = clause.quote.indexOf(quote)
+            if (quote.isBlank() || quote != quote.trim() || offset < 0 ||
+                clause.quote.lastIndexOf(quote) != offset || offset <= previous) return "Invalid action source in clause $index."
+            previous = offset
+            if (action.qualifiers.size > 8 || action.qualifiers.map { it.quote }.distinct().size != action.qualifiers.size ||
+                action.qualifiers.any { it.quote.isBlank() || it.quote != it.quote.trim() || it.quote !in clause.quote ||
+                    clause.quote.indexOf(it.quote) != clause.quote.lastIndexOf(it.quote) ||
+                    it.relationship.isBlank() || it.relationship != it.relationship.trim() || it.relationship.length > 256 }) {
+                return "Invalid action qualifier in clause $index."
+            }
+        }
+        val targets = clause.questionTargets
+        if (clause.role in uncertain) {
+            if (targets == null) return "Missing question targets in clause $index."
+            if (targets.size > 8 || targets.distinct().size != targets.size) return "Invalid question targets in clause $index."
+            for (target in targets) {
+                if (clauses.sumOf { source ->
+                        if (source.passage == target.passage) source.actions.orEmpty().count { it.quote == target.action } else 0
+                    } != 1) return "Unknown or ambiguous question target in clause $index."
+            }
+        } else if (targets != null) {
+            return "Unexpected question targets in clause $index."
+        }
+    }
+    return null
+}
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
@@ -191,6 +259,10 @@ data class ConversationActivity(
     val modelProvenance: ConversationModelProvenance? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val requirementClauses: List<RequirementClause>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val requirementBaselineReference: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val requirementPracticeHashes: Map<String, String>? = null,
 )
 
 @Serializable
@@ -467,6 +539,32 @@ private fun validateConversationEvent(existing: List<ConversationEvent>, event: 
                 clauses.isNotEmpty() && clauses.all { it.passage >= 0 && it.quote.isNotBlank() }) {
                 "Requirement analysis must cite the current tentative objective."
             }
+            require(requirementRelationshipError(clauses, requireActions = false) == null) {
+                "Requirement action and question references are invalid."
+            }
+            if (clauses.any { it.concepts != null }) {
+                val referencedPractices = clauses.flatMap { it.concepts.orEmpty().flatMap(RequirementConcept::practiceIds) }.toSet()
+                require(clauses.all { it.concepts != null } &&
+                    value.requirementBaselineReference?.matches(Regex("builtin-engineering-practices:[0-9a-f]{64}")) == true &&
+                    value.requirementPracticeHashes?.keys == referencedPractices &&
+                    value.requirementPracticeHashes?.values?.all(SHA256::matches) == true &&
+                    clauses.all { clause -> requireNotNull(clause.concepts).size <= 8 &&
+                        clause.concepts.all { concept ->
+                            concept.name.isNotBlank() && concept.name.length <= 120 &&
+                                concept.rationale.isNotBlank() && concept.rationale.length <= 500 &&
+                                concept.practiceIds.size <= 8 && concept.practiceIds.distinct().size == concept.practiceIds.size &&
+                                concept.practiceIds.all { it.isNotBlank() && it.length <= 120 }
+                        }
+                    }) { "Requirement concept candidates need a bounded baseline reference." }
+            } else {
+                require(value.requirementBaselineReference == null && value.requirementPracticeHashes == null) {
+                    "Practice references require concept candidates."
+                }
+            }
+        }
+        require(value.requirementClauses != null ||
+            (value.requirementBaselineReference == null && value.requirementPracticeHashes == null)) {
+            "Practice references require requirement analysis."
         }
         require(conversations.any { it.conversationId == value.conversationId } && value.activityId > 0 && value.kind in ACTIVITY_KINDS &&
             value.summary.isNotBlank() && value.recordedAt.isNotBlank() &&

@@ -29,6 +29,10 @@ import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.vector.CatalogModelProvider
 import com.orchard.backend.vector.defaultLocalModelProviderCatalog
+import com.orchard.backend.standards.defaultEngineeringPractices
+import com.orchard.backend.attention.AttentionDecision
+import com.orchard.backend.vector.ModelBoundaryTraceEvent
+import com.orchard.backend.vector.ModelBoundaryTraceStore
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
@@ -46,6 +50,7 @@ import com.orchard.backend.workspace.PROJECT_GREENFIELD_LOCAL
 import com.orchard.backend.workspace.ProjectGenesisStatus
 import com.orchard.backend.workspace.ProjectGenesisSubmission
 import java.util.concurrent.atomic.AtomicInteger
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -333,9 +338,12 @@ class ConversationConductorTest {
         try {
             val prompts = mutableListOf<String>()
             val interpreter = localInterpreter(prompts, ArrayDeque(listOf(
-                """{"clauses":[{"passage":0,"quote":"Export records;","role":"BEHAVIOR"},
-                    {"passage":0,"quote":"never send them online.","role":"PROHIBITION"},
-                    {"passage":1,"quote":"Choose a format.","role":"UNSPECIFIED","question":"Which format meets the constraints?"}]}""",
+                """{"clauses":[{"passage":0,"quote":"Export records; never send them online.","role":"BEHAVIOR",
+                    "actions":[{"quote":"Export records","qualifiers":[]},{"quote":"send them online",
+                    "qualifiers":[{"quote":"never","relationship":"prohibits sending"}]}],"concepts":[
+                        {"name":"Data locality","rationale":"The request limits transfer.","practiceIds":["AUTHORITY_INTEGRITY","SECRET_EXTERNAL_AUTHORITY"]}]},
+                    {"passage":1,"quote":"Choose a format.","role":"UNSPECIFIED","question":"Which format meets the constraints?",
+                    "actions":[{"quote":"Choose a format","qualifiers":[]}],"questionTargets":[{"passage":0,"action":"Export records"}],"concepts":[]}]}""",
                 """{"speechAct":"REVISE_OBJECTIVE","response":"Updated","objective":{"title":"Export","outcome":"Export records."}}""",
             )))
             fun reopen() = service(FileConversationStore(directory), interpreter)
@@ -343,24 +351,75 @@ class ConversationConductorTest {
             val result = reopen().submitMessage(id, SubmitConversationMessageRequest("initial-request", 1,
                 "Export records; never send them online.\nChoose a format.", intent = MESSAGE_INTENT_PROJECT_INTAKE))
             val draft = assertNotNull(result.projection).objectives.single()
+            val initialAttention = assertNotNull(result.projection?.requirementAttention)
+            val practices = defaultEngineeringPractices().sortedBy { it.practiceId }
+            assertEquals("builtin-engineering-practices:${conversationAuthorityHash(Json.encodeToString(practices))}",
+                initialAttention.baselineReference)
+            assertEquals(practices.filter { it.enabled }.map { it.practiceId },
+                initialAttention.baselineQuestions.map { it.practice.id })
+            assertTrue(initialAttention.baselineQuestions.all {
+                it.dependency.decision == AttentionDecision.INVESTIGATE &&
+                    it.dependency.evidence.isEmpty() && it.dependency.requirement.criterionIndexes.isEmpty()
+            })
             val request = AnalyzeRequirementsRequest(draft.hash)
             val analyzed = reopen().analyzeRequirements(draft.objectiveId, request)
             assertEquals(ConversationOperationStatus.RECORDED, analyzed.status, analyzed.diagnostic)
             val projection = assertNotNull(reopen().projection(id))
             val attention = assertNotNull(projection.requirementAttention)
+            assertEquals(initialAttention.baselineReference, attention.baselineReference)
+            assertEquals(initialAttention.baselineQuestions.map { it.dependency }, attention.baselineQuestions.map { it.dependency })
             assertNull(attention.assignment)
-            assertEquals(listOf("BEHAVIOR", "PROHIBITION", "UNSPECIFIED"), attention.obligations.map { it.claim.capability })
-            assertEquals("never send them online.", attention.obligations[1].purpose)
+            assertEquals(listOf("BEHAVIOR", "UNSPECIFIED"), attention.obligations.map { it.claim.capability })
+            assertEquals("Export records; never send them online.", attention.obligations[0].purpose)
             assertTrue(attention.passages.all { draft.sourceMessageHash in it.messageReference })
             assertTrue("Unrelated title" !in prompts.single() && "never send them online." in prompts.single())
+            assertTrue("SECRET_EXTERNAL_AUTHORITY" in prompts.single())
+            val candidate = attention.conceptCandidates.single()
+            val receipt = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
+            assertEquals("Export records; never send them online.", candidate.quote)
+            assertEquals(attention.passages[0].messageReference, candidate.messageReference)
+            assertEquals(receipt.hash, candidate.analysisReference)
+            val review = assertNotNull(attention.actionReview)
+            assertEquals(listOf("Export records", "send them online", "Choose a format"), review.actions.map { it.quote })
+            assertEquals("Export records; never send them online.", review.actions[1].clauseQuote)
+            assertEquals(listOf(review.questions.single()), review.actions[0].questions)
+            assertTrue(review.actions[1].questions.isEmpty())
+            assertEquals("never", review.actions[1].qualifiers.single().quote)
+            assertEquals("prohibits sending", review.actions[1].qualifiers.single().relationship)
+            assertEquals(attention.passages[0].messageReference, review.actions[0].messageReference)
+            assertEquals(attention.passages[1].messageReference, review.questions.single().messageReference)
+            assertEquals(receipt.hash, review.actions[0].analysisReference)
+            assertEquals(listOf(1), review.dependencies[1].dependsOn)
+            assertTrue(review.dependencies[2].dependsOn.isEmpty())
+            assertEquals("Which format meets the constraints?", review.next?.requirement?.purpose)
+            assertTrue(review.dependencies.all { it.decision == AttentionDecision.INVESTIGATE &&
+                it.prerequisites.all { dependency -> dependency.evidence.isEmpty() } })
+            assertEquals(initialAttention.baselineReference, candidate.baselineReference)
+            assertTrue(attention.baselineQuestions.filter { it.practice.id in candidate.practiceIds }.all {
+                it.candidateConcepts == listOf(candidate) && it.dependency.decision == AttentionDecision.INVESTIGATE &&
+                    it.dependency.evidence.isEmpty()
+            })
+            val hashes = requireNotNull(receipt.requirementPracticeHashes)
+            val invalidated = receipt.conceptCandidates(attention.passages,
+                hashes + ("AUTHORITY_INTEGRITY" to "e".repeat(64))).single()
+            assertEquals(listOf("SECRET_EXTERNAL_AUTHORITY"), invalidated.practiceIds)
+            assertEquals(listOf("AUTHORITY_INTEGRITY"), invalidated.stalePracticeIds)
+            assertEquals(candidate.name, invalidated.name)
+            assertEquals(invalidated, receipt.conceptCandidates(attention.passages, hashes - "AUTHORITY_INTEGRITY").single())
             assertEquals(draft, projection.objectives.single())
             assertTrue(projection.commands.isEmpty())
             assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId, request).status)
             val revised = reopen().submitMessage(id, SubmitConversationMessageRequest("refine-request", 3, "Use CSV.",
                 draft.objectiveId, intent = MESSAGE_INTENT_OBJECTIVE_REFINEMENT, expectedObjectiveHash = draft.hash))
             val changed = assertNotNull(revised.projection?.requirementAttention)
+            assertEquals(initialAttention.baselineReference, changed.baselineReference)
+            assertTrue(changed.baselineQuestions.all {
+                it.dependency.requirement.claim.scope != initialAttention.baselineQuestions.first().dependency.requirement.claim.scope
+            })
             assertEquals("Use CSV.", changed.passages.last().text)
             assertTrue(changed.obligations.isEmpty())
+            assertTrue(changed.conceptCandidates.isEmpty())
+            assertNull(changed.actionReview)
             assertNotNull(changed.assignment)
             assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId, request).status)
             assertEquals(2, prompts.size)
@@ -370,7 +429,7 @@ class ConversationConductorTest {
     }
 
     @Test
-    fun `intake sends mandatory clause schema to Ollama and independently rejects missing role`() = runBlocking {
+    fun `intake sends mandatory clause schema and GPT OSS final channel while honoring explicit format`() = runBlocking {
         val requests = mutableListOf<String>()
         val engine = MockEngine { request ->
             requests += (request.body as TextContent).text
@@ -380,21 +439,120 @@ class ConversationConductorTest {
             )
         }
         val catalog = defaultLocalModelProviderCatalog()
-        CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single(), engine = engine).use { provider ->
-            val conductor = service(TransientConversationStore(), ModelConversationInterpreter(listOf(provider)))
+        val binding = catalog.bindings.single().copy(model = "gpt-oss:120b")
+        val formats = listOf(binding to true, binding.copy(configuration = binding.configuration + ("input.format" to "raw")) to false)
+        formats.forEachIndexed { index, (candidate, finalChannel) ->
+            CatalogModelProvider(catalog.endpoints.single(), candidate, engine = engine).use { provider ->
+                val conductor = service(TransientConversationStore(), ModelConversationInterpreter(listOf(provider)))
+                val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
+                val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,
+                    "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
+                val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+                assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
+                assertTrue("MISSING_FIELD at clauses[0].role" in result.diagnostic, result.diagnostic)
+                assertEquals(index + 1, requests.size)
+                val payload = Json.parseToJsonElement(requests.last()).jsonObject
+                val prompt = payload.getValue("prompt").jsonPrimitive.content
+                assertEquals(finalChannel, prompt.endsWith("<|start|>assistant<|channel|>final<|message|>"))
+                if (!finalChannel) assertTrue(prompt.startsWith("What actions and concepts"))
+                assertEquals("false", payload.getValue("think").jsonPrimitive.content)
+                val root = payload.getValue("format").jsonObject
+                assertEquals(listOf("clauses"), root.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+                val branches = root.getValue("properties").jsonObject.getValue("clauses").jsonObject
+                    .getValue("items").jsonObject.getValue("oneOf").jsonArray
+                assertEquals(2, branches.size)
+                val expectedUncertain = setOf("ASSUMPTION", "UNSPECIFIED", "AMBIGUITY")
+                val seenRoles = mutableSetOf<String>()
+                branches.forEach { branch ->
+                    val clause = branch.jsonObject
+                    assertEquals("false", clause.getValue("additionalProperties").jsonPrimitive.content)
+                    val fields = clause.getValue("properties").jsonObject
+                    val roles = fields.getValue("role").jsonObject.getValue("enum").jsonArray.map { it.jsonPrimitive.content }.toSet()
+                    assertTrue(seenRoles.intersect(roles).isEmpty())
+                    seenRoles.addAll(roles)
+                    val required = clause.getValue("required").jsonArray.map { it.jsonPrimitive.content }
+                    val question = fields.getValue("question").jsonObject
+                    assertEquals("array", fields.getValue("actions").jsonObject.getValue("type").jsonPrimitive.content)
+                    if (roles == expectedUncertain) {
+                        assertEquals(listOf("passage", "quote", "role", "concepts", "actions", "question", "questionTargets"), required)
+                        assertEquals("string", question.getValue("type").jsonPrimitive.content)
+                        assertEquals("1", question.getValue("minLength").jsonPrimitive.content)
+                        assertEquals("array", fields.getValue("questionTargets").jsonObject.getValue("type").jsonPrimitive.content)
+                    } else {
+                        assertEquals(listOf("passage", "quote", "role", "concepts", "actions"), required)
+                        assertEquals("null", question.getValue("type").jsonPrimitive.content)
+                        assertEquals("null", fields.getValue("questionTargets").jsonObject.getValue("type").jsonPrimitive.content)
+                    }
+                }
+                assertEquals(RequirementRole.entries.map { it.name }.toSet(), seenRoles)
+            }
+        }
+    }
+
+    @Test
+    fun `opted in intake trace captures provider request generation and coverage failure locally`() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("orchard-intake-trace-")
+        try {
+            val response = """{"clauses":[{"passage":0,"quote":"Keep","role":"BEHAVIOR","concepts":[],"actions":[]}]}"""
+            val engine = MockEngine {
+                respond(
+                    """{"response":${Json.encodeToString(response)},"thinking":"private reasoning","done":true}""",
+                    headers = headersOf(HttpHeaders.ContentType, "application/json"),
+                )
+            }
+            val catalog = defaultLocalModelProviderCatalog()
+            CatalogModelProvider(catalog.endpoints.single(), catalog.bindings.single(), engine = engine).use { provider ->
+                val conductor = ConversationConductorService(
+                    TransientConversationStore(), ModelConversationInterpreter(listOf(provider)),
+                    ConversationCapabilityRegistry(emptyList()), modelBoundaryTraces = ModelBoundaryTraceStore(directory),
+                )
+                val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
+                val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,
+                    "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
+                val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+                assertEquals(ConversationOperationStatus.REJECTED, result.status)
+                assertTrue(result.diagnostic.contains("matched 4 of 10 UTF-16 units; next passage end"))
+                assertTrue("private reasoning" !in result.toString())
+                val path = Files.list(directory).use { it.toList().single() }
+                assertTrue(path.fileName.toString().startsWith("requirements-$id-${draft.objectiveId}-"))
+                val events = Files.readAllLines(path).map { Json.decodeFromString<ModelBoundaryTraceEvent>(it) }
+                assertEquals(listOf("REQUIREMENT_START", "REQUIREMENT_REQUEST", "PROVIDER_REQUEST", "PROVIDER_RESPONSE",
+                    "MODEL_GENERATION", "REQUIREMENT_DECODE", "REQUIREMENT_VALIDATION"), events.map { it.stage })
+                assertEquals(draft.hash, events.first().details["objectiveHash"])
+                assertTrue("Keep data." in events[1].payload)
+                assertTrue("Keep data." in events[2].payload && "\"format\"" in events[2].payload)
+                assertEquals("", events[3].payload)
+                assertEquals(response, events[4].payload)
+                assertEquals("true", events[4].details["providerCompleted"])
+                assertEquals("PASS", events[5].payload)
+                assertTrue("matched 4 of 10 UTF-16 units" in events[6].payload)
+                assertTrue(events.none { "private reasoning" in it.payload })
+                assertTrue(result.projection?.commands?.isEmpty() == true)
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `intake trace failure blocks dispatch and is reported as storage unavailable`() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("orchard-intake-trace-full-")
+        try {
+            val prompts = mutableListOf<String>()
+            val conductor = ConversationConductorService(
+                TransientConversationStore(), localInterpreter(prompts, ArrayDeque()),
+                ConversationCapabilityRegistry(emptyList()), modelBoundaryTraces = ModelBoundaryTraceStore(directory, maxTraceBytes = 1),
+            )
             val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
             val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,
                 "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
             val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
-            assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
-            assertTrue("MISSING_FIELD at clauses[0].role" in result.diagnostic, result.diagnostic)
-            val root = Json.parseToJsonElement(requests.single()).jsonObject.getValue("format").jsonObject
-            assertEquals(listOf("clauses"), root.getValue("required").jsonArray.map { it.jsonPrimitive.content })
-            val clause = root.getValue("properties").jsonObject.getValue("clauses").jsonObject.getValue("items").jsonObject
-            assertEquals("false", clause.getValue("additionalProperties").jsonPrimitive.content)
-            assertEquals(listOf("passage", "quote", "role"), clause.getValue("required").jsonArray.map { it.jsonPrimitive.content })
-            val roles = clause.getValue("properties").jsonObject.getValue("role").jsonObject.getValue("enum").jsonArray
-            assertEquals(RequirementRole.entries.map { it.name }, roles.map { it.jsonPrimitive.content })
+            assertEquals(ConversationOperationStatus.STORAGE_UNAVAILABLE, result.status)
+            assertTrue(prompts.isEmpty())
+            assertEquals(draft, result.projection?.objectives?.single())
+            assertTrue(result.projection?.commands?.isEmpty() == true)
+        } finally {
+            directory.toFile().deleteRecursively()
         }
     }
 
@@ -409,7 +567,45 @@ class ConversationConductorTest {
                 """{"clauses":[],"private":"secret"}""" to "UNKNOWN_FIELD at root",
                 """{"clauses":[{"passage":[],"quote":"private","role":"OUTCOME"}]}""" to "EXPECTED_INTEGER at clauses[0].passage",
                 """{"clauses":[{"passage":0,"quote":"Keep data.","role":"private"}]}""" to "INVALID_ROLE at clauses[0].role",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR"}]}""" to
+                    "MISSING_FIELD at clauses[0].concepts",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[]}]}""" to
+                    "MISSING_FIELD at clauses[0].actions",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"Which?","concepts":[],"actions":[]}]}""" to
+                    "MISSING_FIELD at clauses[0].questionTargets",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"Which?","concepts":[],"actions":[],"questionTargets":[{"passage":0}]}]}""" to
+                    "MISSING_FIELD at clauses[0].questionTargets[0].action",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[{"rationale":"x","practiceIds":[]}]}]}""" to
+                    "MISSING_FIELD at clauses[0].concepts[0].name",
                 """{"clauses":[]}""" to "VALIDATION: Incomplete coverage",
+                """{"clauses":[{"passage":1,"quote":"Keep data.","role":"BEHAVIOR","concepts":[],"actions":[]}]}""" to
+                    "VALIDATION: Incomplete coverage of requirement 0: matched 0 of 10 UTF-16 units; next passage 1.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[],"actions":[]},{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[],"actions":[]}]}""" to
+                    "VALIDATION: Altered or misplaced wording in requirement 0, clause 1",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"ASSUMPTION","concepts":[],"actions":[],"questionTargets":[]}]}""" to
+                    "VALIDATION: Missing or blank uncertainty question for ASSUMPTION in requirement 0, clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"  ","concepts":[],"actions":[],"questionTargets":[]}]}""" to
+                    "VALIDATION: Missing or blank uncertainty question for AMBIGUITY in requirement 0, clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"PROHIBITION","question":"private","concepts":[],"actions":[]}]}""" to
+                    "VALIDATION: Unexpected uncertainty question for PROHIBITION in requirement 0, clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":["INVENTED"]}]}]}""" to
+                    "VALIDATION: Invalid concept candidate or practice reference",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":[]},{"name":" storage ","rationale":"Records","practiceIds":[]}]}]}""" to
+                    "VALIDATION: Invalid concept candidate or practice reference",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":["AUTHORITY_INTEGRITY","AUTHORITY_INTEGRITY"]}]}]}""" to
+                    "VALIDATION: Invalid concept candidate or practice reference",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"private","qualifiers":[]}],"concepts":[]}]}""" to
+                    "VALIDATION: Invalid action source in clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"Keep","qualifiers":[]},{"quote":"Keep","qualifiers":[]}],"concepts":[]}]}""" to
+                    "VALIDATION: Invalid actions in clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"data","qualifiers":[]},{"quote":"Keep","qualifiers":[]}],"concepts":[]}]}""" to
+                    "VALIDATION: Invalid action source in clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"Keep","qualifiers":[{"quote":"private","relationship":"unsupported"}]}],"concepts":[]}]}""" to
+                    "VALIDATION: Invalid action qualifier in clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"Which?","actions":[{"quote":"Keep","qualifiers":[]}],"questionTargets":[{"passage":1,"action":"Keep"}],"concepts":[]}]}""" to
+                    "VALIDATION: Unknown or ambiguous question target in clause 0.",
+                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"questionTargets":[],"concepts":[]}]}""" to
+                    "VALIDATION: Unexpected question targets in clause 0.",
                 "{}" to "BUDGET_EXCEEDED: completionTokens",
             )) {
                 val tokens = if (output == "{}") 4001 else 60
@@ -423,7 +619,7 @@ class ConversationConductorTest {
                 assertEquals(ConversationOperationStatus.REJECTED, result.status)
                 val projection = assertNotNull(reopen().projection(id))
                 val failure = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS_FAILED }
-                assertTrue("RequirementAnalysis/v1 $reason" in failure.summary, failure.summary)
+                assertTrue("$REQUIREMENT_CONTRACT $reason" in failure.summary, failure.summary)
                 assertTrue("private" !in projection.toString())
                 val provenance = assertNotNull(failure.modelProvenance)
                 assertEquals(conversationAuthorityHash(output), provenance.outputHash)
@@ -444,7 +640,7 @@ class ConversationConductorTest {
         for (quote in listOf("Keep", "Delete data.", "Keep data. Add tracking.")) {
             val prompts = mutableListOf<String>()
             val interpreter = localInterpreter(prompts, ArrayDeque(listOf(
-                """{"clauses":[{"passage":0,"quote":"$quote","role":"BEHAVIOR"}]}""",
+                """{"clauses":[{"passage":0,"quote":"$quote","role":"BEHAVIOR","concepts":[],"actions":[]}]}""",
             )))
             val conductor = service(TransientConversationStore(), interpreter)
             val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId

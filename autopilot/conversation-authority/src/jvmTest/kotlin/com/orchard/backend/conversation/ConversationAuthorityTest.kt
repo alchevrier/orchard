@@ -4,8 +4,26 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 class ConversationAuthorityTest {
+    @Test
+    fun `legacy requirement activity retains its serialized identity`() {
+        val legacy = """{"activityId":1,"conversationId":1,"objectiveId":1,"kind":"ATTENTION","summary":"Candidate.","authorityType":"REQUIREMENT_ANALYSIS","authorityId":"1","authorityHash":"${"b".repeat(64)}","recordedAt":"$NOW","hash":"${"a".repeat(64)}","requirementClauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR"}]}"""
+        val activity = Json.decodeFromString<ConversationActivity>(legacy)
+        assertEquals(legacy, Json.encodeToString(activity))
+    }
+
+    @Test
+    fun `concept-only requirement activity retains its serialized identity`() {
+        val legacy = """{"activityId":1,"conversationId":1,"objectiveId":1,"kind":"ATTENTION","summary":"Candidate.","authorityType":"REQUIREMENT_ANALYSIS","authorityId":"1","authorityHash":"${"b".repeat(64)}","recordedAt":"$NOW","hash":"${"a".repeat(64)}","requirementClauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[{"name":"Storage","rationale":"Records","practiceIds":[]}]}]}"""
+        val activity = Json.decodeFromString<ConversationActivity>(legacy)
+        assertEquals(legacy, Json.encodeToString(activity))
+        assertEquals(null, requirementRelationshipError(requireNotNull(activity.requirementClauses), requireActions = false))
+        assertEquals(null, activity.requirementBaselineReference)
+    }
+
     @Test
     fun `conversation ledger replays ordered messages objectives commands and correlation`() {
         val directory = createTempDirectory("orchard-conversation-")

@@ -370,6 +370,7 @@ class PilotServiceTest {
                     ConversationInterpretation("DISCUSS", "Candidate"),
                     requirementClauses = listOf(com.orchard.backend.conversation.RequirementClause(
                         0, context.requirementPassages.single(), com.orchard.backend.conversation.RequirementRole.OUTCOME,
+                        concepts = emptyList(), actions = emptyList(),
                     )),
                 )
             }

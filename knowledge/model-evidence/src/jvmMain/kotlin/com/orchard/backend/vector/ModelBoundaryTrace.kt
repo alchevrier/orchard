@@ -61,6 +61,9 @@ class ModelBoundaryTraceStore(
     fun newGenesisTrace(projectId: Int): ModelBoundaryTrace =
         ModelBoundaryTrace(this, "genesis-$projectId-${UUID.randomUUID()}", null, projectId)
 
+    fun newRequirementTrace(conversationId: Long, objectiveId: Long): ModelBoundaryTrace =
+        ModelBoundaryTrace(this, "requirements-$conversationId-$objectiveId-${UUID.randomUUID()}", null)
+
     @Synchronized
     internal fun append(
         trace: ModelBoundaryTrace,
@@ -75,7 +78,8 @@ class ModelBoundaryTraceStore(
                 val count = Files.list(directory).use { entries ->
                     entries.filter {
                         val name = it.fileName.toString()
-                        (name.startsWith("analysis-") || name.startsWith("genesis-")) && name.endsWith(".jsonl")
+                        (name.startsWith("analysis-") || name.startsWith("genesis-") ||
+                            name.startsWith("requirements-")) && name.endsWith(".jsonl")
                     }.count()
                 }
                 if (count >= maxTraces) throw IOException("Trace file quota reached ($maxTraces); archive diagnostics before continuing")
