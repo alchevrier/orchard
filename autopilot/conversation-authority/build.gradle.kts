@@ -7,6 +7,7 @@ kotlin {
     jvm()
     sourceSets {
         jvmMain.dependencies {
+            implementation(project(":attention-core"))
             implementation(project(":ledger-io"))
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
         }

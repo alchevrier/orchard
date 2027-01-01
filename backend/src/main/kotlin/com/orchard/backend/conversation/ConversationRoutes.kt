@@ -1,6 +1,8 @@
 package com.orchard.backend.conversation
 
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.plugins.BadRequestException
+import io.ktor.server.plugins.ContentTransformationException
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -78,6 +80,24 @@ fun Route.conversationRoutes(conductor: ConversationConductorService) {
             return@post
         }
         val result = conductor.controlObjective(objectiveId, request)
+        call.respond(conversationStatus(result.status), result.toApiResponse())
+    }
+    post("/api/conversation-objectives/{objectiveId}/open-question-review") {
+        val objectiveId = call.parameters["objectiveId"]?.toLongOrNull()
+        if (objectiveId == null || objectiveId <= 0) {
+            call.respond(HttpStatusCode.BadRequest)
+            return@post
+        }
+        val request = try {
+            call.receive<ReviewIntakeOpenQuestionRequest>()
+        } catch (_: ContentTransformationException) {
+            call.respond(HttpStatusCode.BadRequest)
+            return@post
+        } catch (_: BadRequestException) {
+            call.respond(HttpStatusCode.BadRequest)
+            return@post
+        }
+        val result = conductor.reviewIntakeOpenQuestion(objectiveId, request)
         call.respond(conversationStatus(result.status), result.toApiResponse())
     }
     get("/api/conversation-objectives/{objectiveId}/setup") {

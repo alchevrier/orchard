@@ -1,5 +1,10 @@
 package com.orchard.backend.conversation
 
+import com.orchard.backend.attention.IntakeOpenQuestionDisposition
+import com.orchard.backend.attention.IntakeQuestionActionTargetCandidate
+import com.orchard.backend.attention.IntakeQuestionReviewKind
+import com.orchard.backend.attention.isSourceNonProductAction
+import com.orchard.backend.attention.uniqueSourceQuoteOffset
 import com.orchard.backend.ledger.loadRecoverableJsonl
 import com.orchard.backend.ledger.sha256Utf8
 import java.nio.ByteBuffer
@@ -19,7 +24,13 @@ const val MESSAGE_ROLE_SYSTEM = "SYSTEM"
 
 const val MESSAGE_INTENT_STANDARD = "STANDARD"
 const val MESSAGE_INTENT_ADVISORY = "ADVISORY"
+const val MESSAGE_INTENT_PROJECT_INTAKE = "PROJECT_INTAKE"
 const val MESSAGE_INTENT_OBJECTIVE_REFINEMENT = "OBJECTIVE_REFINEMENT"
+const val MESSAGE_INTENT_INTAKE_ANSWER = "INTAKE_ANSWER"
+const val MESSAGE_INTENT_SCOPED_INTAKE_REFINEMENT = "SCOPED_INTAKE_REFINEMENT"
+
+fun isScopedIntakeIntent(intent: String): Boolean =
+    intent == MESSAGE_INTENT_INTAKE_ANSWER || intent == MESSAGE_INTENT_SCOPED_INTAKE_REFINEMENT
 
 const val OBJECTIVE_CANDIDATE = "CANDIDATE"
 const val OBJECTIVE_AWAITING_ADMISSION = "AWAITING_ADMISSION"
@@ -41,6 +52,8 @@ const val COMMAND_REJECTED = "REJECTED"
 const val ACTIVITY_INFO = "INFO"
 const val ACTIVITY_ATTENTION = "ATTENTION"
 const val ACTIVITY_TERMINAL = "TERMINAL"
+const val REQUIREMENT_ANALYSIS = "REQUIREMENT_ANALYSIS"
+const val INTAKE_OPEN_QUESTION_REVIEW = "INTAKE_OPEN_QUESTION_REVIEW"
 
 @Serializable
 data class Conversation(
@@ -67,6 +80,8 @@ data class ConversationMessage(
     val hash: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val intent: String = MESSAGE_INTENT_STANDARD,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val intakeTarget: String? = null,
 )
 
 @Serializable
@@ -165,6 +180,7 @@ data class ConversationModelProvenance(
 @Serializable
 enum class RequirementRole {
     OUTCOME, BEHAVIOR, QUALITY, CONSTRAINT, PROHIBITION, ACCEPTANCE, DECISION, ASSUMPTION, UNSPECIFIED, AMBIGUITY,
+    CONVERSATION_INSTRUCTION,
 }
 
 @Serializable
@@ -181,16 +197,63 @@ data class RequirementQualifier(
 )
 
 @Serializable
-data class RequirementAction(
+data class RequirementDataModelAttribute(
+    val name: String,
     val quote: String,
-    val qualifiers: List<RequirementQualifier>,
+    val rationale: String,
 )
 
 @Serializable
+enum class RequirementDataModelAttributeState {
+    UNSPECIFIED, NONE_REQUIRED, STATED,
+}
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
+data class RequirementDataModelCandidate(
+    val name: String,
+    val quote: String,
+    val rationale: String,
+    val attributes: List<RequirementDataModelAttribute>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val attributeState: RequirementDataModelAttributeState? = null,
+)
+
+@Serializable
+data class RequirementActionModelTarget(
+    val passage: Int,
+    val modelQuote: String,
+    val relationship: String,
+)
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
+data class RequirementAction(
+    val quote: String,
+    val qualifiers: List<RequirementQualifier>,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val modelTargets: List<RequirementActionModelTarget>? = null,
+)
+
+@Serializable
+@OptIn(ExperimentalSerializationApi::class)
 data class RequirementQuestionTarget(
     val passage: Int,
-    val action: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val action: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val modelQuote: String? = null,
 )
+
+@Serializable
+data class RequirementActionLink(
+    val passage: Int,
+    val action: String,
+    val relationship: String,
+)
+
+const val MAX_INTAKE_OPEN_QUESTIONS = 8
+const val MAX_INTAKE_OPEN_QUESTION_LENGTH = 500
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
@@ -205,39 +268,126 @@ data class RequirementClause(
     val actions: List<RequirementAction>? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val questionTargets: List<RequirementQuestionTarget>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val actionLinks: List<RequirementActionLink>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val models: List<RequirementDataModelCandidate>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val openQuestions: List<String> = emptyList(),
 )
 
 fun requirementRelationshipError(clauses: List<RequirementClause>, requireActions: Boolean): String? {
-    if (!requireActions && clauses.all { it.actions == null && it.questionTargets == null }) return null
+    if (!requireActions && clauses.all {
+            it.actions == null && it.questionTargets == null && it.actionLinks == null && it.models == null && it.openQuestions.isEmpty()
+        }) return null
     val uncertain = setOf(RequirementRole.ASSUMPTION, RequirementRole.UNSPECIFIED, RequirementRole.AMBIGUITY)
     for ((index, clause) in clauses.withIndex()) {
         val actions = clause.actions ?: return "Missing action list in clause $index."
+        if (clause.role == RequirementRole.CONVERSATION_INSTRUCTION &&
+            (clause.question != null || actions.isNotEmpty() || !clause.models.isNullOrEmpty() ||
+                !clause.concepts.isNullOrEmpty() || clause.openQuestions.isNotEmpty())
+        ) return "Conversation instruction cannot declare product candidates in clause $index."
+        val openQuestions = clause.openQuestions
+        if (openQuestions.size > MAX_INTAKE_OPEN_QUESTIONS ||
+            openQuestions.map(String::lowercase).distinct().size != openQuestions.size ||
+            openQuestions.any { it.isBlank() || it != it.trim() || it.length > MAX_INTAKE_OPEN_QUESTION_LENGTH ||
+                it.equals(clause.question?.trim(), ignoreCase = true) }
+        ) return "Invalid optional open questions in clause $index."
         if (actions.size > 8 || actions.map { it.quote }.distinct().size != actions.size) return "Invalid actions in clause $index."
+        val models = clause.models
+        if (requireActions && models == null) return "Missing data model candidates in clause $index."
+        if (models != null && (models.size > 8 ||
+                models.map { it.name.trim().lowercase() }.distinct().size != models.size)) {
+            return "Invalid data model candidates in clause $index."
+        }
+        for (model in models.orEmpty()) {
+            if (requireActions && model.attributeState == null) return "Missing data model attribute state in clause $index."
+            if (model.name.isBlank() || model.name != model.name.trim() || model.name.length > 120 ||
+                model.rationale.isBlank() || model.rationale.length > 500 ||
+                uniqueSourceQuoteOffset(clause.quote, model.quote) == null ||
+                model.attributes.size > 8 ||
+                model.attributes.map { it.name.trim().lowercase() }.distinct().size != model.attributes.size ||
+                when (model.attributeState) {
+                    RequirementDataModelAttributeState.UNSPECIFIED, RequirementDataModelAttributeState.NONE_REQUIRED ->
+                        model.attributes.isNotEmpty()
+                    RequirementDataModelAttributeState.STATED -> model.attributes.isEmpty()
+                    null -> false
+                } ||
+                model.attributes.any { attribute ->
+                    attribute.name.isBlank() || attribute.name != attribute.name.trim() || attribute.name.length > 120 ||
+                        attribute.rationale.isBlank() || attribute.rationale.length > 500 ||
+                        uniqueSourceQuoteOffset(clause.quote, attribute.quote) == null
+                }) return "Invalid data model candidate in clause $index."
+        }
         var previous = -1
         for (action in actions) {
-            val quote = action.quote
-            val offset = clause.quote.indexOf(quote)
-            if (quote.isBlank() || quote != quote.trim() || offset < 0 ||
-                clause.quote.lastIndexOf(quote) != offset || offset <= previous) return "Invalid action source in clause $index."
+            val offset = uniqueSourceQuoteOffset(clause.quote, action.quote)
+            if (offset == null || offset <= previous) return "Invalid action source in clause $index."
             previous = offset
             if (action.qualifiers.size > 8 || action.qualifiers.map { it.quote }.distinct().size != action.qualifiers.size ||
-                action.qualifiers.any { it.quote.isBlank() || it.quote != it.quote.trim() || it.quote !in clause.quote ||
-                    clause.quote.indexOf(it.quote) != clause.quote.lastIndexOf(it.quote) ||
+                action.qualifiers.any { uniqueSourceQuoteOffset(clause.quote, it.quote) == null ||
                     it.relationship.isBlank() || it.relationship != it.relationship.trim() || it.relationship.length > 256 }) {
                 return "Invalid action qualifier in clause $index."
+            }
+            val modelTargets = action.modelTargets
+            if (requireActions && modelTargets == null) return "Missing action model targets in clause $index."
+            if (modelTargets != null && (modelTargets.size > 8 ||
+                    modelTargets.map { it.passage to it.modelQuote }.distinct().size != modelTargets.size)) {
+                return "Invalid action model targets in clause $index."
+            }
+            for (target in modelTargets.orEmpty()) {
+                if (target.modelQuote.isBlank() || target.modelQuote != target.modelQuote.trim() ||
+                    target.relationship.isBlank() || target.relationship != target.relationship.trim() ||
+                    target.relationship.length > 256 || clauses.sumOf { source ->
+                        if (source.passage == target.passage) source.models.orEmpty().count { it.quote == target.modelQuote } else 0
+                    } != 1) return "Unknown or invalid action model target in clause $index."
             }
         }
         val targets = clause.questionTargets
         if (clause.role in uncertain) {
             if (targets == null) return "Missing question targets in clause $index."
             if (targets.size > 8 || targets.distinct().size != targets.size) return "Invalid question targets in clause $index."
-            for (target in targets) {
-                if (clauses.sumOf { source ->
-                        if (source.passage == target.passage) source.actions.orEmpty().count { it.quote == target.action } else 0
-                    } != 1) return "Unknown or ambiguous question target in clause $index."
+            for ((targetIndex, target) in targets.withIndex()) {
+                val actionTarget = target.action
+                val modelTarget = target.modelQuote
+                if ((actionTarget == null) == (modelTarget == null)) return "Invalid question target in clause $index."
+                if (actionTarget != null) {
+                    if (actionTarget.isBlank()) return "Blank question action target $targetIndex in clause $index."
+                    if (actionTarget != actionTarget.trim()) {
+                        return "Question action target $targetIndex in clause $index has surrounding whitespace."
+                    }
+                    val matches = clauses.sumOf { source ->
+                        if (source.passage == target.passage) source.actions.orEmpty().count { it.quote == actionTarget } else 0
+                    }
+                    if (matches == 0) {
+                        return "Question action target $targetIndex in clause $index has no match in passage ${target.passage}."
+                    }
+                    if (matches > 1) {
+                        return "Question action target $targetIndex in clause $index is ambiguous in passage ${target.passage}: $matches matches."
+                    }
+                }
+                if (modelTarget != null && (modelTarget.isBlank() || modelTarget != modelTarget.trim() ||
+                        clauses.sumOf { source ->
+                            if (source.passage == target.passage) source.models.orEmpty().count { it.quote == modelTarget } else 0
+                        } != 1)) return "Unknown or ambiguous question model target in clause $index."
             }
         } else if (targets != null) {
             return "Unexpected question targets in clause $index."
+        }
+        val links = clause.actionLinks
+        if (clause.role == RequirementRole.DECISION) {
+            if (requireActions && links == null) return "Missing decision action links in clause $index."
+            if (links != null && (links.size > 8 || links.distinct().size != links.size)) {
+                return "Invalid decision action links in clause $index."
+            }
+            for (link in links.orEmpty()) {
+                if (link.relationship.isBlank() || link.relationship != link.relationship.trim() ||
+                    link.relationship.length > 256 || clauses.sumOf { source ->
+                        if (source.passage == link.passage) source.actions.orEmpty().count { it.quote == link.action } else 0
+                    } != 1) return "Unknown or invalid decision action target in clause $index."
+            }
+        } else if (links != null) {
+            return "Unexpected decision action links in clause $index."
         }
     }
     return null
@@ -263,7 +413,70 @@ data class ConversationActivity(
     val requirementBaselineReference: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val requirementPracticeHashes: Map<String, String>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val intakeOpenQuestionReview: IntakeOpenQuestionReview? = null,
 )
+
+@Serializable
+data class IntakeQuestionSourceAnswer(val messageId: Long, val messageHash: String, val quote: String)
+
+@Serializable
+data class IntakeOpenQuestionReview(
+    val analysisReference: String,
+    val clauseIndex: Int,
+    val questionIndex: Int,
+    val disposition: IntakeOpenQuestionDisposition,
+    val rationale: String,
+    val actor: String,
+    val affectedActions: List<IntakeQuestionActionTargetCandidate> = emptyList(),
+    val sourceAnswer: IntakeQuestionSourceAnswer? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val kind: IntakeQuestionReviewKind = IntakeQuestionReviewKind.OPEN,
+) {
+    fun sameQuestion(other: IntakeOpenQuestionReview): Boolean =
+        analysisReference == other.analysisReference && kind == other.kind &&
+            clauseIndex == other.clauseIndex && questionIndex == other.questionIndex
+
+    fun question(clause: RequirementClause): String? = when (kind) {
+        IntakeQuestionReviewKind.OPEN -> clause.openQuestions.getOrNull(questionIndex)
+        IntakeQuestionReviewKind.SOURCE_UNCERTAINTY -> clause.question.takeIf { questionIndex == 0 }
+    }
+
+    fun validationError(
+        clauses: List<RequirementClause>,
+        sourceMessages: List<ConversationMessage>,
+    ): String? {
+        if (clauses.getOrNull(clauseIndex)?.let(::question) == null) {
+            return "The review must cite a question of the specified kind in the selected analysis."
+        }
+        if (actor.isBlank() || rationale.isBlank() || rationale.length > 500) {
+            return "Review requires an actor and a rationale of at most 500 characters."
+        }
+        if (disposition == IntakeOpenQuestionDisposition.CONFIRMED_GAP) {
+            if (sourceAnswer != null || affectedActions.isEmpty() || affectedActions.size > 8 ||
+                affectedActions.distinct().size != affectedActions.size || affectedActions.any { target ->
+                    clauses.filter { it.passage == target.passage }.sumOf { clause ->
+                        clause.actions.orEmpty().count { it.quote == target.actionQuote }
+                    } != 1 || (kind == IntakeQuestionReviewKind.SOURCE_UNCERTAINTY && clauses.any { clause ->
+                        clause.passage == target.passage &&
+                            clause.actions.orEmpty().any { it.quote == target.actionQuote } &&
+                            (clause.role in setOf(RequirementRole.PROHIBITION, RequirementRole.ACCEPTANCE) ||
+                                isSourceNonProductAction(clause.quote, target.actionQuote))
+                    })
+                }
+            ) return "A confirmed gap requires one or more distinct declared actions and no source answer."
+        } else if (affectedActions.isNotEmpty()) return "Only a confirmed gap can suspend actions."
+        if (disposition == IntakeOpenQuestionDisposition.ANSWERED_FROM_SOURCE) {
+            val answer = sourceAnswer ?: return "An answered question requires an exact quote from a current source message."
+            val source = sourceMessages.singleOrNull { it.messageId == answer.messageId && it.hash == answer.messageHash }
+            if (source == null || uniqueSourceQuoteOffset(source.content, answer.quote, requireTokenEdges = true) == null) {
+                return "The source answer quote is unavailable or ambiguous."
+            }
+        } else if (sourceAnswer != null) return "Only an answered question can cite a source answer."
+        return null
+    }
+}
 
 @Serializable
 data class ConversationEvent(
@@ -279,6 +492,53 @@ data class ConversationEvent(
     val activity: ConversationActivity? = null,
     val checksum: String,
 )
+
+fun ConversationObjectiveRevision.canRefineIntake(): Boolean =
+    state == OBJECTIVE_AWAITING_ADMISSION && projectId == null && dependencyObjectiveIds.isEmpty()
+
+fun List<ConversationEvent>.objectiveSource(objective: ConversationObjectiveRevision): ConversationMessage? =
+    asSequence().mapNotNull { it.message }.singleOrNull {
+        it.conversationId == objective.conversationId && it.messageId == objective.sourceMessageId &&
+            it.hash == objective.sourceMessageHash && it.role == MESSAGE_ROLE_USER
+    }
+
+fun List<ConversationEvent>.originalObjectiveSource(objective: ConversationObjectiveRevision): ConversationMessage? =
+    asSequence().mapNotNull { it.objective }.firstOrNull {
+        it.objectiveId == objective.objectiveId && it.conversationId == objective.conversationId && it.revision == 1
+    }?.let { objectiveSource(it) }
+
+fun List<ConversationEvent>.intakeRequirementReceipt(draft: ConversationObjectiveRevision): ConversationActivity? {
+    val receipts = asSequence().mapNotNull { it.activity }.filter {
+        it.objectiveId == draft.objectiveId && it.conversationId == draft.conversationId && it.authorityType == REQUIREMENT_ANALYSIS
+    }.groupBy { it.authorityHash }
+    val revisions = asReversed().asSequence().mapNotNull { it.objective }.filter {
+        it.objectiveId == draft.objectiveId && it.conversationId == draft.conversationId && it.revision <= draft.revision
+    }
+    for (revision in revisions) {
+        receipts[revision.hash]?.let { return it.singleOrNull()?.takeIf { receipt -> receipt.requirementClauses != null } }
+        if (objectiveSource(revision)?.let { isScopedIntakeIntent(it.intent) } != true) break
+    }
+    return null
+}
+
+fun List<ConversationEvent>.intakeSources(objective: ConversationObjectiveRevision): List<ConversationMessage> {
+    val messages = asSequence().mapNotNull { it.message }
+        .filter { it.conversationId == objective.conversationId && it.role == MESSAGE_ROLE_USER }
+        .associateBy { it.messageId }
+    val revisions = asSequence().mapNotNull { it.objective }.filter {
+        it.objectiveId == objective.objectiveId && it.conversationId == objective.conversationId && it.revision <= objective.revision
+    }
+    var previous: ConversationObjectiveRevision? = null
+    return revisions.mapNotNull { revision ->
+        val prior = previous
+        previous = revision
+        messages[revision.sourceMessageId]?.takeIf {
+            it.hash == revision.sourceMessageHash && (prior == null ||
+                revision.state == OBJECTIVE_AWAITING_ADMISSION && (it.intent == MESSAGE_INTENT_OBJECTIVE_REFINEMENT ||
+                    prior.outcome != revision.outcome || prior.constraints != revision.constraints))
+        }
+    }.distinctBy { it.messageId }.toList()
+}
 
 interface ConversationStore {
     fun events(): List<ConversationEvent>
@@ -471,6 +731,13 @@ private fun validateConversationEvent(existing: List<ConversationEvent>, event: 
             (it.conversationId == value.conversationId && it.clientMessageId == value.clientMessageId) }) { "Conversation message already exists" }
         value.replyToMessageId?.let { replyId -> require(messages.any { it.conversationId == value.conversationId && it.messageId == replyId }) }
         value.objectiveId?.let { objectiveId -> require(objectives.any { it.conversationId == value.conversationId && it.objectiveId == objectiveId }) }
+        if (isScopedIntakeIntent(value.intent)) {
+            val basis = objectives.lastOrNull { it.objectiveId == value.objectiveId && it.conversationId == value.conversationId }
+            require(value.role == MESSAGE_ROLE_USER && value.intakeTarget?.matches(SHA256) == true &&
+                basis?.state == OBJECTIVE_AWAITING_ADMISSION && basis.projectId == null && basis.dependencyObjectiveIds.isEmpty()) {
+                "Scoped intake input requires a target and an unbound objective awaiting admission."
+            }
+        } else require(value.intakeTarget == null) { "Only scoped intake input may name an intake target." }
         require(value.hash == newConversationMessage(value.copy(hash = "")).hash) { "Conversation message hash is invalid" }
     }
     event.objective?.let { value ->
@@ -487,6 +754,16 @@ private fun validateConversationEvent(existing: List<ConversationEvent>, event: 
         }
         require(value.dependencyObjectiveIds.all { dependency -> objectives.any { it.conversationId == value.conversationId && it.objectiveId == dependency } }) {
             "Conversation objective dependency is unavailable"
+        }
+        if (isScopedIntakeIntent(source.intent) && value.state == OBJECTIVE_AWAITING_ADMISSION &&
+            objectives.none { it.sourceMessageId == source.messageId }
+        ) {
+            require(prior != null && prior.state == OBJECTIVE_AWAITING_ADMISSION && source.objectiveId == prior.objectiveId &&
+                value.title == prior.title && value.outcome == prior.outcome && value.constraints == prior.constraints + source.content &&
+                value.projectId == prior.projectId && value.priority == prior.priority &&
+                value.dependencyObjectiveIds == prior.dependencyObjectiveIds) {
+                "Scoped intake revisions may only append the exact input to the existing proposal."
+            }
         }
         val latest = (objectives + value).groupBy { it.objectiveId }.mapValues { (_, revisions) -> revisions.maxBy { it.revision } }
         require(!hasDependencyCycle(latest)) { "Conversation objective dependency cycle is invalid" }
@@ -532,10 +809,29 @@ private fun validateConversationEvent(existing: List<ConversationEvent>, event: 
         require(value.hash == newConversationSummary(value.copy(hash = "")).hash) { "Conversation summary hash is invalid" }
     }
     event.activity?.let { value ->
+        if (value.authorityType == INTAKE_OPEN_QUESTION_REVIEW) {
+            val review = requireNotNull(value.intakeOpenQuestionReview) { "Open question review is missing." }
+            val basis = objectives.lastOrNull {
+                it.objectiveId == value.objectiveId && it.conversationId == value.conversationId
+            }
+            require(basis != null && basis.hash == value.authorityHash &&
+                basis.canRefineIntake() && existing.originalObjectiveSource(basis)?.intent == MESSAGE_INTENT_PROJECT_INTAKE &&
+                objectives.none { it.conversationId == value.conversationId && it.objectiveId != basis.objectiveId } &&
+                value.kind == ACTIVITY_ATTENTION && value.requirementClauses == null && value.modelProvenance == null) {
+                "Open question review must cite the current tentative objective and its analysis."
+            }
+            val analysis = existing.intakeRequirementReceipt(basis)
+            require(analysis?.hash == review.analysisReference) { "Open question review must cite the current intake analysis." }
+            val error = review.validationError(requireNotNull(analysis.requirementClauses), existing.intakeSources(basis))
+            require(error == null) { requireNotNull(error) }
+            require(activities.none { prior ->
+                prior.intakeOpenQuestionReview?.sameQuestion(review) == true
+            }) { "This open question has already been reviewed for the selected analysis." }
+        } else require(value.intakeOpenQuestionReview == null) { "Unexpected intake open question review." }
         value.requirementClauses?.let { clauses ->
             val basis = objectives.lastOrNull { it.objectiveId == value.objectiveId }
             require(basis != null && basis.conversationId == value.conversationId && basis.hash == value.authorityHash &&
-                basis.state == OBJECTIVE_AWAITING_ADMISSION && value.authorityType == "REQUIREMENT_ANALYSIS" &&
+                basis.state == OBJECTIVE_AWAITING_ADMISSION && value.authorityType == REQUIREMENT_ANALYSIS &&
                 clauses.isNotEmpty() && clauses.all { it.passage >= 0 && it.quote.isNotBlank() }) {
                 "Requirement analysis must cite the current tentative objective."
             }

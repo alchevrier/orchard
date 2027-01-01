@@ -29,15 +29,31 @@ import com.orchard.backend.vector.ModelProvider
 import com.orchard.backend.vector.ModelResponseFormat
 import com.orchard.backend.vector.CatalogModelProvider
 import com.orchard.backend.vector.defaultLocalModelProviderCatalog
+import com.orchard.backend.vector.accountModelOutput
 import com.orchard.backend.standards.defaultEngineeringPractices
 import com.orchard.backend.attention.AttentionDecision
+import com.orchard.backend.vector.DefaultModelExecutionProfiles
+import com.orchard.backend.attention.CapabilityDecision
+import com.orchard.backend.attention.IntakeOpenQuestionDisposition
+import com.orchard.backend.attention.IntakeQuestionActionTargetCandidate
+import com.orchard.backend.config.OrchardOperationMode
+import com.orchard.backend.knowledge.engineeringFoundations
+import com.orchard.backend.pilot.compilePilotIntake
 import com.orchard.backend.vector.ModelBoundaryTraceEvent
 import com.orchard.backend.vector.ModelBoundaryTraceStore
+import com.orchard.backend.workspaceApi
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
+import io.ktor.http.contentType
 import io.ktor.http.headersOf
+import io.ktor.server.testing.testApplication
 import com.orchard.backend.workspace.WorkspaceStore
 import com.orchard.backend.api.DocumentIntent
 import com.orchard.backend.workspace.ACTION_CREATE
@@ -51,8 +67,10 @@ import com.orchard.backend.workspace.ProjectGenesisStatus
 import com.orchard.backend.workspace.ProjectGenesisSubmission
 import java.util.concurrent.atomic.AtomicInteger
 import java.nio.file.Files
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -63,6 +81,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -158,6 +179,47 @@ class ConversationConductorTest {
         assertEquals(revision.revision + 1, refreshed.projectGenesis?.revision?.revision)
         assertTrue(refreshed.projectGenesis?.revision?.hash != revision.hash)
         assertNull(compiler.compile(store.events(), conversationId, null, registry.descriptors()).projectGenesis)
+    }
+
+    @Test
+    fun `requirement output budget uses the model tokenizer instead of rejecting by UTF-8 byte length`() = runBlocking {
+        val source = "A".repeat(2_200)
+        val concepts = (1..8).joinToString(",") { """{"name":"Concern $it","rationale":"${"A".repeat(500)}","practiceIds":[]}""" }
+        val output = """{"models":[],"passages":[{"sourceId":"R0","clauses":[{"span":"all","role":"BEHAVIOR","concepts":[$concepts],
+            "actions":[{"id":"A1","span":"all","qualifiers":[],"modelTargets":[]}]}]}]}"""
+        val binding = ModelBindingProfile("local-model", "ollama-local", "gpt-oss:120b",
+            131_072, setOf(MODEL_CAPABILITY_STRICT_JSON))
+        val accounting = accountModelOutput(output, binding)
+        assertTrue(output.encodeToByteArray().size > 4_000)
+        assertTrue(accounting.totalTokens < 4_000, accounting.toString())
+        val prompts = mutableListOf<String>()
+        val interpreter = localInterpreter(prompts, ArrayDeque(listOf(output)), accounting.totalTokens, binding, wireOutput = true)
+        val conductor = service(TransientConversationStore(), interpreter)
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Long exact requirement")).projection)
+            .conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "long-requirement", 1, source, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        )).projection).objectives.single()
+
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        assertEquals(1, assertNotNull(result.projection?.requirementAttention?.actionReview).actions.size)
+    }
+
+    @Test
+    fun `oversized source registry stops before provider dispatch`() = runBlocking {
+        val prompts = mutableListOf<String>()
+        val conductor = service(TransientConversationStore(), localInterpreter(prompts, ArrayDeque()))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Large request")).projection).conversation.conversationId
+        val source = "X ".repeat(4_000).trimEnd()
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "large-registry", 1, source, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        )).projection).objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertTrue("$REQUIREMENT_CONTRACT BUDGET_EXCEEDED: source prompt and native schema" in result.diagnostic, result.diagnostic)
+        assertTrue(prompts.isEmpty())
+        assertEquals(draft, result.projection?.objectives?.single())
     }
 
     @Test
@@ -311,17 +373,83 @@ class ConversationConductorTest {
         assertEquals(0, workspace.entityCount)
     }
 
-    private fun localInterpreter(prompts: MutableList<String>, outputs: ArrayDeque<String>, tokens: Int = 60): ModelConversationInterpreter {
+    private fun promptSources(prompt: String): Map<String, JsonObject> =
+        Json.parseToJsonElement(prompt.substringAfterLast("\nUser sources (only these source and token IDs are valid):\n"))
+            .jsonObject.mapValues { it.value.jsonObject }
+
+    // Keep behavior fixtures readable; dedicated contract tests send the actual wire form.
+    private fun encodeIntakeFixture(prompt: String, fixture: String): String {
+        val sources = promptSources(prompt).values.toList()
+        val root = Json.parseToJsonElement(fixture).jsonObject
+        fun encode(item: JsonObject, source: JsonObject, from: Int = 0): JsonObject {
+            val text = source.getValue("text").jsonPrimitive.content
+            val quote = item.getValue("quote").jsonPrimitive.content
+            val start = text.indexOf(quote, from)
+            var cursor = 0
+            val offsets = source.getValue("tokens").jsonObject.mapValues { (_, value) ->
+                val token = value.jsonPrimitive.content
+                val offset = text.indexOf(token, cursor)
+                require(offset >= cursor && text.substring(cursor, offset).isBlank())
+                cursor = offset + token.length
+                offset until cursor
+            }
+            val range = if (text == quote) "all" else {
+                val first = offsets.entries.single { it.value.first == start }.key
+                val last = offsets.entries.single { it.value.last + 1 == start + quote.length }.key
+                if (first == last) first else "$first:$last"
+            }
+            return JsonObject(item - "quote" + ("span" to JsonPrimitive(range)))
+        }
+        val groups = root.getValue("passages").jsonArray.mapIndexed { index, slot ->
+            val source = sources[index]
+            val text = source.getValue("text").jsonPrimitive.content
+            var cursor = 0
+            val clauses = slot.jsonArray.map { element ->
+                val clause = element.jsonObject
+                val quote = clause.getValue("quote").jsonPrimitive.content
+                val start = text.indexOf(quote, cursor)
+                val mapped = encode(clause, source, cursor)
+                cursor = start + quote.length
+                JsonObject(mapped + ("actions" to JsonArray(clause.getValue("actions").jsonArray.map { entry ->
+                    val action = entry.jsonObject
+                    JsonObject(encode(action, source, start) + ("qualifiers" to JsonArray(
+                        action.getValue("qualifiers").jsonArray.map { encode(it.jsonObject, source, start) },
+                    )))
+                })))
+            }
+            JsonObject(mapOf("sourceId" to JsonPrimitive("R$index"), "clauses" to JsonArray(clauses)))
+        }
+        val models = root.getValue("models").jsonArray.map { entry ->
+            val model = entry.jsonObject
+            val passage = model.getValue("passage").jsonPrimitive.content.toInt()
+            val source = sources[passage]
+            JsonObject(encode(model, source) - "passage" + mapOf(
+                "sourceId" to JsonPrimitive("R$passage"),
+                "attributes" to JsonArray(model.getValue("attributes").jsonArray.map { encode(it.jsonObject, source) }),
+            ))
+        }
+        return JsonObject(mapOf("models" to JsonArray(models), "passages" to JsonArray(groups))).toString()
+    }
+
+    private fun localInterpreter(
+        prompts: MutableList<String>,
+        outputs: ArrayDeque<String>,
+        tokens: Int = 60,
+        binding: ModelBindingProfile = ModelBindingProfile("local-model", "ollama-local", "qwen3-coder:30b",
+            131_072, setOf(MODEL_CAPABILITY_STRICT_JSON)),
+        wireOutput: Boolean = false,
+    ): ModelConversationInterpreter {
         val provider = object : ModelProvider {
             override suspend fun triage(prompt: String): String = error("unused")
             override suspend fun plan(prompt: String, actionType: Int, entityType: Int, workspaceText: String): String = error("unused")
-            override fun bindingProfile() = ModelBindingProfile("local-model", "ollama-local", "qwen3-coder:30b",
-                131_072, setOf(MODEL_CAPABILITY_STRICT_JSON))
+            override fun bindingProfile() = binding
             override suspend fun executeStructured(
                 prompt: String, maxOutputTokens: Int, contextWindowTokens: Int, format: ModelResponseFormat,
             ): ModelGeneration {
-                assertEquals(requirementFormat, format)
-                return executeConversation(prompt, maxOutputTokens, contextWindowTokens)
+                assertEquals(REQUIREMENT_CONTRACT, format.versionedId)
+                prompts += prompt
+                val output = outputs.removeFirstOrNull() ?: throw java.io.IOException("Provider offline")
+                return ModelGeneration(if (wireOutput) output else encodeIntakeFixture(prompt, output), 100, tokens)
             }
             override suspend fun executeConversation(prompt: String, maxOutputTokens: Int, contextWindowTokens: Int): ModelGeneration {
                 prompts += prompt
@@ -338,18 +466,33 @@ class ConversationConductorTest {
         try {
             val prompts = mutableListOf<String>()
             val interpreter = localInterpreter(prompts, ArrayDeque(listOf(
-                """{"clauses":[{"passage":0,"quote":"Export records; never send them online.","role":"BEHAVIOR",
-                    "actions":[{"quote":"Export records","qualifiers":[]},{"quote":"send them online",
-                    "qualifiers":[{"quote":"never","relationship":"prohibits sending"}]}],"concepts":[
-                        {"name":"Data locality","rationale":"The request limits transfer.","practiceIds":["AUTHORITY_INTEGRITY","SECRET_EXTERNAL_AUTHORITY"]}]},
-                    {"passage":1,"quote":"Choose a format.","role":"UNSPECIFIED","question":"Which format meets the constraints?",
-                    "actions":[{"quote":"Choose a format","qualifiers":[]}],"questionTargets":[{"passage":0,"action":"Export records"}],"concepts":[]}]}""",
-                """{"speechAct":"REVISE_OBJECTIVE","response":"Updated","objective":{"title":"Export","outcome":"Export records."}}""",
+                """{"models":[],"passages":[[{"quote":"Export records; never send them online.","role":"BEHAVIOR",
+                    "actions":[{"id":"A1","quote":"Export records","qualifiers":[],"modelTargets":[]},{"id":"A2","quote":"send them online",
+                    "qualifiers":[{"quote":"never","relationship":"prohibits sending"}],"modelTargets":[]}],"concepts":[
+                        {"name":"Data locality","rationale":"The request limits transfer.","practiceIds":["AUTHORITY_INTEGRITY","SECRET_EXTERNAL_AUTHORITY"]}]}],
+                    [{"quote":"Choose a format.","role":"UNSPECIFIED","question":"Which format meets the constraints?",
+                        "actions":[{"id":"A3","quote":"Choose a format","qualifiers":[],"modelTargets":[]}],
+                        "questionTargets":["A1","A3"],"concepts":[]}],
+                    [{"quote":"Choose retention.","role":"UNSPECIFIED","question":"How long should records be retained?",
+                        "actions":[{"id":"A4","quote":"Choose retention","qualifiers":[],"modelTargets":[]}],
+                        "questionTargets":["A4"],"concepts":[]}]]}""",
+                """{"models":[],"passages":[[{"quote":"Export records; never send them online.","role":"BEHAVIOR","concepts":[],
+                    "actions":[{"id":"A1","quote":"Export records","qualifiers":[],"modelTargets":[]},
+                    {"id":"A2","quote":"send them online","qualifiers":[{"quote":"never","relationship":"prohibits sending"}],"modelTargets":[]}]}],
+                    [{"quote":"Choose a format.","role":"BEHAVIOR","concepts":[],
+                    "actions":[{"id":"A3","quote":"Choose a format","qualifiers":[],"modelTargets":[]}]}],
+                    [{"quote":"Choose retention.","role":"BEHAVIOR","concepts":[],
+                    "actions":[{"id":"A4","quote":"Choose retention","qualifiers":[],"modelTargets":[]}]}],
+                    [{"quote":"Never send records online even on retry.","role":"PROHIBITION","concepts":[],"actions":[]}],
+                    [{"quote":"Use CSV.","role":"DECISION","concepts":[],"actions":[],
+                    "actionLinks":[{"target":"A3","relationship":"selects the format"}]}],
+                    [{"quote":"Retain for 30 days.","role":"DECISION","concepts":[],"actions":[],
+                    "actionLinks":[{"target":"A4","relationship":"selects the retention period"}]}]]}""",
             )))
             fun reopen() = service(FileConversationStore(directory), interpreter)
             val id = assertNotNull(reopen().create(CreateConversationRequest("Unrelated title")).projection).conversation.conversationId
             val result = reopen().submitMessage(id, SubmitConversationMessageRequest("initial-request", 1,
-                "Export records; never send them online.\nChoose a format.", intent = MESSAGE_INTENT_PROJECT_INTAKE))
+                "Export records; never send them online.\nChoose a format.\nChoose retention.", intent = MESSAGE_INTENT_PROJECT_INTAKE))
             val draft = assertNotNull(result.projection).objectives.single()
             val initialAttention = assertNotNull(result.projection?.requirementAttention)
             val practices = defaultEngineeringPractices().sortedBy { it.practiceId }
@@ -369,10 +512,13 @@ class ConversationConductorTest {
             assertEquals(initialAttention.baselineReference, attention.baselineReference)
             assertEquals(initialAttention.baselineQuestions.map { it.dependency }, attention.baselineQuestions.map { it.dependency })
             assertNull(attention.assignment)
-            assertEquals(listOf("BEHAVIOR", "UNSPECIFIED"), attention.obligations.map { it.claim.capability })
+            assertEquals(listOf("BEHAVIOR", "UNSPECIFIED", "UNSPECIFIED"), attention.obligations.map { it.claim.capability })
             assertEquals("Export records; never send them online.", attention.obligations[0].purpose)
             assertTrue(attention.passages.all { draft.sourceMessageHash in it.messageReference })
-            assertTrue("Unrelated title" !in prompts.single() && "never send them online." in prompts.single())
+            assertTrue("Unrelated title" !in prompts.single())
+            assertTrue(promptSources(prompts.single()).values.any {
+                "never send them online." in it.getValue("text").jsonPrimitive.content
+            })
             assertTrue("SECRET_EXTERNAL_AUTHORITY" in prompts.single())
             val candidate = attention.conceptCandidates.single()
             val receipt = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
@@ -380,17 +526,17 @@ class ConversationConductorTest {
             assertEquals(attention.passages[0].messageReference, candidate.messageReference)
             assertEquals(receipt.hash, candidate.analysisReference)
             val review = assertNotNull(attention.actionReview)
-            assertEquals(listOf("Export records", "send them online", "Choose a format"), review.actions.map { it.quote })
+            assertEquals(listOf("Export records", "send them online", "Choose a format", "Choose retention"), review.actions.map { it.quote })
             assertEquals("Export records; never send them online.", review.actions[1].clauseQuote)
-            assertEquals(listOf(review.questions.single()), review.actions[0].questions)
+            assertEquals(listOf(review.questions.first()), review.actions[0].questions)
             assertTrue(review.actions[1].questions.isEmpty())
             assertEquals("never", review.actions[1].qualifiers.single().quote)
             assertEquals("prohibits sending", review.actions[1].qualifiers.single().relationship)
             assertEquals(attention.passages[0].messageReference, review.actions[0].messageReference)
-            assertEquals(attention.passages[1].messageReference, review.questions.single().messageReference)
+            assertEquals(attention.passages[1].messageReference, review.questions.first().messageReference)
             assertEquals(receipt.hash, review.actions[0].analysisReference)
-            assertEquals(listOf(1), review.dependencies[1].dependsOn)
             assertTrue(review.dependencies[2].dependsOn.isEmpty())
+            assertTrue(review.dependencies[3].dependsOn.isEmpty())
             assertEquals("Which format meets the constraints?", review.next?.requirement?.purpose)
             assertTrue(review.dependencies.all { it.decision == AttentionDecision.INVESTIGATE &&
                 it.prerequisites.all { dependency -> dependency.evidence.isEmpty() } })
@@ -409,23 +555,776 @@ class ConversationConductorTest {
             assertEquals(draft, projection.objectives.single())
             assertTrue(projection.commands.isEmpty())
             assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId, request).status)
-            val revised = reopen().submitMessage(id, SubmitConversationMessageRequest("refine-request", 3, "Use CSV.",
-                draft.objectiveId, intent = MESSAGE_INTENT_OBJECTIVE_REFINEMENT, expectedObjectiveHash = draft.hash))
-            val changed = assertNotNull(revised.projection?.requirementAttention)
+            fun actions(current: ConversationProjection) = compilePilotIntake(current, OrchardOperationMode.PILOTED, null,
+                Instant.parse("2026-12-24T00:00:00Z")).authorizedActions
+            fun feedback(current: ConversationProjection, actionId: String, text: String): SubmitConversationMessageRequest {
+                val action = actions(current).single { it.id == actionId }
+                assertEquals("HUMAN_AUTHORITY", action.costClass)
+                return Json.decodeFromString(JsonObject(action.requestBody + ("content" to JsonPrimitive(text))).toString())
+            }
+            val amend = feedback(projection, "refine-intake-action-1", "Never send records online even on retry.")
+            assertEquals(review.actions[0].reference(), amend.intakeTarget)
+            assertTrue(actions(projection).none { it.id == "refine-intake-objective" })
+            val blocked = reopen().submitMessage(id, amend.copy(intakeTarget = review.actions[1].reference()))
+            assertEquals(ConversationOperationStatus.REJECTED, blocked.status)
+            assertEquals(projection, blocked.projection)
+            val broad = reopen().submitMessage(id, amend.copy(intakeTarget = null, intent = MESSAGE_INTENT_OBJECTIVE_REFINEMENT))
+            assertEquals(ConversationOperationStatus.REJECTED, broad.status)
+            assertEquals(projection, broad.projection)
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, reopen().submitMessage(id, amend).status)
+            val amended = assertNotNull(reopen().projection(id))
+            val amendedDraft = amended.objectives.single()
+            assertEquals(draft.outcome, amendedDraft.outcome)
+            assertEquals(listOf(amend.content), amendedDraft.constraints)
+            val changed = assertNotNull(amended.requirementAttention)
             assertEquals(initialAttention.baselineReference, changed.baselineReference)
             assertTrue(changed.baselineQuestions.all {
                 it.dependency.requirement.claim.scope != initialAttention.baselineQuestions.first().dependency.requirement.claim.scope
             })
-            assertEquals("Use CSV.", changed.passages.last().text)
-            assertTrue(changed.obligations.isEmpty())
-            assertTrue(changed.conceptCandidates.isEmpty())
-            assertNull(changed.actionReview)
-            assertNotNull(changed.assignment)
-            assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId, request).status)
+            assertEquals(review, changed.actionReview)
+            assertNull(changed.assignment)
+            val stale = feedback(amended, "answer-intake-question-1", "Use CSV.").copy(expectedObjectiveHash = draft.hash)
+            assertEquals(ConversationOperationStatus.REJECTED, reopen().submitMessage(id, stale).status)
+            val answer = feedback(amended, "answer-intake-question-1", "Use CSV.")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, reopen().submitMessage(id, answer).status)
+            assertEquals(ConversationOperationStatus.ALREADY_RECORDED, reopen().submitMessage(id, answer).status)
+            val partiallyAnswered = assertNotNull(reopen().projection(id))
+            val partiallyAnsweredDraft = partiallyAnswered.objectives.single()
+            val partial = assertNotNull(partiallyAnswered.requirementAttention?.actionReview)
+            assertEquals(listOf(review.questionWork.last()), partial.waitingForUser())
+            val source = partiallyAnswered.messages.single { it.messageId == partiallyAnsweredDraft.sourceMessageId }
+            assertEquals("message:${source.messageId}@${source.hash}", partial.questionWork.first().answerReference)
+            assertEquals(listOf("Export records", "Choose a format", "Choose retention"), partial.refinableActions().map { it.quote })
+            assertEquals(ConversationOperationStatus.REJECTED, reopen().analyzeRequirements(draft.objectiveId,
+                AnalyzeRequirementsRequest(partiallyAnsweredDraft.hash)).status)
+            assertEquals(1, prompts.size)
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, reopen().submitMessage(id,
+                feedback(partiallyAnswered, "answer-intake-question-1", "Retain for 30 days.")).status)
+            val answered = assertNotNull(reopen().projection(id))
+            assertTrue(assertNotNull(answered.requirementAttention?.actionReview).waitingForUser().isEmpty())
+            assertTrue("analyze-intake-requirements" in actions(answered).map { it.id })
+            val revisedObjective = answered.objectives.single()
+            val reanalyzed = reopen().analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(revisedObjective.hash))
+            assertEquals(ConversationOperationStatus.RECORDED, reanalyzed.status, reanalyzed.diagnostic)
+            val refreshedReview = assertNotNull(reanalyzed.projection?.requirementAttention?.actionReview)
+            assertTrue(refreshedReview.questions.isEmpty())
+            assertEquals(listOf("Export records", "send them online", "Choose a format", "Choose retention"),
+                refreshedReview.actions.map { it.quote })
+            val refreshedStatus = compilePilotIntake(assertNotNull(reanalyzed.projection), OrchardOperationMode.PILOTED, null,
+                Instant.parse("2026-12-24T00:00:00Z"))
+            assertTrue(assertNotNull(refreshedStatus.currentOperation).diagnostic
+                .contains("No additional source-grounded intake question is currently identified."))
             assertEquals(2, prompts.size)
         } finally {
             directory.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `decisions and actions link to their actual declarations in later passages`() = runBlocking {
+        val response = """{"models":[{"id":"M1","passage":2,"clause":1,"name":"Loan","quote":"loan",
+            "rationale":"The request defines the recorded entity.","attributeState":"UNSPECIFIED","attributes":[]}],"passages":[
+            [{"quote":"Use SQLite for persistence.","role":"DECISION","concepts":[],"actions":[],
+                "actionLinks":[{"target":"A1","relationship":"selects local durable storage"}]}],
+            [{"quote":"Record each loan.","role":"BEHAVIOR","concepts":[],
+                "actions":[{"id":"A1","quote":"Record each loan","qualifiers":[],"modelTargets":[
+                    {"target":"M1","relationship":"records an instance of"}]}]}],
+            [{"quote":"Keep the data local;","role":"CONSTRAINT","concepts":[],"actions":[]},
+             {"quote":"a loan is a temporary transfer.","role":"CONSTRAINT","concepts":[],"actions":[]}]]}"""
+        val conductor = service(TransientConversationStore(), localInterpreter(mutableListOf(), ArrayDeque(listOf(response))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Loan records")).projection)
+            .conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("loan-request", 1,
+            "Use SQLite for persistence.\nRecord each loan.\nKeep the data local; a loan is a temporary transfer.",
+            intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection)
+            .objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val attention = assertNotNull(result.projection?.requirementAttention)
+        val review = assertNotNull(attention.actionReview)
+        val action = review.actions.single()
+        val decision = action.decisions.single()
+        assertEquals("Use SQLite for persistence.", decision.quote)
+        assertEquals("selects local durable storage", decision.relationship)
+        assertEquals(attention.passages[0].messageReference, decision.messageReference)
+        assertEquals(attention.passages[1].messageReference, action.messageReference)
+        val modelLink = action.models.single()
+        val model = review.modelCandidates.single()
+        assertEquals("Loan", model.name)
+        assertEquals("loan", model.quote)
+        assertTrue(model.attributes.isEmpty())
+        assertEquals("UNSPECIFIED", model.attributeState.name)
+        assertEquals(attention.passages[2].messageReference, model.messageReference)
+        val receipt = assertNotNull(result.projection).activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
+        assertEquals(receipt.hash, model.analysisReference)
+        val clauses = assertNotNull(receipt.requirementClauses)
+        assertEquals(listOf(RequirementActionLink(1, "Record each loan", "selects local durable storage")), clauses[0].actionLinks)
+        assertEquals(listOf(RequirementActionModelTarget(2, "loan", "records an instance of")),
+            clauses[1].actions?.single()?.modelTargets)
+        assertTrue(clauses[2].models.orEmpty().isEmpty())
+        assertEquals("loan", clauses[3].models?.single()?.quote)
+        assertTrue(review.relationshipReviews.isEmpty())
+        assertEquals("records an instance of", modelLink.relationship)
+        assertEquals("loan", modelLink.modelQuote)
+        val question = review.questions.single()
+        assertEquals("Which attributes define a Loan?", question.question)
+        assertEquals("loan", question.modelTargets.single().modelQuote)
+        assertEquals(listOf(emptyList(), emptyList(), listOf(1), listOf(3), listOf(2, 4)),
+            review.dependencies.map { it.dependsOn })
+        val pilotStatus = compilePilotIntake(assertNotNull(result.projection), OrchardOperationMode.PILOTED, null,
+            Instant.parse("2026-12-24T00:00:00Z"))
+        assertTrue(assertNotNull(pilotStatus.currentOperation).diagnostic.contains(question.question))
+        assertEquals(question.question, pilotStatus.authorizedActions.single { it.id == "answer-intake-question-1" }.reason)
+        assertTrue(review.dependencies.all { dependency ->
+            dependency.decision == AttentionDecision.INVESTIGATE &&
+                dependency.prerequisites.all { it.evidence.isEmpty() && !it.requirement.mandatory }
+        })
+        assertTrue(result.projection?.commands?.isEmpty() == true)
+    }
+
+    @Test
+    fun `explicit data model attributes remain source linked candidates`() = runBlocking {
+        val response = """{"models":[{"id":"M1","passage":0,"clause":0,"name":"Loan","quote":"loan","rationale":"The request names the recorded entity.",
+            "attributeState":"STATED",
+            "attributes":[{"name":"Due date","quote":"due date","rationale":"The request explicitly names this detail."}]}],
+            "passages":[[{"quote":"Record each loan with its due date.","role":"BEHAVIOR","concepts":[],
+            "actions":[{"id":"A1","quote":"Record each loan","qualifiers":[{"quote":"with its due date","relationship":"adds a stated detail"}],
+            "modelTargets":[{"target":"M1","relationship":"records an instance"}]}]}]]}"""
+        val conductor = service(TransientConversationStore(), localInterpreter(mutableListOf(), ArrayDeque(listOf(response))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Loan records")).projection)
+            .conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("loan-model-request", 1,
+            "Record each loan with its due date.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection)
+            .objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val review = assertNotNull(result.projection?.requirementAttention?.actionReview)
+        val model = review.modelCandidates.single()
+        assertEquals("loan", model.quote)
+        assertEquals(listOf("due date"), model.attributes.map { it.quote })
+        assertEquals("STATED", model.attributeState.name)
+        assertEquals(listOf("loan"), review.actions.single().models.map { it.modelQuote })
+        assertEquals(listOf(emptyList(), listOf(1), listOf(2)), review.dependencies.map { it.dependsOn })
+    }
+
+    @Test
+    fun `intake gives read only capability evidence to attention and reviews an unmodeled action object`() = runBlocking {
+        val response = """{"models":[],"passages":[
+            [{"quote":"Record each loan.","role":"BEHAVIOR","concepts":[],
+             "actions":[{"id":"A1","quote":"Record each loan",
+             "qualifiers":[{"quote":"each loan","relationship":"object of action"}],"modelTargets":[]}]}],
+            [{"quote":"Who can access loan records?","role":"AMBIGUITY",
+             "question":"Which users or roles may access loan records?","questionTargets":["A1"],"concepts":[],"actions":[]}]]}"""
+        val prompts = mutableListOf<String>()
+        val model = localInterpreter(prompts, ArrayDeque(listOf(response)))
+        var analyzedContext: ConversationContextManifest? = null
+        val interpreter = ConversationInterpreter { context, message ->
+            analyzedContext = context
+            model.interpret(context, message)
+        }
+        val registeredCapability = testCapability(CAPABILITY_INSPECT_REPOSITORY, mutation = false) {
+            error("Requirement analysis must not invoke capabilities.")
+        }
+        val metadataCapability = object : ConversationCapability by registeredCapability {
+            override val descriptor = registeredCapability.descriptor.copy(
+                description = "Inspect one bound repository's current metadata.",
+            )
+        }
+        val conductor = service(TransientConversationStore(), interpreter, metadataCapability)
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Loan records")).projection)
+            .conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "unmodeled-loan-request", 1, "Record each loan.\nWho can access loan records?",
+            intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        )).projection).objectives.single()
+
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val attention = assertNotNull(result.projection?.requirementAttention)
+        val capability = attention.capabilityContext.single()
+        assertEquals(CAPABILITY_INSPECT_REPOSITORY, capability.requirement.claim.capability)
+        assertEquals(CapabilityDecision.SUPPORTED, capability.evidence.single().decision)
+        assertTrue(requireNotNull(capability.requirement.purpose).contains("current metadata"))
+        assertTrue(requireNotNull(capability.requirement.purpose).contains("does not establish applicability"))
+        assertEquals(attention.capabilityContext, analyzedContext?.requirementCapabilityContext)
+        assertTrue(prompts.single().contains("Registered read-only conversation methods"))
+        assertTrue(prompts.single().contains(CAPABILITY_INSPECT_REPOSITORY))
+        assertTrue(prompts.single().contains("Use relationship \"object of action\""))
+        val review = assertNotNull(attention.actionReview)
+        assertTrue(review.modelCandidates.isEmpty())
+        assertEquals(listOf(IntakeQuestionActionTargetCandidate(0, "Record each loan")), review.relationshipReviews.single().actionTargets)
+        assertEquals(2, review.questions.size)
+        val accessQuestion = review.questions.single { it.quote == "Who can access loan records?" }
+        assertEquals(listOf(IntakeQuestionActionTargetCandidate(0, "Record each loan")), accessQuestion.actionTargets)
+        val modelQuestion = review.questions.single { it.quote == "Record each loan." }
+        assertTrue(modelQuestion.question.contains("each loan"))
+        assertEquals(review.questions, review.actions.single().questions)
+        assertEquals(accessQuestion, review.waitingForUser().single().question)
+        assertEquals(review.actions, review.refinableActions())
+        val status = compilePilotIntake(assertNotNull(result.projection), OrchardOperationMode.PILOTED, null,
+            Instant.parse("2026-12-24T00:00:00Z"))
+        assertTrue(assertNotNull(status.currentOperation).diagnostic.contains(accessQuestion.question))
+        assertTrue(result.projection?.commands?.isEmpty() == true)
+    }
+
+    @Test
+    fun `engineering knowledge informs one pass without making protected or expected values required models`() = runBlocking {
+        val source = "Save each draft to a file.\nNever expose the author address.\n" +
+            "After reopening, display the original title.\nThe title format is undecided."
+        val response = """{"models":[],"passages":[
+            [{"quote":"Save each draft to a file.","role":"BEHAVIOR","concepts":[
+                {"name":"Persistence","rationale":"The draft must survive closing the editor.","practiceIds":[]},
+                {"name":"Filesystem","rationale":"The user specifies a file.","practiceIds":[]}],
+              "actions":[{"id":"A1","quote":"Save","qualifiers":[],"modelTargets":[]}],
+              "openQuestions":["What should happen if another writer changes the draft?"]}],
+            [{"quote":"Never expose the author address.","role":"PROHIBITION","concepts":[
+                {"name":"Privacy","rationale":"The address must not be disclosed.","practiceIds":[]},
+                {"name":"Security logging","rationale":"Failure reports could expose the address.","practiceIds":[]}],
+              "openQuestions":["Where, if anywhere, are draft save failures logged?"],
+              "actions":[{"id":"A2","quote":"expose","modelTargets":[],
+                "qualifiers":[{"quote":"author address","relationship":"object of action"}]}]}],
+            [{"quote":"After reopening, display the original title.","role":"ACCEPTANCE","concepts":[
+                {"name":"Verification","rationale":"Reopening checks the saved title.","practiceIds":[]}],
+              "actions":[{"id":"A3","quote":"display","modelTargets":[],
+                "qualifiers":[{"quote":"original title","relationship":"object of action"}]}]}],
+            [{"quote":"The title format is undecided.","role":"UNSPECIFIED","concepts":[],"actions":[],
+              "question":"Which title format should be displayed?","questionTargets":["A3"]}]]}"""
+        val prompts = mutableListOf<String>()
+        val conductor = service(TransientConversationStore(), localInterpreter(prompts, ArrayDeque(listOf(response))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Draft editor")).projection).conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "draft-editor-request", 1, source, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        )).projection).objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val foundations = engineeringFoundations()
+        assertTrue(Json.encodeToString(foundations) in prompts.single())
+        val projection = assertNotNull(result.projection)
+        val attention = assertNotNull(projection.requirementAttention)
+        assertEquals(listOf("Persistence", "Filesystem"), attention.conceptCandidates.filter { it.passage == 0 }.map { it.name })
+        assertTrue(attention.conceptCandidates.all { it.practiceIds.isEmpty() })
+        assertTrue(attention.baselineQuestions.all { it.candidateConcepts.isEmpty() })
+        val securityConcept = attention.conceptCandidates.single { it.name == "Security logging" }
+        assertTrue(securityConcept.name in foundations)
+        assertEquals(listOf("Save each draft to a file.", "Never expose the author address."),
+            attention.openQuestions.map { it.quote })
+        assertEquals(securityConcept.passage, attention.openQuestions.last().passage)
+        val review = assertNotNull(attention.actionReview)
+        assertEquals("Which title format should be displayed?", review.waitingForUser().single().question.question)
+        assertEquals(listOf("Save"), review.refinableActions().map { it.quote })
+        assertEquals(listOf("Integrity", "Privacy", "Persistence"), attention.engineeringQuestions.map { it.concern })
+        assertTrue(review.waitingForUser().single().actionBlocks.isEmpty())
+        val advisory = review.questionWork.filterNot { it.requiresUserInput }
+        assertEquals(2, advisory.size)
+        assertTrue(advisory.all { it.suspendedOrders.size == 1 })
+        assertTrue(attention.obligations.any { it.mandatory && it.claim.capability == "PROHIBITION" })
+        val pilot = compilePilotIntake(projection, OrchardOperationMode.PILOTED, null, Instant.parse("2026-12-25T00:00:00Z"))
+        assertTrue(pilot.authorizedActions.none {
+            it.id.startsWith("refine-intake-action-") && "Never expose the author address." in it.reason
+        })
+        assertEquals(1, pilot.authorizedActions.count { it.id.startsWith("answer-intake-question-") })
+        assertTrue(pilot.authorizedActions.any {
+            it.id.startsWith("review-intake-open-question-") && "draft save failures" in it.reason
+        })
+        assertEquals(draft, projection.objectives.single())
+        assertTrue(projection.commands.isEmpty())
+    }
+
+    @Test
+    fun `engineering reviews follow stated boundaries independently of model concepts`() = runBlocking {
+        val source = listOf(
+            "Load a file selected by the operator.",
+            "Write the result to a file.",
+            "After reopening, the result stays unchanged.",
+            "Never include draft titles in crash reports.",
+            "Keep account names out of diagnostic logs when loading fails.",
+            "Keep diagnostic logs out of the user interface.",
+            "Keep copies of diagnostic logs.",
+        )
+        val roles = listOf("BEHAVIOR", "BEHAVIOR", "ACCEPTANCE", "PROHIBITION", "CONSTRAINT", "CONSTRAINT", "BEHAVIOR")
+        val clauses = source.zip(roles).joinToString(",") { (quote, role) ->
+            """[{"quote":"$quote","role":"$role","actions":[],"concepts":[]}]"""
+        }
+        val output = """{"models":[],"passages":[$clauses]}"""
+        val conductor = service(TransientConversationStore(), localInterpreter(mutableListOf(), ArrayDeque(listOf(output))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Diagnostic review")).projection).conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("engineering-review", 1, source.joinToString("\n"),
+            intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val attention = assertNotNull(result.projection?.requirementAttention)
+        assertEquals(listOf("Input validation", "Permissions", "Integrity", "Persistence", "Security logging", "Security logging"),
+            attention.engineeringQuestions.map { it.concern })
+        assertEquals(listOf(0, 0, 1, 2, 3, 4), attention.engineeringQuestions.map { it.passage })
+        assertTrue(attention.engineeringQuestions.all {
+            it.quote == source[it.passage] && it.messageReference == attention.passages[it.passage].messageReference && it.basis.isNotBlank()
+        })
+        assertTrue(attention.actionReview?.waitingForUser().orEmpty().isEmpty())
+        assertTrue(attention.openQuestions.isEmpty())
+        assertTrue(attention.obligations.single { it.claim.capability == "PROHIBITION" }.mandatory)
+        assertTrue(attention.obligations.single { it.criterionIndexes == listOf(4) }.mandatory)
+    }
+
+    @Test
+    fun `source evidence recovers a mislabeled choice and restart check without rewriting the receipt`() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("orchard-source-choices-")
+        try {
+            val source = listOf(
+                "Score each attempt.",
+                "Show the totals.",
+                "Read scores from a file.",
+                "The scoring rule for scoring attempts remains unresolved: first result or best result.",
+                "The user hasn't yet chosen whether showing should run on demand or on a timer.",
+                "After reopening the tool, the saved totals must remain unchanged.",
+                "Crash reports shall not include draft notes.",
+                "Diagnostic logs must include error codes.",
+                "After reopening, refresh the totals if the table stays unchanged.",
+                "Print score slips.",
+                "Print a summary page.",
+                "When an operator prints again, should the tool use the latest values or reproduce the first copy?",
+            )
+            fun clause(index: Int, role: String, verb: String? = null, extra: String = ""): String {
+                val action = verb?.let { """{"id":"A${index + 1}","quote":"$it","qualifiers":[],"modelTargets":[]}""" }.orEmpty()
+                return """[{"quote":"${source[index]}","role":"$role","concepts":[],"actions":[$action]$extra}]"""
+            }
+            val clauses = listOf(
+                clause(0, "BEHAVIOR", "Score"), clause(1, "BEHAVIOR", "Show"), clause(2, "BEHAVIOR", "Read"),
+                clause(3, "UNSPECIFIED", extra = ""","question":"First or best result?","questionTargets":[]"""),
+                clause(4, "DECISION", extra = ""","openQuestions":["When should totals appear?"],
+                    "actionLinks":[{"target":"A2","relationship":"sets display timing"}]"""),
+                clause(5, "QUALITY", "reopening"), clause(6, "CONSTRAINT"), clause(7, "QUALITY"),
+                clause(8, "QUALITY", "refresh"), clause(9, "BEHAVIOR", "Print"), clause(10, "BEHAVIOR", "Print"),
+                clause(11, "UNSPECIFIED", extra = ""","question":"Latest or first copy?","questionTargets":[]"""),
+            )
+            val prompts = mutableListOf<String>()
+            val interpreter = localInterpreter(prompts, ArrayDeque(listOf("""{"models":[],"passages":[${clauses.joinToString(",")}]}""")))
+            fun reopen() = service(FileConversationStore(directory), interpreter)
+            val id = assertNotNull(reopen().create(CreateConversationRequest("Attempt scoring")).projection).conversation.conversationId
+            val draft = assertNotNull(reopen().submitMessage(id, SubmitConversationMessageRequest(
+                "attempts", 1, source.joinToString("\n"), intent = MESSAGE_INTENT_PROJECT_INTAKE,
+            )).projection).objectives.single()
+            val result = reopen().analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+            assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+            val before = assertNotNull(reopen().projection(id))
+            val receipt = before.activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
+            val rawClauses = assertNotNull(receipt.requirementClauses)
+            assertEquals(source, rawClauses.map { it.quote })
+            assertEquals(listOf("DECISION", "QUALITY"), rawClauses.subList(4, 6).map { it.role.name })
+            assertTrue(rawClauses[4].actionLinks.orEmpty().isNotEmpty())
+            val attention = assertNotNull(before.requirementAttention)
+            assertEquals(listOf("UNSPECIFIED", "ACCEPTANCE", "QUALITY"), listOf(4, 5, 8).map { attention.obligations[it].claim.capability })
+            assertEquals(listOf(6), attention.engineeringQuestions.filter { it.concern == "Security logging" }.map { it.passage })
+            val review = assertNotNull(attention.actionReview)
+            assertTrue(review.actions.single { it.quote == "Show" }.decisions.isEmpty())
+            assertEquals(listOf("Read", "refresh", "Print", "Print"), review.refinableActions().map { it.quote })
+            assertEquals(listOf("Score", "Show"), review.waitingForUser().flatMap { it.actionBlocks }.map { it.target.actionQuote })
+            assertEquals(listOf(9, 10), review.relationshipReviews.single { it.passage == 11 }.actionTargets.map { it.passage })
+            val recovered = review.waitingForUser().single { it.question.passage == 4 }.question
+            assertEquals(source[4], recovered.quote)
+            val advertised = compilePilotIntake(before, OrchardOperationMode.PILOTED, null, Instant.parse("2027-01-01T00:00:00Z"))
+                .authorizedActions.single { it.id.startsWith("answer-intake-question-") && it.reason == recovered.question }
+            val answer = Json.decodeFromString<SubmitConversationMessageRequest>(JsonObject(
+                advertised.requestBody + ("content" to JsonPrimitive("Show the totals on demand.")),
+            ).toString())
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, reopen().submitMessage(id, answer).status)
+            val after = assertNotNull(reopen().projection(id))
+            val updated = assertNotNull(after.requirementAttention?.actionReview)
+            assertEquals(listOf("Show", "Read", "refresh", "Print", "Print"), updated.refinableActions().map { it.quote })
+            assertEquals(listOf("Score"), updated.waitingForUser().flatMap { it.actionBlocks }.map { it.target.actionQuote })
+            assertEquals(receipt, after.activities.single { it.authorityType == REQUIREMENT_ANALYSIS })
+            assertEquals(1, prompts.size)
+            assertTrue(after.commands.isEmpty())
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `empty lists with declared targets surface review without inventing links or asking for a declared object`() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("orchard-link-review-")
+        try {
+            val source = "Archive each entry.\nUse local storage.\nEntry retention is undecided.\n" +
+                "Show entries first.\nFirst could mean oldest or highest priority."
+            val response = """{"models":[{"id":"M1","passage":0,"clause":0,"name":"Entry","quote":"entry",
+                "rationale":"The entity being archived.","attributeState":"UNSPECIFIED","attributes":[]}],"passages":[
+                [{"quote":"Archive each entry.","role":"BEHAVIOR","concepts":[],
+                 "actions":[{"id":"A1","quote":"Archive","qualifiers":[{"quote":"each entry","relationship":"object of action"}],
+                     "modelTargets":[]}]}],
+                [{"quote":"Use local storage.","role":"DECISION","concepts":[],"actions":[],"actionLinks":[]}],
+                [{"quote":"Entry retention is undecided.","role":"UNSPECIFIED","question":"How long should entries be kept?",
+                 "concepts":[],"actions":[],"questionTargets":[]}],
+                [{"quote":"Show entries first.","role":"BEHAVIOR","concepts":[],
+                 "actions":[{"id":"A2","quote":"Show","qualifiers":[],"modelTargets":[{"target":"M1","relationship":"displays"}]}]}],
+                [{"quote":"First could mean oldest or highest priority.","role":"AMBIGUITY",
+                 "question":"What ordering should apply?","concepts":[],"actions":[],"questionTargets":["A2"]}]]}"""
+            val prompts = mutableListOf<String>()
+            val interpreter = localInterpreter(prompts, ArrayDeque(listOf(response)))
+            fun reopen() = service(FileConversationStore(directory), interpreter)
+            val id = assertNotNull(reopen().create(CreateConversationRequest("Archive entries")).projection)
+                .conversation.conversationId
+            val draft = assertNotNull(reopen().submitMessage(id, SubmitConversationMessageRequest(
+                "archive-request", 1, source, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+            )).projection).objectives.single()
+            val recorded = reopen().analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+            assertEquals(ConversationOperationStatus.RECORDED, recorded.status, recorded.diagnostic)
+            val projection = assertNotNull(reopen().projection(id))
+            assertEquals(recorded.projection, projection)
+            val receipt = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
+            val review = assertNotNull(projection.requirementAttention?.actionReview)
+            assertEquals(listOf(
+                Triple("ACTION_MODEL", 0, "Archive"),
+                Triple("DECISION_ACTION", 1, "Use local storage."),
+                Triple("QUESTION_TARGET", 2, "Entry retention is undecided."),
+                Triple("QUESTION_TARGET", 4, "First could mean oldest or highest priority."),
+            ), review.relationshipReviews.map { Triple(it.kind.name, it.passage, it.quote) })
+            assertTrue(review.relationshipReviews.all { it.analysisReference == receipt.hash })
+            assertTrue(review.actions.first().models.isEmpty())
+            assertTrue(review.actions.all { it.decisions.isEmpty() })
+            val retention = review.questions.single { it.passage == 2 }
+            assertTrue(retention.actionTargets.isEmpty() && retention.modelTargets.isEmpty())
+            val linkReview = review.questionWork.single { !it.requiresUserInput }
+            assertEquals(review.actions.first().questions.single(), linkReview.question)
+            assertTrue(review.waitingForUser().any { it.question.modelTargets.singleOrNull()?.modelQuote == "entry" })
+            assertTrue(review.waitingForUser().any { it.question.passage == 4 })
+            val pilot = compilePilotIntake(projection, OrchardOperationMode.PILOTED, null,
+                Instant.parse("2026-12-25T00:00:00Z"))
+            assertTrue(assertNotNull(pilot.currentOperation).diagnostic.contains("ACTION_MODEL: 1, DECISION_ACTION: 1, QUESTION_TARGET: 2"))
+            assertTrue(pilot.authorizedActions.none { it.reason == linkReview.question.question })
+            assertEquals(3, pilot.authorizedActions.count { it.id.startsWith("answer-intake-question-") })
+            assertEquals(draft, projection.objectives.single())
+            assertTrue(projection.commands.isEmpty())
+            assertEquals(1, prompts.size)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `intake separates premise scope entity identity and storage relevance from action prerequisites`() = runBlocking {
+        val source = "Store each parcel; list urgent parcels first.\nUse a local database.\n" +
+            "After restart parcel P4 is present.\nAssume parcel codes are unique.\n" +
+            "Retention is undecided.\nUrgent could mean late or expedited.\nChange the theme."
+        val response = """{"models":[
+            {"id":"M1","passage":0,"clause":0,"name":"ParcelRecord","quote":"each parcel",
+             "rationale":"The stored object.","attributeState":"UNSPECIFIED","attributes":[]},
+            {"id":"M2","passage":2,"clause":0,"name":"StoredParcel","quote":"parcel P4",
+             "rationale":"The restored instance.","attributeState":"UNSPECIFIED","attributes":[]}],"passages":[
+            [{"quote":"Store each parcel; list urgent parcels first.","role":"BEHAVIOR",
+              "concepts":[{"name":"Retrieval and ordering","rationale":"The list is ordered.","practiceIds":[]}],
+              "actions":[{"id":"A1","quote":"Store","qualifiers":[],"modelTargets":[{"target":"M1","relationship":"stores"},
+                {"target":"M2","relationship":"preserves the referenced example"}]},
+                {"id":"A2","quote":"list","qualifiers":[{"quote":"urgent parcels first","relationship":"object of action"}],"modelTargets":[]}]}],
+            [{"quote":"Use a local database.","role":"DECISION","actions":[],"actionLinks":[],
+              "concepts":[{"name":"Persistence","rationale":"The chosen storage.","practiceIds":[]}]}],
+            [{"quote":"After restart parcel P4 is present.","role":"ACCEPTANCE","actions":[],"concepts":[]}],
+            [{"quote":"Assume parcel codes are unique.","role":"ASSUMPTION","actions":[],"concepts":[],
+              "question":"Are codes unique worldwide forever?","questionTargets":[]}],
+            [{"quote":"Retention is undecided.","role":"UNSPECIFIED","actions":[],
+              "concepts":[{"name":"Data lifecycle","rationale":"Retention is unresolved.","practiceIds":[]}],
+              "question":"How long should parcels be retained?","questionTargets":["M1","A1"]}],
+            [{"quote":"Urgent could mean late or expedited.","role":"AMBIGUITY","actions":[],"concepts":[],
+              "question":"Which meaning of urgent determines order?","questionTargets":["A2"]}],
+            [{"quote":"Change the theme.","role":"BEHAVIOR","concepts":[],
+              "actions":[{"id":"A3","quote":"Change","qualifiers":[],"modelTargets":[]}]}]]}"""
+        val conductor = service(TransientConversationStore(), localInterpreter(mutableListOf(), ArrayDeque(listOf(response))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Parcels")).projection).conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "parcel-request", 1, source, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        )).projection).objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val projection = assertNotNull(result.projection)
+        val receipt = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
+        val original = assertNotNull(receipt.requirementClauses)[3].question
+        assertEquals("Are codes unique worldwide forever?", original)
+        val attention = assertNotNull(projection.requirementAttention)
+        val review = assertNotNull(attention.actionReview)
+        val confirmation = review.waitingForUser().first().question
+        assertEquals("Does this assumption hold as stated? \"Assume parcel codes are unique.\"", confirmation.question)
+        val historical = confirmation.copy(question = assertNotNull(original))
+        assertEquals(historical, assertNotNull(receipt.actionCandidates(attention.passages,
+            answeredQuestions = setOf(historical.reference()))).questions.first())
+        assertEquals(listOf(3, 4, 5), review.waitingForUser().map { it.question.passage })
+        assertEquals(listOf("Store", "list", "Change"), review.refinableActions().map { it.quote })
+        assertEquals(listOf("each parcel", "parcel P4"), review.relationshipReviews.single {
+            it.kind.name == "MODEL_IDENTITY"
+        }.modelTargets.map { it.modelQuote })
+        assertEquals(2, review.modelCandidates.single { it.name == "StoredParcel" }.passage)
+        assertEquals(2, review.actions.first().models.single { it.modelQuote == "parcel P4" }.passage)
+        assertEquals(listOf("Store"), review.relationshipReviews.single {
+            it.kind.name == "QUESTION_TARGET" && it.passage == 4
+        }.actionTargets.map { it.actionQuote })
+        assertEquals(listOf("Store", "list"), review.relationshipReviews.single {
+            it.kind.name == "DECISION_ACTION"
+        }.actionTargets.map { it.actionQuote })
+        assertTrue(review.actions.all { it.decisions.isEmpty() })
+        val pilot = compilePilotIntake(projection, OrchardOperationMode.PILOTED, null, Instant.parse("2026-12-25T00:00:00Z"))
+        assertTrue(pilot.authorizedActions.none { "worldwide" in it.reason })
+        assertTrue(pilot.authorizedActions.any { it.id.startsWith("refine-intake-action-") && "'Store'" in it.reason })
+    }
+
+    @Test
+    fun `empty lists without declarations of a compatible kind do not need link review`() = runBlocking {
+        val response = """{"models":[],"passages":[
+            [{"quote":"Use ISO weeks.","role":"DECISION","concepts":[],"actions":[],"actionLinks":[]}],
+            [{"quote":"The fiscal year start is undecided.","role":"UNSPECIFIED","question":"When does the fiscal year start?",
+             "concepts":[],"actions":[],"questionTargets":[]}]]}"""
+        val conductor = service(TransientConversationStore(), localInterpreter(mutableListOf(), ArrayDeque(listOf(response))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Fiscal calendar")).projection).conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+            "calendar-request", 1, "Use ISO weeks.\nThe fiscal year start is undecided.", intent = MESSAGE_INTENT_PROJECT_INTAKE,
+        )).projection).objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val review = assertNotNull(result.projection?.requirementAttention?.actionReview)
+        assertTrue(review.relationshipReviews.isEmpty())
+        assertEquals("When does the fiscal year start?", review.waitingForUser().single().question.question)
+    }
+
+    @Test
+    fun `review checks source answers and suspends only confirmed gap dependents across replay`() = testApplication {
+        val directory = kotlin.io.path.createTempDirectory("orchard-open-intake-questions-")
+        try {
+            val source = "Show pending orders first.\nPending could mean unpaid or unshipped.\nPrint receipts.\n" +
+                "Keep a daily tally.\nDo not send alerts."
+            val response = """{"models":[],"passages":[
+                [{"quote":"Show pending orders first.","role":"BEHAVIOR","concepts":[],
+                 "actions":[{"id":"A1","quote":"Show","qualifiers":[],"modelTargets":[]}],
+                 "openQuestions":["Should staff receive alerts about pending orders?"]}],
+                [{"quote":"Pending could mean unpaid or unshipped.","role":"AMBIGUITY",
+                 "question":"Does pending mean unpaid or unshipped?","questionTargets":["A1"],
+                 "concepts":[],"actions":[]}],
+                [{"quote":"Print receipts.","role":"BEHAVIOR","concepts":[],
+                 "actions":[{"id":"A2","quote":"Print receipts","qualifiers":[],"modelTargets":[]}],
+                 "openQuestions":["Which printer can staff use?"]}],
+                [{"quote":"Keep a daily tally.","role":"BEHAVIOR","concepts":[],
+                 "actions":[{"id":"A3","quote":"Keep a daily tally","qualifiers":[],"modelTargets":[]}],
+                 "openQuestions":["Should staff receive an end-of-day digest?"]}],
+                [{"quote":"Do not send alerts.","role":"PROHIBITION","concepts":[],"actions":[]}]]}"""
+            val prompts = mutableListOf<String>()
+            val interpreter = localInterpreter(prompts, ArrayDeque(listOf(response)))
+            fun reopen() = service(FileConversationStore(directory), interpreter)
+            application { workspaceApi(WorkspaceStore(), conversationConductor = reopen()) }
+            val id = assertNotNull(reopen().create(CreateConversationRequest("Order desk")).projection).conversation.conversationId
+            val draft = assertNotNull(reopen().submitMessage(id, SubmitConversationMessageRequest(
+                "orders-request", 1, source, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+            )).projection).objectives.single()
+            val result = reopen().analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+            assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+            val projection = assertNotNull(reopen().projection(id))
+            assertEquals(result.projection, projection)
+            val receipt = projection.activities.single { it.authorityType == REQUIREMENT_ANALYSIS }
+            val attention = assertNotNull(projection.requirementAttention)
+            assertEquals(listOf(
+                "Should staff receive alerts about pending orders?",
+                "Which printer can staff use?",
+                "Should staff receive an end-of-day digest?",
+            ), attention.openQuestions.map { it.question })
+            assertEquals(listOf("Show pending orders first.", "Print receipts.", "Keep a daily tally."), attention.openQuestions.map { it.quote })
+            assertEquals("Pending could mean unpaid or unshipped.", attention.sourceQuestionReviews.single().quote)
+            assertTrue(attention.openQuestions.all {
+                it.analysisReference == receipt.hash && it.messageReference == attention.passages[it.passage].messageReference
+            })
+            val review = assertNotNull(attention.actionReview)
+            assertEquals("Does pending mean unpaid or unshipped?", review.waitingForUser().single().question.question)
+            assertEquals(listOf("Show", "Print receipts", "Keep a daily tally"), review.refinableActions().map { it.quote })
+            fun pilot(current: ConversationProjection) = compilePilotIntake(current, OrchardOperationMode.PILOTED, null,
+                Instant.parse("2026-12-25T00:00:00Z"))
+            fun scopedRequest(body: JsonObject, content: String): SubmitConversationMessageRequest =
+                Json.decodeFromString(JsonObject(body + ("content" to JsonPrimitive(content))).toString())
+            val initialStatus = pilot(projection)
+            assertTrue(assertNotNull(initialStatus.currentOperation).diagnostic.contains("Questions awaiting review: 4."))
+            assertEquals(review.waitingForUser().single().question.question,
+                initialStatus.authorizedActions.single { it.id.startsWith("answer-intake-question-") }.reason)
+            val advertised = initialStatus.authorizedActions.filter {
+                it.id.startsWith("review-intake-open-question-") || it.id.startsWith("review-intake-source-question-")
+            }
+            assertEquals(4, advertised.size)
+            val formerlyIndependent = initialStatus.authorizedActions.single {
+                it.id.startsWith("refine-intake-action-") && it.reason.contains("Print receipts")
+            }
+            fun reviewRequest(
+                index: Int,
+                disposition: IntakeOpenQuestionDisposition,
+                rationale: String,
+                targets: List<IntakeQuestionActionTargetCandidate> = emptyList(),
+                sourceAnswer: IntakeQuestionSourceAnswer? = null,
+            ): ReviewIntakeOpenQuestionRequest {
+                val action = advertised[index]
+                assertEquals("POST", action.method)
+                assertEquals("/api/conversation-objectives/${draft.objectiveId}/open-question-review", action.path)
+                val pinned = action.requestBody.getValue("review").jsonObject
+                val reviewBody = JsonObject(pinned + mapOf(
+                    "disposition" to JsonPrimitive(disposition.name),
+                    "rationale" to JsonPrimitive(rationale),
+                    "affectedActions" to Json.parseToJsonElement(Json.encodeToString(targets)),
+                    "sourceAnswer" to Json.parseToJsonElement(Json.encodeToString(sourceAnswer)),
+                ))
+                return Json.decodeFromString(JsonObject(action.requestBody + ("review" to reviewBody)).toString())
+            }
+            val sourceMessage = projection.messages.single { it.messageId == draft.sourceMessageId }
+            val sourceAnswer = IntakeQuestionSourceAnswer(sourceMessage.messageId, sourceMessage.hash, "Do not send alerts.")
+            val answered = reviewRequest(0, IntakeOpenQuestionDisposition.ANSWERED_FROM_SOURCE, "The request explicitly prohibits alerts.",
+                sourceAnswer = sourceAnswer)
+            val gap = reviewRequest(1, IntakeOpenQuestionDisposition.CONFIRMED_GAP, "Printing needs an accessible printer; none is cited.",
+                targets = listOf(IntakeQuestionActionTargetCandidate(2, "Print receipts")))
+            val optional = reviewRequest(2, IntakeOpenQuestionDisposition.OPTIONAL, "A digest is not needed to retain the tally.")
+            val sourceGap = reviewRequest(3, IntakeOpenQuestionDisposition.CONFIRMED_GAP,
+                "The definition determines which orders are shown first.",
+                targets = listOf(IntakeQuestionActionTargetCandidate(0, "Show")))
+            suspend fun submit(
+                request: ReviewIntakeOpenQuestionRequest,
+                expectedStatus: HttpStatusCode = HttpStatusCode.OK,
+            ): ConversationApiResponse {
+                val reviewed = client.post(advertised.first().path) {
+                    contentType(ContentType.Application.Json)
+                    setBody(Json.encodeToString(request))
+                }
+                assertEquals(expectedStatus, reviewed.status, reviewed.bodyAsText())
+                return Json.decodeFromString(reviewed.bodyAsText())
+            }
+
+            assertEquals("INVALID_REQUEST", submit(answered.copy(
+                review = answered.review.copy(sourceAnswer = sourceAnswer.copy(quote = "Send alerts.")),
+            ), HttpStatusCode.BadRequest).status)
+            assertEquals("INVALID_REQUEST", submit(gap.copy(
+                review = gap.review.copy(affectedActions = listOf(IntakeQuestionActionTargetCandidate(2, "Send receipts"))),
+            ), HttpStatusCode.BadRequest).status)
+            assertEquals(projection, reopen().projection(id))
+            for (request in listOf(answered, gap, optional, sourceGap)) {
+                val recorded = submit(request)
+                assertEquals("RECORDED", recorded.status, recorded.diagnostic)
+            }
+            assertEquals("ALREADY_RECORDED", submit(gap).status)
+            assertEquals("REJECTED", submit(gap.copy(review = gap.review.copy(rationale = "A different review.")),
+                HttpStatusCode.UnprocessableEntity).status)
+            val reviewed = assertNotNull(reopen().projection(id))
+            val reviewedAttention = assertNotNull(reviewed.requirementAttention)
+            val reviewedActions = assertNotNull(reviewedAttention.actionReview)
+            assertEquals(listOf(answered.review.disposition, gap.review.disposition, optional.review.disposition),
+                reviewedAttention.openQuestions.map { it.disposition })
+            assertEquals(sourceGap.review.disposition, reviewedAttention.sourceQuestionReviews.single().disposition)
+            assertTrue(reviewedAttention.openQuestions.all { it.reviewReference != null })
+            assertEquals(listOf("Which printer can staff use?", "Does pending mean unpaid or unshipped?"),
+                reviewedActions.waitingForUser().map { it.question.question })
+            assertEquals(review.actions.map { it.reference() }, reviewedActions.actions.map { it.reference() })
+            assertEquals(reviewedAttention.openQuestions[1].reviewReference,
+                reviewedActions.waitingForUser()[0].question.openQuestionReviewReference)
+            assertEquals("HUMAN_REVIEW", reviewedActions.waitingForUser()[1].actionBlocks.single().evidence.name)
+            assertEquals(listOf("Keep a daily tally"), reviewedActions.refinableActions().map { it.quote })
+            assertEquals(draft, reviewed.objectives.single())
+            assertTrue(reviewed.commands.isEmpty())
+            assertEquals(ConversationOperationStatus.REJECTED, reopen().submitMessage(id,
+                scopedRequest(formerlyIndependent.requestBody, "Print one copy.")).status)
+            val printerAction = pilot(reviewed).authorizedActions.single { it.id.startsWith("answer-intake-question-") &&
+                it.reason == "Which printer can staff use?" }
+            val printerAnswer = scopedRequest(printerAction.requestBody, "Use the existing front-desk printer.")
+            assertEquals(ConversationOperationStatus.ADMISSION_REQUIRED, reopen().submitMessage(id, printerAnswer).status)
+            assertEquals("REJECTED", submit(optional, HttpStatusCode.UnprocessableEntity).status)
+            val resolved = assertNotNull(reopen().projection(id))
+            val afterAttention = assertNotNull(resolved.requirementAttention)
+            val afterAnswer = assertNotNull(afterAttention.actionReview)
+            assertEquals(reviewedAttention.openQuestions, afterAttention.openQuestions)
+            assertEquals(reviewedAttention.sourceQuestionReviews, afterAttention.sourceQuestionReviews)
+            val answerMessage = resolved.messages.single { it.intent == MESSAGE_INTENT_INTAKE_ANSWER }
+            assertEquals("message:${answerMessage.messageId}@${answerMessage.hash}",
+                afterAnswer.questionWork.single { it.question.question == printerAction.reason }.answerReference)
+            assertEquals(listOf("Print receipts", "Keep a daily tally"), afterAnswer.refinableActions().map { it.quote })
+            assertEquals("Does pending mean unpaid or unshipped?", afterAnswer.waitingForUser().single().question.question)
+            assertEquals(1, prompts.size)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `explicitly undefined attributes keep the named model and its cross passage question`() = runBlocking {
+        val response = """{"models":[{"id":"M1","passage":0,"clause":0,"name":"Loan","quote":"loan",
+            "rationale":"The request names the recorded entity.","attributeState":"UNSPECIFIED","attributes":[]}],"passages":[
+            [{"quote":"Record each loan; show loans.","role":"BEHAVIOR","concepts":[],
+             "actions":[{"id":"A1","quote":"Record each loan","qualifiers":[],"modelTargets":[
+                {"target":"M1","relationship":"records an instance"}]}]}],
+            [{"quote":"The loan attributes are not defined yet.","role":"UNSPECIFIED","question":"Which attributes define a Loan?",
+             "questionTargets":["M1"],"concepts":[],"actions":[]}],
+            [{"quote":"Keep the question open when refining the request.","role":"CONVERSATION_INSTRUCTION",
+             "concepts":[],"actions":[]}]]}"""
+        val conductor = service(TransientConversationStore(), localInterpreter(mutableListOf(), ArrayDeque(listOf(response))))
+        val id = assertNotNull(conductor.create(CreateConversationRequest("Loan records")).projection)
+            .conversation.conversationId
+        val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("loan-question", 1,
+            "Record each loan; show loans.\nThe loan attributes are not defined yet.\nKeep the question open when refining the request.",
+            intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection)
+            .objectives.single()
+        val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val attention = assertNotNull(result.projection?.requirementAttention)
+        assertEquals(listOf("BEHAVIOR", "UNSPECIFIED"), attention.obligations.map { it.claim.capability })
+        assertEquals("Keep the question open when refining the request.", attention.passages.last().text)
+        val review = assertNotNull(attention.actionReview)
+        val model = review.modelCandidates.single()
+        assertEquals("UNSPECIFIED", model.attributeState.name)
+        assertTrue(model.attributes.isEmpty())
+        val question = review.questions.single()
+        assertEquals("Which attributes define a Loan?", question.question)
+        assertEquals(1, question.passage)
+        assertEquals(model.passage, question.modelTargets.single().passage)
+        assertEquals(model.quote, question.modelTargets.single().modelQuote)
+    }
+
+    @Test
+    fun `source IDs bind reordered groups and inclusive tokens preserve exact Unicode and interior whitespace`() = runBlocking {
+        val accent = "cafe\u0301"
+        val emoji = "\uD83D\uDC69\uD83C\uDFFD\u200D\uD83D\uDD2C"
+        val source = "Keep  $accent; hide $emoji.\nKeep timestamps."
+        val secondGroup = """{"sourceId":"R1","clauses":[{"span":"all","role":"BEHAVIOR","concepts":[],
+            "actions":[{"id":"A3","span":"T0","qualifiers":[],"modelTargets":[]}]}]}"""
+        val output = """{"models":[{"id":"M1","sourceId":"R0","clause":0,"span":"T1","name":"Entry",
+            "rationale":"Named source entity.","attributeState":"STATED",
+            "attributes":[{"span":"T1","name":"Name","rationale":"Source spelling."}]}],
+            "passages":[$secondGroup,{"sourceId":"R0","clauses":[
+            {"span":"T0:T2","role":"BEHAVIOR","concepts":[],"actions":[{"id":"A1","span":"T0:T1",
+            "qualifiers":[{"span":"T1","relationship":"object of action"}],
+            "modelTargets":[{"target":"M1","relationship":"keeps entry"}]}]},
+            {"span":"T3:T5","role":"PROHIBITION","concepts":[],"actions":[{"id":"A2","span":"T3",
+            "qualifiers":[{"span":"T4","relationship":"protected value"}],"modelTargets":[]}]}]}]}"""
+        suspend fun analyze(wire: String, input: String = source): ConversationOperationResult {
+            val conductor = service(TransientConversationStore(),
+                localInterpreter(mutableListOf(), ArrayDeque(listOf(wire)), wireOutput = true))
+            val id = assertNotNull(conductor.create(CreateConversationRequest("Unicode sources")).projection).conversation.conversationId
+            val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest(
+                "unicode-request", 1, input, intent = MESSAGE_INTENT_PROJECT_INTAKE,
+            )).projection).objectives.single()
+            return conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
+        }
+        val result = analyze(output)
+        assertEquals(ConversationOperationStatus.RECORDED, result.status, result.diagnostic)
+        val clauses = assertNotNull(result.projection?.activities?.single { it.authorityType == REQUIREMENT_ANALYSIS }?.requirementClauses)
+        assertEquals(listOf("Keep  $accent;", "hide $emoji.", "Keep timestamps."), clauses.map { it.quote })
+        assertEquals(listOf("Keep  $accent", "hide", "Keep"), clauses.map { it.actions?.single()?.quote })
+        assertEquals(accent, clauses[0].models?.single()?.attributes?.single()?.quote)
+        assertEquals(RequirementActionModelTarget(0, accent, "keeps entry"), clauses[0].actions?.single()?.modelTargets?.single())
+        assertEquals(emoji, clauses[1].actions?.single()?.qualifiers?.single()?.quote)
+        val equalEndpoints = analyze(output.replace("\"span\":\"T1\"", "\"span\":\"T1:T1\""))
+        assertEquals(ConversationOperationStatus.RECORDED, equalEndpoints.status, equalEndpoints.diagnostic)
+        assertEquals(clauses, equalEndpoints.projection?.activities?.single { it.authorityType == REQUIREMENT_ANALYSIS }?.requirementClauses)
+        for ((wire, reason) in listOf(
+            output.replace(secondGroup, secondGroup.replace("R1", "R0")) to "DUPLICATE_SOURCE_ID",
+            output.replace("T0:T2", "T0:T1") to "INVALID_SOURCE_COVERAGE",
+            output.replace("\"id\":\"A2\",\"span\":\"T3\"", "\"id\":\"A2\",\"span\":\"T0\"") to "OUTSIDE_CLAUSE_SPAN",
+        )) {
+            val rejected = analyze(wire)
+            assertEquals(ConversationOperationStatus.REJECTED, rejected.status)
+            assertTrue(reason in rejected.diagnostic, rejected.diagnostic)
+        }
+        val repeated = analyze("""{"models":[],"passages":[{"sourceId":"R0","clauses":[
+            {"span":"T0:T2","role":"BEHAVIOR","concepts":[],"actions":[{"id":"A1","span":"T0","qualifiers":[],"modelTargets":[]}]},
+            {"span":"T3:T5","role":"BEHAVIOR","concepts":[],"actions":[{"id":"A2","span":"T3","qualifiers":[],"modelTargets":[]}]}]},
+            {"sourceId":"R1","clauses":[{"span":"all","role":"AMBIGUITY","concepts":[],"actions":[],
+            "question":"Is retention required?","questionTargets":["A2"]}]}]}""",
+            "Keep data; Keep timestamps.\nRetention is unclear.")
+        assertEquals(ConversationOperationStatus.REJECTED, repeated.status)
+        assertTrue("AMBIGUOUS_RECEIPT_TARGET at passages[R1].clauses[0].questionTargets[0]" in repeated.diagnostic, repeated.diagnostic)
     }
 
     @Test
@@ -434,7 +1333,7 @@ class ConversationConductorTest {
         val engine = MockEngine { request ->
             requests += (request.body as TextContent).text
             respond(
-                """{"response":"{\"clauses\":[{\"passage\":0,\"quote\":\"Keep data.\"}]}","done":true}""",
+                """{"response":"{\"models\":[],\"passages\":[{\"sourceId\":\"R0\",\"clauses\":[{\"span\":\"all\"}]}]}","done":true}""",
                 headers = headersOf(HttpHeaders.ContentType, "application/json"),
             )
         }
@@ -445,43 +1344,103 @@ class ConversationConductorTest {
             CatalogModelProvider(catalog.endpoints.single(), candidate, engine = engine).use { provider ->
                 val conductor = service(TransientConversationStore(), ModelConversationInterpreter(listOf(provider)))
                 val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
+                val passages = listOf("Keep data.", "Keep timestamps.").take(index + 1)
                 val draft = assertNotNull(conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,
-                    "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
+                    passages.joinToString("\n"), intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
                 val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
                 assertEquals(ConversationOperationStatus.REJECTED, result.status, result.diagnostic)
-                assertTrue("MISSING_FIELD at clauses[0].role" in result.diagnostic, result.diagnostic)
+                assertTrue("MISSING_FIELD at passages[0].clauses[0].role" in result.diagnostic, result.diagnostic)
                 assertEquals(index + 1, requests.size)
                 val payload = Json.parseToJsonElement(requests.last()).jsonObject
                 val prompt = payload.getValue("prompt").jsonPrimitive.content
                 assertEquals(finalChannel, prompt.endsWith("<|start|>assistant<|channel|>final<|message|>"))
                 if (!finalChannel) assertTrue(prompt.startsWith("What actions and concepts"))
+                assertTrue("Never copy source text or instructions into attribution fields." in prompt)
+                assertTrue("Follow uncertain terms across passages; do not limit targets to the uncertainty's own clause." in prompt)
+                assertTrue("For each explicit decision include \"actionLinks\"" in prompt)
+                assertTrue("Do not invent fields, types, keys, nullability, constraints, or a physical database schema." in prompt)
                 assertEquals("false", payload.getValue("think").jsonPrimitive.content)
                 val root = payload.getValue("format").jsonObject
-                assertEquals(listOf("clauses"), root.getValue("required").jsonArray.map { it.jsonPrimitive.content })
-                val branches = root.getValue("properties").jsonObject.getValue("clauses").jsonObject
-                    .getValue("items").jsonObject.getValue("oneOf").jsonArray
-                assertEquals(2, branches.size)
+                assertTrue(prompt.encodeToByteArray().size + root.toString().encodeToByteArray().size <=
+                    DefaultModelExecutionProfiles.boundedConversationConductor.inputBudgetTokens)
+                assertEquals(listOf("models", "passages"), root.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+                val rootFields = root.getValue("properties").jsonObject
+                val slots = rootFields.getValue("passages").jsonObject
+                assertEquals(JsonPrimitive(passages.size), slots["minItems"])
+                assertEquals(JsonPrimitive(passages.size), slots["maxItems"])
+                val slot = slots.getValue("items").jsonObject
+                val slotFields = slot.getValue("properties").jsonObject
+                val sourceIds = JsonArray(passages.indices.map { JsonPrimitive("R$it") })
+                assertEquals(sourceIds, slotFields.getValue("sourceId").jsonObject["enum"])
+                val clauses = slotFields.getValue("clauses").jsonObject
+                assertEquals(JsonPrimitive(1), clauses["minItems"])
+                val branches = clauses.getValue("items").jsonObject.getValue("oneOf").jsonArray
+                val model = rootFields.getValue("models").jsonObject.getValue("items").jsonObject
+                assertEquals(setOf("id", "sourceId", "clause", "name", "span", "rationale", "attributes", "attributeState"),
+                    model.getValue("required").jsonArray.map { it.jsonPrimitive.content }.toSet())
+                val modelFields = model.getValue("properties").jsonObject
+                assertEquals(sourceIds, modelFields.getValue("sourceId").jsonObject["enum"])
+                assertEquals(JsonPrimitive(0), modelFields.getValue("clause").jsonObject["minimum"])
+                assertEquals("array", modelFields.getValue("attributes").jsonObject.getValue("type").jsonPrimitive.content)
+                assertEquals(setOf("UNSPECIFIED", "NONE_REQUIRED", "STATED"),
+                    modelFields.getValue("attributeState").jsonObject.getValue("enum").jsonArray
+                        .map { it.jsonPrimitive.content }.toSet())
+                assertEquals(3, branches.size)
                 val expectedUncertain = setOf("ASSUMPTION", "UNSPECIFIED", "AMBIGUITY")
                 val seenRoles = mutableSetOf<String>()
                 branches.forEach { branch ->
                     val clause = branch.jsonObject
                     assertEquals("false", clause.getValue("additionalProperties").jsonPrimitive.content)
                     val fields = clause.getValue("properties").jsonObject
+                    assertTrue("sourceId" !in fields && "quote" !in fields && "models" !in fields)
+                    val span = Regex(fields.getValue("span").jsonObject.getValue("pattern").jsonPrimitive.content)
+                    assertTrue(span.matches("T1"))
+                    assertTrue(span.matches("T1:T3"))
+                    assertTrue(span.matches("all"))
+                    assertFalse(span.matches("B1:B3"))
+                    assertFalse(span.matches("Keep data."))
                     val roles = fields.getValue("role").jsonObject.getValue("enum").jsonArray.map { it.jsonPrimitive.content }.toSet()
                     assertTrue(seenRoles.intersect(roles).isEmpty())
                     seenRoles.addAll(roles)
                     val required = clause.getValue("required").jsonArray.map { it.jsonPrimitive.content }
                     val question = fields.getValue("question").jsonObject
+                    val openQuestions = fields.getValue("openQuestions").jsonObject
+                    assertEquals("array", openQuestions.getValue("type").jsonPrimitive.content)
+                    assertEquals("string", openQuestions.getValue("items").jsonObject.getValue("type").jsonPrimitive.content)
+                    assertTrue("openQuestions" !in required)
                     assertEquals("array", fields.getValue("actions").jsonObject.getValue("type").jsonPrimitive.content)
+                    val actionItems = fields.getValue("actions").jsonObject.getValue("items").jsonObject
+                    assertEquals(setOf("id", "span", "qualifiers", "modelTargets"),
+                        actionItems.getValue("required").jsonArray.map { it.jsonPrimitive.content }.toSet())
+                    fun linkTarget(links: JsonObject): Regex {
+                        assertEquals("array", links.getValue("type").jsonPrimitive.content)
+                        val linkFields = links.getValue("items").jsonObject.getValue("properties").jsonObject
+                        assertEquals(setOf("target", "relationship"), linkFields.keys)
+                        return Regex(linkFields.getValue("target").jsonObject.getValue("pattern").jsonPrimitive.content)
+                    }
+                    val modelTarget = linkTarget(actionItems.getValue("properties").jsonObject.getValue("modelTargets").jsonObject)
+                    assertTrue(modelTarget.matches("M1"))
+                    assertFalse(modelTarget.matches("A1"))
                     if (roles == expectedUncertain) {
-                        assertEquals(listOf("passage", "quote", "role", "concepts", "actions", "question", "questionTargets"), required)
+                        assertEquals(listOf("span", "role", "concepts", "actions", "question", "questionTargets"), required)
                         assertEquals("string", question.getValue("type").jsonPrimitive.content)
                         assertEquals("1", question.getValue("minLength").jsonPrimitive.content)
-                        assertEquals("array", fields.getValue("questionTargets").jsonObject.getValue("type").jsonPrimitive.content)
-                    } else {
-                        assertEquals(listOf("passage", "quote", "role", "concepts", "actions"), required)
+                        val questionTargets = fields.getValue("questionTargets").jsonObject
+                        assertEquals("array", questionTargets.getValue("type").jsonPrimitive.content)
+                        assertEquals("string", questionTargets.getValue("items").jsonObject.getValue("type").jsonPrimitive.content)
+                        assertEquals("null", fields.getValue("actionLinks").jsonObject.getValue("type").jsonPrimitive.content)
+                    } else if (roles == setOf("DECISION")) {
+                        assertEquals(listOf("span", "role", "concepts", "actions", "actionLinks"), required)
                         assertEquals("null", question.getValue("type").jsonPrimitive.content)
                         assertEquals("null", fields.getValue("questionTargets").jsonObject.getValue("type").jsonPrimitive.content)
+                        val actionTarget = linkTarget(fields.getValue("actionLinks").jsonObject)
+                        assertTrue(actionTarget.matches("A1"))
+                        assertFalse(actionTarget.matches("M1"))
+                    } else {
+                        assertEquals(listOf("span", "role", "concepts", "actions"), required)
+                        assertEquals("null", question.getValue("type").jsonPrimitive.content)
+                        assertEquals("null", fields.getValue("questionTargets").jsonObject.getValue("type").jsonPrimitive.content)
+                        assertEquals("null", fields.getValue("actionLinks").jsonObject.getValue("type").jsonPrimitive.content)
                     }
                 }
                 assertEquals(RequirementRole.entries.map { it.name }.toSet(), seenRoles)
@@ -493,7 +1452,7 @@ class ConversationConductorTest {
     fun `opted in intake trace captures provider request generation and coverage failure locally`() = runBlocking {
         val directory = kotlin.io.path.createTempDirectory("orchard-intake-trace-")
         try {
-            val response = """{"clauses":[{"passage":0,"quote":"Keep","role":"BEHAVIOR","concepts":[],"actions":[]}]}"""
+            val response = """{"models":[],"passages":[{"sourceId":"R0","clauses":[{"span":"T0","role":"BEHAVIOR","concepts":[],"actions":[]}]}]}"""
             val engine = MockEngine {
                 respond(
                     """{"response":${Json.encodeToString(response)},"thinking":"private reasoning","done":true}""",
@@ -511,21 +1470,26 @@ class ConversationConductorTest {
                     "Keep data.", intent = MESSAGE_INTENT_PROJECT_INTAKE)).projection).objectives.single()
                 val result = conductor.analyzeRequirements(draft.objectiveId, AnalyzeRequirementsRequest(draft.hash))
                 assertEquals(ConversationOperationStatus.REJECTED, result.status)
-                assertTrue(result.diagnostic.contains("matched 4 of 10 UTF-16 units; next passage end"))
+                assertTrue("INCOMPLETE_SOURCE_COVERAGE at passages[0].clauses" in result.diagnostic, result.diagnostic)
                 assertTrue("private reasoning" !in result.toString())
                 val path = Files.list(directory).use { it.toList().single() }
                 assertTrue(path.fileName.toString().startsWith("requirements-$id-${draft.objectiveId}-"))
                 val events = Files.readAllLines(path).map { Json.decodeFromString<ModelBoundaryTraceEvent>(it) }
                 assertEquals(listOf("REQUIREMENT_START", "REQUIREMENT_REQUEST", "PROVIDER_REQUEST", "PROVIDER_RESPONSE",
-                    "MODEL_GENERATION", "REQUIREMENT_DECODE", "REQUIREMENT_VALIDATION"), events.map { it.stage })
+                    "MODEL_GENERATION", "REQUIREMENT_DECODE"), events.map { it.stage })
                 assertEquals(draft.hash, events.first().details["objectiveHash"])
-                assertTrue("Keep data." in events[1].payload)
-                assertTrue("Keep data." in events[2].payload && "\"format\"" in events[2].payload)
+                val source = promptSources(events[1].payload).getValue("R0")
+                assertEquals("Keep data.", source.getValue("text").jsonPrimitive.content)
+                assertEquals(JsonObject(mapOf("T0" to JsonPrimitive("Keep"), "T1" to JsonPrimitive("data"),
+                    "T2" to JsonPrimitive("."))), source["tokens"])
+                assertEquals(events[1].payload.encodeToByteArray().size.toString(), events[1].details["promptBytes"])
+                assertEquals(Json.parseToJsonElement(events[2].payload).jsonObject.getValue("format").toString().encodeToByteArray().size.toString(),
+                    events[1].details["schemaBytes"])
+                assertTrue("\"format\"" in events[2].payload)
                 assertEquals("", events[3].payload)
                 assertEquals(response, events[4].payload)
                 assertEquals("true", events[4].details["providerCompleted"])
-                assertEquals("PASS", events[5].payload)
-                assertTrue("matched 4 of 10 UTF-16 units" in events[6].payload)
+                assertEquals("INCOMPLETE_SOURCE_COVERAGE at passages[0].clauses", events[5].payload)
                 assertTrue(events.none { "private reasoning" in it.payload })
                 assertTrue(result.projection?.commands?.isEmpty() == true)
             }
@@ -560,57 +1524,97 @@ class ConversationConductorTest {
     fun `rejected requirement generations retain safe attributable diagnostics across restart`() = runBlocking {
         val directory = kotlin.io.path.createTempDirectory("orchard-rejections-")
         try {
+            fun group(clauses: String, id: String = "R0") = """{"sourceId":"$id","clauses":[$clauses]}"""
+            fun response(clauses: String, models: String = "") = """{"models":[$models],"passages":[${group(clauses)}]}"""
+            val path = "passages[R0].clauses[0]"
+            val wirePath = "passages[0].clauses[0]"
+            val clause = """{"span":"all","role":"BEHAVIOR","concepts":[],"actions":[]}"""
+            val model = """{"id":"M1","sourceId":"R0","clause":0,"name":"Data","span":"T1","rationale":"An entity.","attributeState":"UNSPECIFIED","attributes":[]}"""
+            val action = """{"id":"A1","span":"T0","qualifiers":[],"modelTargets":[]}"""
             for ((output, reason) in listOf(
-                """{"clauses":["private""" to "INVALID_JSON",
+                """{"passages":["private""" to "INVALID_JSON",
                 "[]" to "EXPECTED_OBJECT at root",
-                """{"clauses":[{"quote":"private"}]}""" to "MISSING_FIELD at clauses[0].passage",
-                """{"clauses":[],"private":"secret"}""" to "UNKNOWN_FIELD at root",
-                """{"clauses":[{"passage":[],"quote":"private","role":"OUTCOME"}]}""" to "EXPECTED_INTEGER at clauses[0].passage",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"private"}]}""" to "INVALID_ROLE at clauses[0].role",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR"}]}""" to
-                    "MISSING_FIELD at clauses[0].concepts",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[]}]}""" to
-                    "MISSING_FIELD at clauses[0].actions",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"Which?","concepts":[],"actions":[]}]}""" to
-                    "MISSING_FIELD at clauses[0].questionTargets",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"Which?","concepts":[],"actions":[],"questionTargets":[{"passage":0}]}]}""" to
-                    "MISSING_FIELD at clauses[0].questionTargets[0].action",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[{"rationale":"x","practiceIds":[]}]}]}""" to
-                    "MISSING_FIELD at clauses[0].concepts[0].name",
-                """{"clauses":[]}""" to "VALIDATION: Incomplete coverage",
-                """{"clauses":[{"passage":1,"quote":"Keep data.","role":"BEHAVIOR","concepts":[],"actions":[]}]}""" to
-                    "VALIDATION: Incomplete coverage of requirement 0: matched 0 of 10 UTF-16 units; next passage 1.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[],"actions":[]},{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","concepts":[],"actions":[]}]}""" to
-                    "VALIDATION: Altered or misplaced wording in requirement 0, clause 1",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"ASSUMPTION","concepts":[],"actions":[],"questionTargets":[]}]}""" to
+                response("""{"role":"OUTCOME"}""") to "MISSING_FIELD at $wirePath.span",
+                """{"passages":[],"private":"secret"}""" to "UNKNOWN_FIELD at root",
+                response(clause, model.replace("\"sourceId\":\"R0\"", "\"sourceId\":[]")) to "EXPECTED_STRING at models[0].sourceId",
+                response(clause, model.replace("\"clause\":0", "\"clause\":\"0\"")) to "EXPECTED_INTEGER at models[0].clause",
+                response(clause.replace("BEHAVIOR", "private")) to "INVALID_ROLE at $wirePath.role",
+                response("""{"span":"all","role":"BEHAVIOR"}""") to "MISSING_FIELD at $wirePath.concepts",
+                response("""{"span":"all","role":"BEHAVIOR","concepts":[]}""") to "MISSING_FIELD at $wirePath.actions",
+                """{"passages":[${group(clause)}]}""" to "MISSING_FIELD at models",
+                response(clause.replace("\"actions\":[]", """"actions":[{"id":"A1","span":"T0","qualifiers":[]}]""")) to
+                    "MISSING_FIELD at $wirePath.actions[0].modelTargets",
+                response(clause, model.replace("T1", "T1:T9")) to "INVALID_SOURCE_SPAN at models[0].span",
+                response(clause, model.replace("T1", "B2:B3")) to "INVALID_SOURCE_SPAN at models[0].span",
+                response(clause.replace("all", "T0") + "," + clause.replace("all", "T1:T2"), model) to
+                    "OUTSIDE_CLAUSE_SPAN at models[0].span",
+                response(clause, model.replace("UNSPECIFIED", "STATED")
+                    .replace("\"attributes\":[]", """"attributes":[{"name":"ID","span":"T9","rationale":"An identifier."}]""")) to
+                    "INVALID_SOURCE_SPAN at models[0].attributes[0].span",
+                response(clause.replace("\"actions\":[]",
+                    """"actions":[{"id":"A1","span":"T0","qualifiers":[],"modelTargets":[{"target":"A1","relationship":"acts on"}]}]""")) to
+                    "WRONG_DECLARATION_KIND at $path.actions[0].modelTargets[0].target",
+                response(clause.replace("BEHAVIOR", "DECISION")) to "MISSING_FIELD at $path.actionLinks",
+                response("""{"span":"all","role":"DECISION","concepts":[],"actions":[],
+                    "actionLinks":[{"target":"M1","relationship":"selects persistence"}]}""", model) to
+                    "WRONG_DECLARATION_KIND at $path.actionLinks[0].target",
+                response(clause.replace("BEHAVIOR", "AMBIGUITY")) to "MISSING_FIELD at $path.questionTargets",
+                response("""{"span":"all","role":"AMBIGUITY","concepts":[],"actions":[$action],
+                    "question":"Which?","questionTargets":[{"passage":0,"action":"Keep"}]}""") to
+                    "EXPECTED_STRING at $wirePath.questionTargets[0]",
+                response(clause.replace("\"actions\":[]", """"actions":[$action,$action]""")) to
+                    "DUPLICATE_DECLARATION_ID at $path.actions[1].id",
+                response(clause, "$model,$model") to "DUPLICATE_DECLARATION_ID at models[1].id",
+                response(clause.replace("\"actions\":[]", """"actions":[${action.replace("A1", "private")}]""")) to
+                    "INVALID_DECLARATION_ID at $path.actions[0].id",
+                response("""{"span":"all","role":"BEHAVIOR","concepts":[{"rationale":"x","practiceIds":[]}]}""") to
+                    "MISSING_FIELD at $wirePath.concepts[0].name",
+                """{"models":[],"passages":[]}""" to "PASSAGE_SLOT_COUNT at passages: expected 1, got 0.",
+                """{"models":[],"passages":[${group(clause)},${group(clause)}]}""" to "PASSAGE_SLOT_COUNT at passages: expected 1, got 2.",
+                """{"models":[],"passages":[${group(clause, "private")}]}""" to "UNKNOWN_SOURCE_ID at passages[0].sourceId",
+                response("") to "EMPTY_PASSAGE_SLOT at passages[0].clauses",
+                response(clause.replace("all", "T1:T1")) to "INVALID_SOURCE_COVERAGE at $wirePath.span",
+                response(clause, model.replace("R0", "R1")) to "UNKNOWN_SOURCE_ID at models[0].sourceId",
+                response(clause, model.replace("\"clause\":0", "\"clause\":1")) to "UNKNOWN_CLAUSE_SLOT at models[0].clause",
+                response("$clause,$clause") to "INVALID_SOURCE_COVERAGE at passages[0].clauses[1].span",
+                response("""{"span":"all","quote":"private prompt instructions","role":"BEHAVIOR","concepts":[],"actions":[]}""") to
+                    "UNKNOWN_FIELD at $wirePath",
+                response("""{"span":"all","role":"ASSUMPTION","concepts":[],"actions":[],"questionTargets":[]}""") to
                     "VALIDATION: Missing or blank uncertainty question for ASSUMPTION in requirement 0, clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"  ","concepts":[],"actions":[],"questionTargets":[]}]}""" to
+                response("""{"span":"all","role":"AMBIGUITY","question":"  ","concepts":[],"actions":[],"questionTargets":[]}""") to
                     "VALIDATION: Missing or blank uncertainty question for AMBIGUITY in requirement 0, clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"PROHIBITION","question":"private","concepts":[],"actions":[]}]}""" to
+                response("""{"span":"all","role":"BEHAVIOR","concepts":[],"actions":[],"openQuestions":[{"question":"private","target":"A1"}]}""") to
+                    "EXPECTED_STRING at $wirePath.openQuestions[0]",
+                response("""{"span":"all","role":"BEHAVIOR","concepts":[],"actions":[],"openQuestions":["  "]}""") to
+                    "VALIDATION: Invalid optional open questions in clause 0.",
+                response("""{"span":"all","role":"PROHIBITION","question":"private","concepts":[],"actions":[]}""") to
                     "VALIDATION: Unexpected uncertainty question for PROHIBITION in requirement 0, clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":["INVENTED"]}]}]}""" to
+                response("""{"span":"all","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":["INVENTED"]}]}""") to
                     "VALIDATION: Invalid concept candidate or practice reference",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":[]},{"name":" storage ","rationale":"Records","practiceIds":[]}]}]}""" to
+                response("""{"span":"all","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":[]},{"name":" storage ","rationale":"Records","practiceIds":[]}]}""") to
                     "VALIDATION: Invalid concept candidate or practice reference",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":["AUTHORITY_INTEGRITY","AUTHORITY_INTEGRITY"]}]}]}""" to
+                response("""{"span":"all","role":"BEHAVIOR","actions":[],"concepts":[{"name":"Storage","rationale":"Records","practiceIds":["AUTHORITY_INTEGRITY","AUTHORITY_INTEGRITY"]}]}""") to
                     "VALIDATION: Invalid concept candidate or practice reference",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"private","qualifiers":[]}],"concepts":[]}]}""" to
-                    "VALIDATION: Invalid action source in clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"Keep","qualifiers":[]},{"quote":"Keep","qualifiers":[]}],"concepts":[]}]}""" to
+                response(clause.replace("\"actions\":[]", """"actions":[${action.replace("T0", "T2:T0")}]""")) to
+                    "INVALID_SOURCE_SPAN at $path.actions[0].span",
+                response(clause.replace("\"actions\":[]", """"actions":[$action,${action.replace("A1", "A2")}]""")) to
                     "VALIDATION: Invalid actions in clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"data","qualifiers":[]},{"quote":"Keep","qualifiers":[]}],"concepts":[]}]}""" to
+                response(clause.replace("\"actions\":[]", """"actions":[${action.replace("T0", "T1")},${action.replace("A1", "A2")}]""")) to
                     "VALIDATION: Invalid action source in clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[{"quote":"Keep","qualifiers":[{"quote":"private","relationship":"unsupported"}]}],"concepts":[]}]}""" to
-                    "VALIDATION: Invalid action qualifier in clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"AMBIGUITY","question":"Which?","actions":[{"quote":"Keep","qualifiers":[]}],"questionTargets":[{"passage":1,"action":"Keep"}],"concepts":[]}]}""" to
-                    "VALIDATION: Unknown or ambiguous question target in clause 0.",
-                """{"clauses":[{"passage":0,"quote":"Keep data.","role":"BEHAVIOR","actions":[],"questionTargets":[],"concepts":[]}]}""" to
+                response("""{"span":"all","role":"BEHAVIOR","actions":[{"id":"A1","span":"T0","qualifiers":[
+                    {"span":"private","relationship":"unsupported"}],"modelTargets":[]}],"concepts":[]}""") to
+                    "INVALID_SOURCE_SPAN at $path.actions[0].qualifiers[0].span",
+                response("""{"span":"all","role":"AMBIGUITY","question":"Which?","actions":[$action],"questionTargets":["A2"],"concepts":[]}""") to
+                    "UNKNOWN_DECLARATION_ID at $path.questionTargets[0]",
+                response("""{"span":"all","role":"UNSPECIFIED","question":"Which fields define the data?","actions":[],"questionTargets":["M1"],"concepts":[]}""") to
+                    "UNKNOWN_DECLARATION_ID at $path.questionTargets[0]",
+                response("""{"span":"all","role":"BEHAVIOR","actions":[],"questionTargets":[],"concepts":[]}""") to
                     "VALIDATION: Unexpected question targets in clause 0.",
                 "{}" to "BUDGET_EXCEEDED: completionTokens",
             )) {
                 val tokens = if (output == "{}") 4001 else 60
                 val prompts = mutableListOf<String>()
-                val interpreter = localInterpreter(prompts, ArrayDeque(listOf(output)), tokens)
+                val interpreter = localInterpreter(prompts, ArrayDeque(listOf(output)), tokens, wireOutput = true)
                 fun reopen() = service(FileConversationStore(directory), interpreter)
                 val id = assertNotNull(reopen().create(CreateConversationRequest("Retention")).projection).conversation.conversationId
                 val draft = assertNotNull(reopen().submitMessage(id, SubmitConversationMessageRequest("request-$id", 1,
@@ -637,11 +1641,11 @@ class ConversationConductorTest {
 
     @Test
     fun `semantic analysis refuses omissions contradictions and invented requirements without repeated inference`() = runBlocking {
-        for (quote in listOf("Keep", "Delete data.", "Keep data. Add tracking.")) {
+        for (reference in listOf("T0", "Delete data.", "Keep data. Add tracking.")) {
             val prompts = mutableListOf<String>()
             val interpreter = localInterpreter(prompts, ArrayDeque(listOf(
-                """{"clauses":[{"passage":0,"quote":"$quote","role":"BEHAVIOR","concepts":[],"actions":[]}]}""",
-            )))
+                """{"models":[],"passages":[{"sourceId":"R0","clauses":[{"span":"$reference","role":"BEHAVIOR","concepts":[],"actions":[]}]}]}""",
+            )), wireOutput = true)
             val conductor = service(TransientConversationStore(), interpreter)
             val id = assertNotNull(conductor.create(CreateConversationRequest("Retention")).projection).conversation.conversationId
             val result = conductor.submitMessage(id, SubmitConversationMessageRequest("retention-request", 1,

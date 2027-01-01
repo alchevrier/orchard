@@ -7,11 +7,75 @@ import kotlin.test.assertTrue
 
 class HypothesisResolutionTest {
     @Test
-    fun `candidate action dependencies select their unresolved source linked question`() {
+    fun `a source named choice holds only its unique action without changing question identity`() {
+        val source = "Publish the bulletin.\nPrint a copy.\nWe have not decided whether publish should run now or at noon.\nPublish the summary."
+        val question = IntakeQuestionCandidate(2, 2, source.lines()[2], "When?", "source", "receipt")
+        val actions = listOf("Publish the bulletin", "Print").mapIndexed { index, name ->
+            IntakeActionCandidate(index, index, 0, source.lines()[index], name, "source", "receipt")
+        }
+        fun review(candidates: List<IntakeActionCandidate>, answers: Map<String, String> = emptyMap(),
+                   proposed: IntakeQuestionCandidate = question) =
+            requireNotNull(requirementAttention(mapOf("source" to source), "revision", "receipt", emptyList(),
+                actionCandidates = candidates, questionCandidates = listOf(proposed), answers = answers).actionReview)
+        val pending = review(actions)
+        assertEquals(listOf("Print"), pending.refinableActions().map { it.quote })
+        assertEquals(question.reference(), pending.waitingForUser().single().question.reference())
+        assertEquals(IntakeQuestionActionTargetCandidate(0, "Publish the bulletin"), pending.waitingForUser().single().sourceActionTarget)
+        assertEquals("Publish the bulletin.", pending.waitingForUser().single().actionBlocks.single().actionClause)
+        assertEquals(IntakeActionBlockEvidence.SOURCE, pending.waitingForUser().single().actionBlocks.single().evidence)
+        assertEquals(actions, review(actions, mapOf(question.reference() to "answer")).refinableActions())
+        val wrongTarget = IntakeQuestionActionTargetCandidate(1, "Print")
+        val wrong = review(actions, proposed = question.copy(actionTargets = listOf(wrongTarget)))
+        assertEquals(listOf("Print"), wrong.refinableActions().map { it.quote })
+        assertEquals(listOf(wrongTarget), wrong.relationshipReviews.single().actionTargets)
+        val ambiguous = actions + actions.first().copy(passage = 3, clauseIndex = 3, clauseQuote = source.lines()[3], quote = "Publish the summary")
+        val unresolved = review(ambiguous)
+        assertEquals(ambiguous, unresolved.refinableActions())
+        assertEquals(listOf(0, 3), unresolved.relationshipReviews.single().actionTargets.map { it.passage })
+        assertTrue(unresolved.waitingForUser().single().actionBlocks.isEmpty())
+    }
+
+    @Test
+    fun `explicit operation parameters hold distinct actions but a narrower repeat case stays in review`() {
+        val lines = listOf(
+            "Tag entries for follow-up.", "File the completed forms.", "Index the reference books.", "Scan paper forms.",
+            "We still need to define what triggers the timer for tagging: submission or approval.",
+            "For filing, the open decision is the timing: daily versus weekly.",
+            "We haven't settled whether a repeat index should update the index or rebuild it.",
+            "There is no decision on how many forms will arrive, but this is not a prerequisite for scanning.",
+        )
+        val actions = listOf("Tag", "File", "Index", "Scan").mapIndexed { index, quote ->
+            IntakeActionCandidate(index, index, 0, lines[index], quote, "source", "receipt")
+        }
+        val questions = listOf("What starts the timer?", "When should filing run?", "Update or rebuild?", "How many forms?")
+            .mapIndexed { index, text ->
+                val passage = index + actions.size
+                IntakeQuestionCandidate(passage, passage, lines[passage], text, "source", "receipt")
+            }
+        fun review(answers: Map<String, String> = emptyMap()) = requireNotNull(requirementAttention(
+            mapOf("source" to lines.joinToString("\n")), "revision", "receipt", emptyList(),
+            actionCandidates = actions, questionCandidates = questions, answers = answers,
+        ).actionReview)
+        val pending = review()
+        assertEquals(listOf("Tag", "File"), pending.waitingForUser().flatMap { it.actionBlocks }.map { it.target.actionQuote })
+        assertTrue(pending.waitingForUser().flatMap { it.actionBlocks }.all { it.evidence == IntakeActionBlockEvidence.SOURCE })
+        assertEquals(listOf("Index", "Scan"), pending.refinableActions().map { it.quote })
+        assertEquals(listOf(IntakeQuestionActionTargetCandidate(2, "Index")),
+            pending.relationshipReviews.single { it.passage == 6 }.actionTargets)
+        assertTrue(pending.relationshipReviews.single { it.passage == 7 }.actionTargets.isEmpty())
+
+        val answered = review(mapOf(questions.first().reference() to "answer"))
+        assertEquals(listOf("Tag", "Index", "Scan"), answered.refinableActions().map { it.quote })
+        assertEquals(listOf("File"), answered.waitingForUser().flatMap { it.actionBlocks }.map { it.target.actionQuote })
+    }
+
+    @Test
+    fun `model target without source necessity stays in review and does not hold draft work`() {
         val sources = linkedMapOf("message:1@source" to "Archive entries; show unprocessed first.",
             "message:2@source" to "Unprocessed might exclude drafts.")
         val question = IntakeQuestionCandidate(1, 1, "Unprocessed might exclude drafts.",
-            "Are drafts excluded?", "message:2@source", "analysis-hash")
+            "Are drafts excluded?", "message:2@source", "analysis-hash",
+            actionTargets = listOf(IntakeQuestionActionTargetCandidate(0, "show unprocessed first")))
         val archive = IntakeActionCandidate(0, 0, 0, "Archive entries; show unprocessed first.",
             "Archive entries", "message:1@source", "analysis-hash")
         val show = IntakeActionCandidate(0, 0, 1, "Archive entries; show unprocessed first.",
@@ -21,21 +85,190 @@ class HypothesisResolutionTest {
             requirementAttention(sources, "revision", "analysis-hash", emptyList(),
                 actionCandidates = actions, questionCandidates = questions)
         val review = requireNotNull(attention(listOf(archive, show), listOf(question)).actionReview)
-        assertEquals(listOf(emptyList(), emptyList(), listOf(1)), review.dependencies.map { it.dependsOn })
+        assertEquals(listOf(emptyList(), emptyList(), emptyList()), review.dependencies.map { it.dependsOn })
+        assertEquals(listOf(archive, show), review.refinableActions())
+        assertEquals(question.actionTargets, review.relationshipReviews.single().actionTargets)
         assertEquals(question.question, review.next?.requirement?.purpose)
         assertEquals("unprocessed first", review.actions[1].qualifiers.single().quote)
-        assertEquals(listOf(1, 3), review.next?.suspendedOrders)
+        assertEquals(listOf(1), review.next?.suspendedOrders)
         assertTrue(review.dependencies.all { it.decision == AttentionDecision.INVESTIGATE &&
             it.prerequisites.all { dependency -> dependency.evidence.isEmpty() && !dependency.requirement.mandatory } })
         assertFailsWith<IllegalArgumentException> { attention(listOf(show.copy(quote = "Fabricated")), listOf(question)) }
         assertFailsWith<IllegalArgumentException> {
             attention(listOf(show.copy(qualifiers = listOf(IntakeQualifierCandidate("Fabricated", "priority")))), listOf(question))
         }
+
         assertFailsWith<IllegalArgumentException> { attention(listOf(show), listOf(question.copy(analysisReference = "other"))) }
         assertFailsWith<IllegalArgumentException> {
             attention(listOf(archive.copy(analysisReference = "old-receipt")), emptyList())
         }
         assertFailsWith<IllegalArgumentException> { attention(listOf(show), emptyList()) }
+    }
+
+    @Test
+    fun `answering one of two source choices for an action does not release the other`() {
+        val lines = listOf("Publish the bulletin.", "Print a copy.",
+            "We have not decided whether publish should run now or at noon.",
+            "We still need to decide whether publish should use email or the notice board.")
+        val actions = listOf("Publish", "Print").mapIndexed { index, name ->
+            IntakeActionCandidate(index, index, 0, lines[index], name, "source", "receipt")
+        }
+        val questions = listOf("When?", "Which channel?").mapIndexed { index, text ->
+            IntakeQuestionCandidate(index + 2, index + 2, lines[index + 2], text, "source", "receipt")
+        }
+        val partial = requireNotNull(requirementAttention(mapOf("source" to lines.joinToString("\n")),
+            "revision", "receipt", emptyList(), actionCandidates = actions, questionCandidates = questions,
+            answers = mapOf(questions.first().reference() to "answer")).actionReview)
+        assertEquals(listOf(questions.last()), partial.waitingForUser().map { it.question })
+        assertEquals(listOf(actions.last()), partial.refinableActions())
+    }
+
+    @Test
+    fun `an unmodeled action object produces a source linked review without holding refinement`() {
+        val source = "Record each loan."
+        val action = IntakeActionCandidate(
+            0, 0, 0, source, "Record each loan", "message:1@source", "analysis-hash",
+            qualifiers = listOf(IntakeQualifierCandidate("each loan", "object of action")),
+        )
+        val review = requireNotNull(requirementAttention(
+            mapOf("message:1@source" to source),
+            "revision",
+            "analysis-hash",
+            emptyList(),
+            actionCandidates = listOf(action),
+        ).actionReview)
+
+        val question = review.questions.single()
+        assertTrue(question.question.contains("each loan"))
+        assertEquals(listOf(IntakeQuestionActionTargetCandidate(0, action.quote)), question.actionTargets)
+        assertEquals(listOf(question), review.actions.single().questions)
+        assertEquals(listOf(emptyList(), emptyList()), review.dependencies.map { it.dependsOn })
+        assertTrue(review.waitingForUser().isEmpty())
+        assertEquals(listOf(1), review.questionWork.single().suspendedOrders)
+        assertEquals(review.actions, review.refinableActions())
+    }
+
+    @Test
+    fun `reviewing a declared object preserves recorded answers and does not match embedded words`() {
+        fun review(objectQuote: String, declared: Boolean, answers: Map<String, String> = emptyMap()): IntakeActionReview {
+            val source = "Archive $objectQuote."
+            val action = IntakeActionCandidate(0, 0, 0, source, "Archive", "message:1@source", "analysis-hash",
+                qualifiers = listOf(IntakeQualifierCandidate(objectQuote, "object of action")))
+            val models = if (declared) listOf(IntakeDataModelCandidate(
+                0, 0, source, "code", "Code", "Identifies the archived entity.", emptyList(),
+                "message:1@source", "analysis-hash", IntakeDataModelAttributeState.UNSPECIFIED,
+            )) else emptyList()
+            return requireNotNull(requirementAttention(mapOf(action.messageReference to source), "revision", action.analysisReference,
+                emptyList(), actionCandidates = listOf(action), modelCandidates = models, answers = answers).actionReview)
+        }
+        val prior = review("each code", declared = false)
+        val oldQuestion = prior.questionWork.single().question
+        val current = review("each code", declared = true)
+        val linkReview = current.questionWork.single { !it.requiresUserInput }
+        assertEquals(oldQuestion.reference(), linkReview.question.reference())
+        assertEquals(prior.actions.single().reference(), current.actions.single().reference())
+        assertEquals(current.actions, current.refinableActions())
+        assertTrue(current.dependencies.any { operation ->
+            operation.prerequisites.any { it.requirement.purpose?.startsWith("Review the missing model link") == true }
+        })
+        val answered = review("each code", declared = true, answers = mapOf(oldQuestion.reference() to "message:2@answer"))
+        assertEquals("message:2@answer", answered.questionWork.single { !it.requiresUserInput }.answerReference)
+        val embedded = review("each codebook", declared = true)
+        assertTrue(embedded.questionWork.any { !it.requiresUserInput && it.question.actionTargets.isNotEmpty() })
+        assertTrue(embedded.dependencies.none { operation ->
+            operation.prerequisites.any { it.requirement.purpose?.startsWith("Review the missing model link") == true }
+        })
+    }
+
+    @Test
+    fun `a question about a shared model tracks applicability without holding either draft action`() {
+        val text = "Create and purge accounts."
+        val policy = "Expiration is undecided."
+        val model = IntakeDataModelCandidate(0, 0, text, "accounts", "Account", "Managed entity.",
+            emptyList(), "request", "analysis", IntakeDataModelAttributeState.UNSPECIFIED)
+        val question = IntakeQuestionCandidate(1, 1, policy, "When does an account expire?", "policy", "analysis",
+            listOf(IntakeQuestionModelTargetCandidate(0, "accounts")),
+            listOf(IntakeQuestionActionTargetCandidate(0, "purge")))
+        val actions = listOf("Create", "purge").mapIndexed { index, quote ->
+            IntakeActionCandidate(0, 0, index, text, quote, "request", "analysis",
+                models = listOf(IntakeActionModelLinkCandidate(0, "accounts", "acts on")))
+        }
+        fun review(answers: Map<String, String>) = requireNotNull(requirementAttention(
+            linkedMapOf("request" to text, "policy" to policy), "revision", "analysis", emptyList(),
+            actionCandidates = actions, questionCandidates = listOf(question), modelCandidates = listOf(model),
+            answers = answers).actionReview)
+        val pending = review(emptyMap())
+        assertEquals(listOf("Create", "purge"), pending.refinableActions().map { it.quote })
+        assertEquals(listOf(1, 2, 3, 4), pending.waitingForUser().single().suspendedOrders)
+        assertTrue(pending.waitingForUser().single().actionBlocks.isEmpty())
+        assertEquals(pending.actions, review(mapOf(question.reference() to "answer")).refinableActions())
+    }
+
+    @Test
+    fun `candidate decisions link to affected actions without establishing the choice`() {
+        val sources = linkedMapOf(
+            "message:1@source" to "Use SQLite for persistence.",
+            "message:2@source" to "Record each loan.",
+        )
+        val decision = IntakeDecisionCandidate(0, 0, "Use SQLite for persistence.",
+            "selects local durable storage", "message:1@source", "analysis-hash")
+        val action = IntakeActionCandidate(1, 1, 0, "Record each loan.", "Record each loan",
+            "message:2@source", "analysis-hash", decisions = listOf(decision))
+        val review = requireNotNull(requirementAttention(sources, "revision", "analysis-hash", emptyList(),
+            actionCandidates = listOf(action)).actionReview)
+        assertEquals(listOf(decision), review.actions.single().decisions)
+        assertEquals(listOf(emptyList(), listOf(1)), review.dependencies.map { it.dependsOn })
+        assertTrue(requireNotNull(review.next).requirement.purpose?.contains("selects local durable storage") == true)
+        assertTrue(review.dependencies.all { it.decision == AttentionDecision.INVESTIGATE &&
+            it.prerequisites.all { dependency -> dependency.evidence.isEmpty() && !dependency.requirement.mandatory } })
+        val assignment = requireNotNull(reviewIntake(sources, listOf(sources.values.first())).planningAssignment())
+            .considerIntakeActions(review)
+        assertTrue("decisions constrain" in assignment.question)
+        assertTrue("unverified candidates" in assignment.constraint)
+        assertFailsWith<IllegalArgumentException> {
+            requirementAttention(sources, "revision", "analysis-hash", emptyList(),
+                actionCandidates = listOf(action.copy(decisions = listOf(decision.copy(quote = "Fabricated")))))
+        }
+    }
+
+    @Test
+    fun `candidate data model and action link remain unresolved and reach planning`() {
+        val source = "Record each loan with due date."
+        val sources = mapOf("message:1@source" to source)
+        val model = IntakeDataModelCandidate(0, 0, source, "loan", "Loan",
+            "The request names the recorded entity.",
+            listOf(IntakeDataModelAttributeCandidate("Due date", "due date", "The request states this detail.")),
+            "message:1@source", "analysis-hash", IntakeDataModelAttributeState.STATED)
+        val action = IntakeActionCandidate(0, 0, 0, source, "Record each loan",
+            "message:1@source", "analysis-hash",
+            models = listOf(IntakeActionModelLinkCandidate(0, "loan", "records an instance")))
+        val review = requireNotNull(requirementAttention(sources, "revision", "analysis-hash", emptyList(),
+            actionCandidates = listOf(action), modelCandidates = listOf(model)).actionReview)
+        assertEquals(listOf(model), review.modelCandidates)
+        assertEquals(listOf(emptyList(), listOf(1), listOf(2)), review.dependencies.map { it.dependsOn })
+        assertEquals("candidate data model", review.next?.requirement?.claim?.capability)
+        val assignment = ModelAssignment("Plan the implementation.", emptyList(), "Remain within scope.")
+            .considerIntakeActions(review)
+        assertTrue("domain models" in assignment.question)
+        assertTrue("data-model" in assignment.constraint)
+        assertFailsWith<IllegalArgumentException> {
+            requirementAttention(sources, "revision", "analysis-hash", emptyList(),
+                actionCandidates = listOf(action.copy(models = listOf(
+                    IntakeActionModelLinkCandidate(1, "loan", "records an instance"),
+                ))), modelCandidates = listOf(model))
+        }
+    }
+
+    @Test
+    fun `explicitly attribute free models do not ask the same clarification`() {
+        val source = "Use Loan references only."
+        val model = IntakeDataModelCandidate(0, 0, source, "Loan", "Loan",
+            "The request explicitly requires no model attributes.", emptyList(),
+            "message:1@source", "analysis-hash", IntakeDataModelAttributeState.NONE_REQUIRED)
+        val review = requireNotNull(requirementAttention(mapOf("message:1@source" to source),
+            "revision", "analysis-hash", emptyList(), actionCandidates = emptyList(),
+            modelCandidates = listOf(model)).actionReview)
+        assertTrue(review.questions.isEmpty())
     }
 
     @Test

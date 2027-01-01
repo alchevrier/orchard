@@ -369,8 +369,8 @@ class PilotServiceTest {
                 return@ConversationInterpreter InterpretedConversationTurn(
                     ConversationInterpretation("DISCUSS", "Candidate"),
                     requirementClauses = listOf(com.orchard.backend.conversation.RequirementClause(
-                        0, context.requirementPassages.single(), com.orchard.backend.conversation.RequirementRole.OUTCOME,
-                        concepts = emptyList(), actions = emptyList(),
+                        0, context.requirementPassages.single().text, com.orchard.backend.conversation.RequirementRole.OUTCOME,
+                        concepts = emptyList(), actions = emptyList(), models = emptyList(),
                     )),
                 )
             }

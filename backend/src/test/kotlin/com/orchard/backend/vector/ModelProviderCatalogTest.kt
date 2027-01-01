@@ -48,7 +48,11 @@ class ModelProviderCatalogTest {
         val engine = MockEngine { error("Unexpected request without schema") }
         CatalogModelProvider(endpoint, catalog.bindings.single(), engine = engine).use { provider ->
             val error = assertFailsWith<IllegalStateException> {
-                provider.executeStructured("classify", 256, 4096, com.orchard.backend.conversation.requirementFormat)
+                provider.executeStructured("classify", 256, 4096, com.orchard.backend.conversation.requirementFormat(
+                    com.orchard.backend.conversation.RequirementSources(listOf(
+                        com.orchard.backend.attention.RequirementPassage(0, "source", "Keep data."),
+                    )),
+                ))
             }
             assertTrue(error.message.orEmpty().contains("mandatory schema"))
             assertTrue(engine.requestHistory.isEmpty())

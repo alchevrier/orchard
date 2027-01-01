@@ -201,11 +201,91 @@ data class IntakeQuestionCandidate(
     val question: String,
     val messageReference: String,
     val analysisReference: String,
+    val modelTargets: List<IntakeQuestionModelTargetCandidate> = emptyList(),
+    val actionTargets: List<IntakeQuestionActionTargetCandidate> = emptyList(),
+    val openQuestionReviewReference: String? = null,
+) {
+    fun reference(): String = attentionDigest(Json.encodeToString(this))
+}
+
+@Serializable
+data class IntakeOpenQuestion(
+    val passage: Int,
+    val clauseIndex: Int,
+    val quote: String,
+    val question: String,
+    val messageReference: String,
+    val analysisReference: String,
+    val questionIndex: Int,
+    val disposition: IntakeOpenQuestionDisposition? = null,
+    val reviewReference: String? = null,
+    val kind: IntakeQuestionReviewKind = IntakeQuestionReviewKind.OPEN,
+)
+
+@Serializable
+enum class IntakeQuestionReviewKind { OPEN, SOURCE_UNCERTAINTY }
+
+@Serializable
+enum class IntakeOpenQuestionDisposition { OPTIONAL, ANSWERED_FROM_SOURCE, CONFIRMED_GAP }
+
+@Serializable
+data class IntakeQuestionModelTargetCandidate(
+    val passage: Int,
+    val modelQuote: String,
+)
+
+@Serializable
+data class IntakeQuestionActionTargetCandidate(
+    val passage: Int,
+    val actionQuote: String,
 )
 
 @Serializable
 data class IntakeQualifierCandidate(
     val quote: String,
+    val relationship: String,
+)
+
+@Serializable
+data class IntakeDecisionCandidate(
+    val passage: Int,
+    val clauseIndex: Int,
+    val quote: String,
+    val relationship: String,
+    val messageReference: String,
+    val analysisReference: String,
+)
+
+@Serializable
+data class IntakeDataModelAttributeCandidate(
+    val name: String,
+    val quote: String,
+    val rationale: String,
+)
+
+@Serializable
+enum class IntakeDataModelAttributeState {
+    UNSPECIFIED, NONE_REQUIRED, STATED,
+}
+
+@Serializable
+data class IntakeDataModelCandidate(
+    val passage: Int,
+    val clauseIndex: Int,
+    val clauseQuote: String,
+    val quote: String,
+    val name: String,
+    val rationale: String,
+    val attributes: List<IntakeDataModelAttributeCandidate>,
+    val messageReference: String,
+    val analysisReference: String,
+    val attributeState: IntakeDataModelAttributeState,
+)
+
+@Serializable
+data class IntakeActionModelLinkCandidate(
+    val passage: Int,
+    val modelQuote: String,
     val relationship: String,
 )
 
@@ -220,6 +300,54 @@ data class IntakeActionCandidate(
     val analysisReference: String,
     val questions: List<IntakeQuestionCandidate> = emptyList(),
     val qualifiers: List<IntakeQualifierCandidate> = emptyList(),
+    val decisions: List<IntakeDecisionCandidate> = emptyList(),
+    val models: List<IntakeActionModelLinkCandidate> = emptyList(),
+) {
+    fun reference(): String {
+        // A later review changes readiness, not the declared action's identity.
+        val declared = copy(questions = questions.filter { it.openQuestionReviewReference == null })
+        return attentionDigest(Json.encodeToString(declared))
+    }
+}
+
+@Serializable
+data class IntakeQuestionWork(
+    val question: IntakeQuestionCandidate,
+    val suspendedOrders: List<Int>,
+    val answerReference: String? = null,
+    val requiresUserInput: Boolean = true,
+    val sourceActionTarget: IntakeQuestionActionTargetCandidate? = null,
+    val actionBlocks: List<IntakeActionBlock> = emptyList(),
+)
+
+@Serializable
+data class IntakeActionBlock(
+    val target: IntakeQuestionActionTargetCandidate,
+    val actionClause: String,
+    val basis: String,
+    val evidence: IntakeActionBlockEvidence,
+)
+
+@Serializable
+enum class IntakeActionBlockEvidence { SOURCE, HUMAN_REVIEW }
+
+@Serializable
+enum class IntakeRelationshipKind {
+    ACTION_MODEL, DECISION_ACTION, QUESTION_TARGET, MODEL_IDENTITY,
+}
+
+@Serializable
+data class IntakeRelationshipReview(
+    val kind: IntakeRelationshipKind,
+    val passage: Int,
+    val clauseIndex: Int,
+    val quote: String,
+    val messageReference: String,
+    val analysisReference: String,
+    val actionIndex: Int? = null,
+    val basis: String? = null,
+    val modelTargets: List<IntakeQuestionModelTargetCandidate> = emptyList(),
+    val actionTargets: List<IntakeQuestionActionTargetCandidate> = emptyList(),
 )
 
 @Serializable
@@ -228,7 +356,23 @@ data class IntakeActionReview(
     val questions: List<IntakeQuestionCandidate>,
     val dependencies: List<AttentionOperation>,
     val next: AttentionObjective?,
-)
+    val modelCandidates: List<IntakeDataModelCandidate> = emptyList(),
+    val questionWork: List<IntakeQuestionWork> = emptyList(),
+    val relationshipReviews: List<IntakeRelationshipReview> = emptyList(),
+    val observationClauses: Set<Int> = emptySet(),
+) {
+    fun waitingForUser(): List<IntakeQuestionWork> = questionWork.filter { it.requiresUserInput && it.answerReference == null }
+
+    fun refinableActions(): List<IntakeActionCandidate> {
+        val suspended = questionWork.filter { it.answerReference == null }.flatMapTo(mutableSetOf()) { it.suspendedOrders }
+        return actions.zip(dependencies.takeLast(actions.size)).mapNotNull { (action, operation) ->
+            action.takeUnless { it.isNonProduct(observationClauses) || operation.order in suspended }
+        }
+    }
+}
+
+private fun IntakeActionCandidate.isNonProduct(observationClauses: Set<Int>): Boolean =
+    clauseIndex in observationClauses || isSourceNonProductAction(clauseQuote, quote)
 
 @Serializable
 data class IntakeBaselineQuestion(
@@ -247,26 +391,244 @@ data class RequirementAttention(
     val baselineQuestions: List<IntakeBaselineQuestion> = emptyList(),
     val conceptCandidates: List<IntakeConceptCandidate> = emptyList(),
     val actionReview: IntakeActionReview? = null,
+    val capabilityContext: List<AttentionDependency> = emptyList(),
+    val openQuestions: List<IntakeOpenQuestion> = emptyList(),
+    val sourceQuestionReviews: List<IntakeOpenQuestion> = emptyList(),
+    val engineeringQuestions: List<IntakeEngineeringQuestion> = emptyList(),
 )
+
+@Serializable
+data class IntakeEngineeringQuestion(
+    val passage: Int,
+    val clauseIndex: Int,
+    val quote: String,
+    val messageReference: String,
+    val analysisReference: String,
+    val concern: String,
+    val question: String,
+    val basis: String,
+)
+
+private const val CHOICE_WORD = """[\p{L}\p{N}_-]+"""
+private const val CHOICE_ACTION = "($CHOICE_WORD)"
+private const val CHOICE_ALTERNATIVES = """[^.;!?]+\s+(?:or|versus)\s+[^.;!?]+[.!?]?"""
+private const val CHOICE_PARAMETER = "(?:rule|trigger|timing|mode|policy|format)"
+private const val OPEN_STATE = "(?:is (?:still )?|remains )(?:open|undecided|unresolved)"
+private val unresolvedActionChoice = Regex(
+    """^(?:(?:we|the user) (?:(?:ha(?:ve|s) )?not|ha(?:ve|s)n['\u2019]t) (?:yet )?(?:decided|settled|chosen)|we still need to decide|(?:it is )?undecided) whether (?:the )?(?:(a repeat|repeat) )?$CHOICE_ACTION (?:should|must)\s+$CHOICE_ALTERNATIVES$""",
+    RegexOption.IGNORE_CASE,
+)
+private val unresolvedActionParameter = listOf(
+    """^we still need to define what (?:starts|triggers|ends) [^:.;!?]+ for $CHOICE_ACTION:\s+$CHOICE_ALTERNATIVES$""",
+    """^for $CHOICE_ACTION,\s+the open decision is the $CHOICE_PARAMETER:\s+$CHOICE_ALTERNATIVES$""",
+    """^(?:the )?(?:$CHOICE_WORD\s+){0,3}$CHOICE_PARAMETER for $CHOICE_ACTION(?:\s+[^:.;!?]+?)?\s+$OPEN_STATE:\s+$CHOICE_ALTERNATIVES$""",
+).map { Regex(it, RegexOption.IGNORE_CASE) }
+private val repeatActionQuestion = Regex(
+    """^(?:if|when)\s+$CHOICE_WORD(?:\s+$CHOICE_WORD){0,3}\s+$CHOICE_ACTION\s+again,\s+(?:should|must)\s+$CHOICE_ALTERNATIVES$""",
+    RegexOption.IGNORE_CASE,
+)
+private val actionName = Regex("""^[\p{L}\p{N}_-]+""")
+private val doubledGerundTail = Regex("""[bcdfghjklmnpqrstvwxyz][aeiou][bdgklmnprstz]$""")
+
+private fun matchesGerund(verb: String, name: String): Boolean =
+    name == "${verb}ing" ||
+        (verb.endsWith('e') && name == "${verb.dropLast(1)}ing") ||
+        (doubledGerundTail.containsMatchIn(verb) && name == "$verb${verb.last()}ing")
+
+private data class ChoiceSubject(val name: String, val repeatOnly: Boolean = false)
+
+private fun choiceSubject(quote: String): ChoiceSubject? {
+    unresolvedActionChoice.matchEntire(quote)?.let {
+        return ChoiceSubject(it.groupValues[2].lowercase(), repeatOnly = it.groups[1] != null)
+    }
+    unresolvedActionParameter.firstNotNullOfOrNull { it.matchEntire(quote) }?.let {
+        return ChoiceSubject(it.groupValues[1].lowercase())
+    }
+    return repeatActionQuestion.matchEntire(quote)?.let { ChoiceSubject(it.groupValues[1].lowercase(), repeatOnly = true) }
+}
+
+private fun ChoiceSubject.candidates(clauseIndex: Int, actions: List<IntakeActionCandidate>) =
+    actions.filter {
+        val verb = actionName.find(it.quote)?.value?.lowercase()
+        it.clauseIndex != clauseIndex && verb != null &&
+            (verb == name || matchesGerund(verb, name) || (repeatOnly && (name == "${verb}s" || name == "${verb}es"))) &&
+            uniqueSourceQuoteOffset(it.clauseQuote, it.quote, requireTokenEdges = true) == 0
+    }
+
+fun isExplicitSourceActionChoice(quote: String): Boolean = choiceSubject(quote) != null
+
+fun sourceActionPrerequisite(
+    quote: String,
+    clauseIndex: Int,
+    actions: List<IntakeActionCandidate>,
+    observationClauses: Set<Int>,
+): IntakeQuestionActionTargetCandidate? =
+    choiceSubject(quote)?.takeUnless { it.repeatOnly }
+        ?.candidates(clauseIndex, actions.filterNot { it.isNonProduct(observationClauses) })?.singleOrNull()
+        ?.let { IntakeQuestionActionTargetCandidate(it.passage, it.quote) }
+
+private val modelNameBoundary = Regex("""[^\p{L}\p{N}]+|(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})""")
+
+private fun modelIdentityReviews(models: List<IntakeDataModelCandidate>): List<IntakeRelationshipReview> {
+    val byTerm = linkedMapOf<String, MutableList<IntakeDataModelCandidate>>()
+    for (model in models) {
+        for (term in model.name.split(modelNameBoundary).map { it.lowercase() }.distinct()) {
+            if (term.isNotEmpty()) byTerm.getOrPut(term) { mutableListOf() }.add(model)
+        }
+    }
+    return byTerm.mapNotNull { (term, candidates) ->
+        if (candidates.size < 2) return@mapNotNull null
+        val anchor = candidates.firstOrNull {
+            uniqueSourceQuoteOffset(it.quote.lowercase(), term, requireTokenEdges = true) != null
+        } ?: return@mapNotNull null
+        IntakeRelationshipReview(IntakeRelationshipKind.MODEL_IDENTITY, anchor.passage, anchor.clauseIndex,
+            anchor.quote, anchor.messageReference, anchor.analysisReference,
+            basis = "Shared name term '$term': check for distinct entities, mentions or examples before requesting fields.",
+            modelTargets = candidates.map { IntakeQuestionModelTargetCandidate(it.passage, it.quote) })
+    }.distinctBy { it.modelTargets }
+}
 
 private fun intakeActionReview(
     passages: List<RequirementPassage>,
     actions: List<IntakeActionCandidate>,
-    questions: List<IntakeQuestionCandidate>,
+    candidateQuestions: List<IntakeQuestionCandidate>,
+    models: List<IntakeDataModelCandidate>,
+    answers: Map<String, String>,
+    relationshipReviews: List<IntakeRelationshipReview>,
+    observationClauses: Set<Int>,
+    reviewedSourceQuestions: Set<Int>,
 ): IntakeActionReview {
+    val identityReviews = modelIdentityReviews(models)
+    val pendingIdentity = identityReviews.flatMapTo(mutableSetOf()) { it.modelTargets }
+    val modelQuestions = models.filter { it.attributeState == IntakeDataModelAttributeState.UNSPECIFIED }.filterNot { model ->
+        candidateQuestions.any { question ->
+            question.modelTargets.any { it.passage == model.passage && it.modelQuote == model.quote }
+        }
+    }.map { model ->
+        IntakeQuestionCandidate(model.passage, model.clauseIndex, model.clauseQuote,
+            "Which attributes define a ${model.name}?", model.messageReference, model.analysisReference,
+            listOf(IntakeQuestionModelTargetCandidate(model.passage, model.quote)))
+    }
+    val objectLinkReviews = mutableMapOf<IntakeQuestionCandidate, String>()
+    val actionObjectQuestions = actions.flatMap { action ->
+        if (action.models.isNotEmpty()) emptyList() else action.qualifiers
+            .filter { it.relationship.equals("object of action", ignoreCase = true) }
+            .map { qualifier ->
+                val question = IntakeQuestionCandidate(
+                    passage = action.passage,
+                    clauseIndex = action.clauseIndex,
+                    quote = action.clauseQuote,
+                    question = "Which data model, if any, represents '${qualifier.quote}' for '${action.quote}', and what source defines it?",
+                    messageReference = action.messageReference,
+                    analysisReference = action.analysisReference,
+                    actionTargets = listOf(IntakeQuestionActionTargetCandidate(action.passage, action.quote)),
+                )
+                // A protected datum or an expected result alone does not establish a missing domain model.
+                if (action.clauseIndex in observationClauses && question !in candidateQuestions) {
+                    objectLinkReviews[question] =
+                        "Review whether '${qualifier.quote}' is a protected or expected value rather than a domain entity."
+                    return@map question
+                }
+                val objectOffset = uniqueSourceQuoteOffset(action.clauseQuote, qualifier.quote)
+                if (objectOffset != null && models.any { model ->
+                        model.passage == action.passage && model.clauseIndex == action.clauseIndex &&
+                            model.clauseQuote == action.clauseQuote &&
+                            uniqueSourceQuoteOffset(action.clauseQuote, model.quote, requireTokenEdges = true)?.let {
+                                it >= objectOffset && it + model.quote.length <= objectOffset + qualifier.quote.length
+                            } == true
+                    }) {
+                    // Keep the question reference stable for existing answers; investigate the link, not the user's intent.
+                    objectLinkReviews[question] =
+                        "Review the missing model link for '${qualifier.quote}' in '${action.quote}' against the declared models."
+                } else {
+                    objectLinkReviews[question] =
+                        "Review whether '${qualifier.quote}' needs a data model for '${action.quote}'. " +
+                            "An object label without a model link does not establish a prerequisite."
+                }
+                question
+            }
+    }
+    val questions = (candidateQuestions + modelQuestions + actionObjectQuestions).distinct()
+    val sourceQuestions = candidateQuestions.filter { it.openQuestionReviewReference == null }
+    val activeSourceQuestions = sourceQuestions.filterNot { it.clauseIndex in reviewedSourceQuestions }
+    val productActions = actions.filterNot { it.isNonProduct(observationClauses) }
+    val sourceChoices = activeSourceQuestions.mapNotNull { question ->
+        choiceSubject(question.quote)?.let { question to it }
+    }.toMap()
+    val choiceCandidates = activeSourceQuestions.associateWith { question ->
+        sourceChoices[question]?.candidates(question.clauseIndex, productActions).orEmpty()
+    }
+    val explicitChoices = choiceCandidates.mapNotNull { (question, candidates) ->
+        candidates.singleOrNull()?.takeIf { sourceChoices[question]?.repeatOnly == false }?.let { question to it }
+    }.toMap()
+    val advisory = ((objectLinkReviews.keys + modelQuestions.filter { it.modelTargets.single() in pendingIdentity }) -
+        candidateQuestions.toSet()) + (sourceQuestions - activeSourceQuestions.toSet())
+    val reviewActions = actions.map { action ->
+        action.copy(questions = (action.questions + questions.filter { question ->
+            question.actionTargets.any { it.passage == action.passage && it.actionQuote == action.quote }
+        }).distinct())
+    }
     fun sourceMatches(passageIndex: Int, quote: String, reference: String): Boolean {
         val passage = passages.getOrNull(passageIndex) ?: return false
         return passage.messageReference == reference && quote.isNotBlank() && quote in passage.text
     }
-    require(questions.distinct().size == questions.size && actions.distinct().size == actions.size &&
+    fun resolves(target: IntakeQuestionActionTargetCandidate, analysis: String) =
+        actions.singleOrNull { it.passage == target.passage && it.quote == target.actionQuote }?.analysisReference == analysis
+    require(relationshipReviews.distinct().size == relationshipReviews.size && relationshipReviews.all { review ->
+        review.clauseIndex >= 0 && sourceMatches(review.passage, review.quote, review.messageReference) &&
+            review.actionTargets.all { resolves(it, review.analysisReference) }
+    } && questions.distinct().size == questions.size && actions.distinct().size == actions.size &&
+        models.distinct().size == models.size &&
+        models.map { it.passage to it.quote }.distinct().size == models.size &&
         questions.all { sourceMatches(it.passage, it.quote, it.messageReference) &&
-            it.clauseIndex >= 0 && it.question.isNotBlank() && it.analysisReference.isNotBlank() } &&
+            it.clauseIndex >= 0 && it.question.isNotBlank() && it.analysisReference.isNotBlank() &&
+            it.modelTargets.distinct().size == it.modelTargets.size &&
+            it.actionTargets.distinct().size == it.actionTargets.size &&
+            it.modelTargets.all { link ->
+                models.singleOrNull { it.passage == link.passage && it.quote == link.modelQuote }
+                    ?.analysisReference == it.analysisReference
+            } &&
+            it.actionTargets.all { link -> resolves(link, it.analysisReference) } } &&
+        models.all { model ->
+            sourceMatches(model.passage, model.clauseQuote, model.messageReference) &&
+                uniqueSourceQuoteOffset(model.clauseQuote, model.quote) != null &&
+                model.name.isNotBlank() && model.name == model.name.trim() && model.name.length <= 120 &&
+                model.rationale.isNotBlank() && model.rationale.length <= 500 &&
+                model.clauseIndex >= 0 && model.analysisReference.isNotBlank() &&
+                model.attributes.size <= 8 &&
+                when (model.attributeState) {
+                    IntakeDataModelAttributeState.UNSPECIFIED, IntakeDataModelAttributeState.NONE_REQUIRED ->
+                        model.attributes.isEmpty()
+                    IntakeDataModelAttributeState.STATED -> model.attributes.isNotEmpty()
+                } &&
+                model.attributes.map { it.name.trim().lowercase() }.distinct().size == model.attributes.size &&
+                model.attributes.map { it.quote }.distinct().size == model.attributes.size &&
+                model.attributes.all { attribute ->
+                    attribute.name.isNotBlank() && attribute.name == attribute.name.trim() && attribute.name.length <= 120 &&
+                        uniqueSourceQuoteOffset(model.clauseQuote, attribute.quote) != null &&
+                        attribute.rationale.isNotBlank() && attribute.rationale.length <= 500
+                }
+        } &&
         actions.all { action ->
             sourceMatches(action.passage, action.clauseQuote, action.messageReference) &&
                 action.quote.isNotBlank() && action.quote in action.clauseQuote && action.analysisReference.isNotBlank() &&
                 action.clauseIndex >= 0 && action.actionIndex >= 0 &&
                 action.qualifiers.map { it.quote }.distinct().size == action.qualifiers.size &&
                 action.qualifiers.all { it.quote.isNotBlank() && it.quote in action.clauseQuote && it.relationship.isNotBlank() } &&
+                action.decisions.distinct().size == action.decisions.size &&
+                action.decisions.all { decision ->
+                    sourceMatches(decision.passage, decision.quote, decision.messageReference) &&
+                        decision.clauseIndex >= 0 && decision.relationship.isNotBlank() &&
+                        decision.analysisReference == action.analysisReference
+                } &&
+                action.models.distinct().size == action.models.size &&
+                action.models.map { it.passage to it.modelQuote }.distinct().size == action.models.size &&
+                action.models.all { link ->
+                    val target = models.singleOrNull { it.passage == link.passage && it.quote == link.modelQuote }
+                    target != null && link.relationship.isNotBlank() &&
+                        link.relationship == link.relationship.trim() && link.relationship.length <= 256 &&
+                        target.analysisReference == action.analysisReference
+                } &&
                 action.questions.distinct().size == action.questions.size && action.questions.all { it in questions &&
                     it.analysisReference == action.analysisReference }
         }) { "Action and question candidates must cite current user passages." }
@@ -275,22 +637,137 @@ private fun intakeActionReview(
     questions.forEachIndexed { index, question ->
         val order = index + 1
         dependencies[order] = emptyList()
+        val sourceIndexes = (listOf(question.passage) + question.modelTargets.map { it.passage } +
+            question.actionTargets.map { it.passage }).distinct()
+        val purpose = when {
+            question !in advisory -> question.question
+            question in objectLinkReviews -> objectLinkReviews.getValue(question)
+            question in sourceQuestions -> "Source question already reviewed: ${question.question}"
+            else -> "Review possible duplicate model declarations before asking: ${question.question}"
+        }
         requirements += AttentionRequirement(order, AttentionClaim(
             "requirement question", AttentionCondition.AVAILABLE, "question:$index",
             "candidate-answer-v1", question.analysisReference,
-        ), false, listOf(question.passage), question.question)
+        ), false, sourceIndexes, purpose)
     }
-    actions.forEachIndexed { index, action ->
+    val decisionLinks = reviewActions.flatMapIndexed { actionIndex, action ->
+        action.decisions.map { actionIndex to it }
+    }
+    decisionLinks.forEachIndexed { index, (actionIndex, decision) ->
         val order = questions.size + index + 1
-        dependencies[order] = action.questions.map { questions.indexOf(it) + 1 }
+        dependencies[order] = emptyList()
+        val action = reviewActions[actionIndex]
+        requirements += AttentionRequirement(order, AttentionClaim(
+            "candidate decision-action relation", AttentionCondition.APPLICABLE,
+            "decision:${decision.clauseIndex}->action:${action.actionIndex}",
+            "candidate-decision-link-v1", decision.analysisReference,
+        ), false, listOf(decision.passage, action.passage),
+            "${decision.relationship}: ${decision.quote} -> ${action.quote}")
+    }
+    val modelOrders = models.withIndex().associate { (index, model) ->
+        val order = questions.size + decisionLinks.size + index + 1
+        dependencies[order] = questions.mapIndexedNotNull { questionIndex, question ->
+            (questionIndex + 1).takeIf {
+                question.modelTargets.any { it.passage == model.passage && it.modelQuote == model.quote }
+            }
+        }
+        requirements += AttentionRequirement(order, AttentionClaim(
+            "candidate data model", AttentionCondition.APPLICABLE,
+            "model:${model.clauseIndex}:${model.quote}",
+            "candidate-domain-model-v1", model.analysisReference,
+        ), false, listOf(model.passage), "${model.name}: ${model.rationale}")
+        (model.passage to model.quote) to order
+    }
+    val modelLinks = reviewActions.flatMapIndexed { actionIndex, action ->
+        action.models.map { actionIndex to it }
+    }
+    modelLinks.forEachIndexed { index, (actionIndex, link) ->
+        val order = questions.size + decisionLinks.size + models.size + index + 1
+        val action = reviewActions[actionIndex]
+        val model = models.single { it.passage == link.passage && it.quote == link.modelQuote }
+        dependencies[order] = listOf(modelOrders.getValue(link.passage to link.modelQuote))
+        requirements += AttentionRequirement(order, AttentionClaim(
+            "candidate action-model relation", AttentionCondition.APPLICABLE,
+            "action:${action.actionIndex}->model:${model.clauseIndex}",
+            "candidate-action-model-v1", model.analysisReference,
+        ), false, listOf(action.passage, model.passage),
+            "${link.relationship}: ${action.quote} -> ${model.name} (${model.quote})")
+    }
+    reviewActions.forEachIndexed { index, action ->
+        val order = questions.size + decisionLinks.size + models.size + modelLinks.size + index + 1
+        val questionOrders = if (action.isNonProduct(observationClauses)) emptyList() else
+            (action.questions.filter { it.openQuestionReviewReference != null } +
+                explicitChoices.filterValues { it == actions[index] }.keys).distinct().map { questions.indexOf(it) + 1 }
+        val decisionOrders = decisionLinks.mapIndexedNotNull { linkIndex, link ->
+            (questions.size + linkIndex + 1).takeIf { link.first == index }
+        }
+        val modelLinkOrders = modelLinks.mapIndexedNotNull { linkIndex, link ->
+            (questions.size + decisionLinks.size + models.size + linkIndex + 1).takeIf { link.first == index }
+        }
+        dependencies[order] = questionOrders + decisionOrders + modelLinkOrders
         requirements += AttentionRequirement(order, AttentionClaim(
             "candidate action", AttentionCondition.APPLICABLE, "action:$index",
             "candidate-action-v1", action.analysisReference,
         ), false, listOf(action.passage), action.quote)
     }
-    if (dependencies.isEmpty()) return IntakeActionReview(actions, questions, emptyList(), null)
-    val evaluation = AttentionDependencyGraph(dependencies, requirements).evaluate(emptyList())
-    return IntakeActionReview(actions, questions, evaluation.project(dependencies.keys), evaluation.nextObjective())
+    if (dependencies.isEmpty()) return IntakeActionReview(reviewActions, questions, emptyList(), null, models,
+        relationshipReviews = relationshipReviews)
+    val firstActionOrder = dependencies.size - reviewActions.size + 1
+    val questionWork = questions.mapIndexed { index, question ->
+        val affected = mutableSetOf(index + 1)
+        dependencies.forEach { (order, parents) ->
+            // Model applicability needs review, but only a direct question can suspend draft action refinement.
+            if (order >= firstActionOrder) {
+                if (index + 1 in parents) affected.add(order)
+            } else if (parents.any { it in affected }) affected.add(order)
+        }
+        IntakeQuestionWork(question, affected.toList(), answers[question.reference()],
+            requiresUserInput = question !in advisory,
+            sourceActionTarget = explicitChoices[question]?.let { IntakeQuestionActionTargetCandidate(it.passage, it.quote) },
+            actionBlocks = reviewActions.mapIndexedNotNull { actionIndex, action ->
+                if (firstActionOrder + actionIndex !in affected) return@mapIndexedNotNull null
+                val evidence = if (question in explicitChoices) IntakeActionBlockEvidence.SOURCE else IntakeActionBlockEvidence.HUMAN_REVIEW
+                val basis = when (evidence) {
+                    IntakeActionBlockEvidence.SOURCE -> "The source leaves which behavior this named action should perform unresolved."
+                    IntakeActionBlockEvidence.HUMAN_REVIEW -> "A human review confirmed this answer is needed for the action."
+                }
+                IntakeActionBlock(IntakeQuestionActionTargetCandidate(action.passage, action.quote), action.clauseQuote, basis, evidence)
+            })
+    }
+    val observations = questionWork.mapIndexedNotNull { index, work ->
+        // Only the availability of an answer is supported; its interpretation is still a candidate.
+        work.answerReference?.let {
+            AttentionEvidence(requirements[index].claim, AttentionFact(AttentionEvidenceKind.LOCAL, it, CapabilityDecision.SUPPORTED))
+        }
+    }
+    val evaluation = AttentionDependencyGraph(dependencies, requirements).evaluate(observations)
+    val next = questionWork.withIndex().firstOrNull {
+        it.value.requiresUserInput && it.value.answerReference == null
+    }?.let { (index, work) ->
+        AttentionObjective(AttentionDecision.OWNER_REVIEW, requirements[index], emptyList(), work.suspendedOrders,
+            DependencyAction.OWNER_REVIEW)
+    } ?: evaluation.nextObjective()
+    val questionReviews = choiceCandidates.mapNotNull { (question, candidates) ->
+        if (question.reference() in answers) return@mapNotNull null
+        val supported = explicitChoices[question]?.let { IntakeQuestionActionTargetCandidate(it.passage, it.quote) }
+        val proposed = question.actionTargets.filterNot { it == supported }
+        val reviewTargets = candidates.takeIf { sourceChoices[question]?.repeatOnly == true || it.size > 1 }.orEmpty().map {
+            IntakeQuestionActionTargetCandidate(it.passage, it.quote)
+        }
+        val basis = when {
+            reviewTargets.size > 1 -> "The choice names multiple declared actions; review which one it changes."
+            reviewTargets.isNotEmpty() -> "The choice applies to a narrower case; review whether it is needed to refine the action."
+            proposed.isNotEmpty() -> "The model proposed this link, but the source does not establish that the answer is needed for the action."
+            supported == null && question.modelTargets.isEmpty() && (actions.isNotEmpty() || models.isNotEmpty()) ->
+                "Review whether an exact declared action or model depends on this answer."
+            else -> return@mapNotNull null
+        }
+        IntakeRelationshipReview(IntakeRelationshipKind.QUESTION_TARGET, question.passage, question.clauseIndex,
+            question.quote, question.messageReference, question.analysisReference, basis = basis,
+            actionTargets = (reviewTargets + proposed).distinct())
+    }
+    return IntakeActionReview(reviewActions, questions, evaluation.project(dependencies.keys), next, models, questionWork,
+        relationshipReviews + questionReviews + identityReviews, observationClauses)
 }
 
 /** A receipt establishes only that a passage was classified, not that the interpretation is correct. */
@@ -304,6 +781,13 @@ fun requirementAttention(
     conceptCandidates: List<IntakeConceptCandidate> = emptyList(),
     actionCandidates: List<IntakeActionCandidate>? = null,
     questionCandidates: List<IntakeQuestionCandidate> = emptyList(),
+    modelCandidates: List<IntakeDataModelCandidate> = emptyList(),
+    capabilityContext: List<AttentionDependency> = emptyList(),
+    answers: Map<String, String> = emptyMap(),
+    receiptCoversCurrentSources: Boolean = true,
+    relationshipReviews: List<IntakeRelationshipReview> = emptyList(),
+    observationClauses: Set<Int> = emptySet(),
+    reviewedSourceQuestions: Set<Int> = emptySet(),
 ): RequirementAttention {
     require((baselineReference != null) == baselinePractices.isNotEmpty()) {
         "Baseline practices require a reference."
@@ -332,8 +816,9 @@ fun requirementAttention(
     }
     val observations = requirements.map { requirement ->
         val passage = passages[requirement.criterionIndexes.single()]
-        AttentionEvidence(requirement.claim, AttentionFact(AttentionEvidenceKind.LOCAL, receipt ?: passage.messageReference,
-            if (receipt == null) CapabilityDecision.UNRESOLVED else CapabilityDecision.SUPPORTED))
+        val covered = receipt?.takeIf { receiptCoversCurrentSources }
+        AttentionEvidence(requirement.claim, AttentionFact(AttentionEvidenceKind.LOCAL, covered ?: passage.messageReference,
+            if (covered == null) CapabilityDecision.UNRESOLVED else CapabilityDecision.SUPPORTED))
     }
     val evaluation = AttentionDependencyGraph(mapOf(1 to emptyList(), 2 to listOf(1)), requirements + obligations)
         .evaluate(observations)
@@ -360,13 +845,22 @@ fun requirementAttention(
             IntakeBaselineQuestion(practice, dependency, conceptCandidates.filter { practice.id in it.practiceIds })
         }
     }
-    require(actionCandidates != null || questionCandidates.isEmpty()) { "Question candidates require an action review." }
-    require(actionCandidates == null || (receipt != null &&
-        actionCandidates.all { it.analysisReference == receipt } && questionCandidates.all { it.analysisReference == receipt })) {
-        "Action and question candidates must cite the current analysis receipt."
+    require(actionCandidates != null || (questionCandidates.isEmpty() && modelCandidates.isEmpty() && relationshipReviews.isEmpty())) {
+        "Question and model candidates and relationship reviews require an action review."
     }
-    val actionReview = actionCandidates?.let { intakeActionReview(passages, it, questionCandidates) }
-    return RequirementAttention(passages, next, assignment, obligations, baselineReference, baselineQuestions, conceptCandidates, actionReview)
+    require(actionCandidates == null || (receipt != null &&
+        actionCandidates.all { it.analysisReference == receipt } && questionCandidates.all { it.analysisReference == receipt } &&
+        modelCandidates.all { it.analysisReference == receipt } && relationshipReviews.all { it.analysisReference == receipt })) {
+        "Intake candidates and relationship reviews must cite the current analysis receipt."
+    }
+    val actionReview = actionCandidates?.let {
+        intakeActionReview(passages, it, questionCandidates, modelCandidates, answers, relationshipReviews, observationClauses,
+            reviewedSourceQuestions)
+    }
+    val waiting = actionReview?.waitingForUser().orEmpty().isNotEmpty()
+    return RequirementAttention(passages, if (waiting) actionReview?.next else next, assignment.takeUnless { waiting },
+        obligations, baselineReference, baselineQuestions,
+        conceptCandidates, actionReview, capabilityContext)
 }
 
 @Serializable
@@ -410,9 +904,11 @@ fun ModelAssignment.considerIntakeConcepts(candidates: List<IntakeConceptCandida
     )
 
 fun ModelAssignment.considerIntakeActions(review: IntakeActionReview?): ModelAssignment =
-    if (review == null || (review.actions.isEmpty() && review.questions.isEmpty())) this else copy(
-        question = "$question Which source-linked actions need separate evidence, and which open questions affect them?",
-        constraint = "$constraint Action and question relationships are unverified candidates; do not resolve questions by assumption.",
+    if (review == null || (review.actions.isEmpty() && review.questions.isEmpty() && review.modelCandidates.isEmpty())) this else copy(
+        question = "$question Which source-linked actions need separate evidence, which domain models do they use, " +
+            "which decisions constrain them, and which open questions affect them?",
+        constraint = "$constraint Action, data-model, decision and question relationships are unverified candidates; " +
+            "do not resolve questions by assumption.",
     )
 
 fun verificationPlanningAssignment(

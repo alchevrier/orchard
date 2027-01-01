@@ -1,5 +1,7 @@
 package com.orchard.backend.pilot
 
+import com.orchard.backend.attention.IntakeQuestionReviewKind
+
 import com.orchard.backend.config.OrchardOperationMode
 import com.orchard.backend.conversation.CAPABILITY_CREATE_WORK_ITEM
 import com.orchard.backend.conversation.COMMAND_CORRELATED
@@ -9,9 +11,11 @@ import com.orchard.backend.conversation.ConversationCommandProposal
 import com.orchard.backend.conversation.ConversationCommandView
 import com.orchard.backend.conversation.ConversationProjection
 import com.orchard.backend.conversation.CreateWorkItemCapabilityPayload
+import com.orchard.backend.conversation.MESSAGE_INTENT_INTAKE_ANSWER
 import com.orchard.backend.conversation.MESSAGE_INTENT_PROJECT_PROPOSAL
 import com.orchard.backend.conversation.MESSAGE_INTENT_OBJECTIVE_REFINEMENT
 import com.orchard.backend.conversation.MESSAGE_INTENT_PROJECT_INTAKE
+import com.orchard.backend.conversation.MESSAGE_INTENT_SCOPED_INTAKE_REFINEMENT
 import com.orchard.backend.conversation.MESSAGE_ROLE_USER
 import com.orchard.backend.conversation.OBJECTIVE_CONTROL_ADMIT
 import com.orchard.backend.conversation.OBJECTIVE_READY
@@ -19,6 +23,7 @@ import com.orchard.backend.conversation.REQUIREMENT_ANALYSIS
 import com.orchard.backend.conversation.REQUIREMENT_ANALYSIS_FAILED
 import com.orchard.backend.conversation.canRefineIntake
 import com.orchard.backend.conversation.currentProjectProposal
+import com.orchard.backend.conversation.isScopedIntakeIntent
 import com.orchard.backend.conversation.notice
 import com.orchard.backend.conversation.pendingClarification
 import com.orchard.backend.workspace.ENTITY_PROJECT
@@ -92,6 +97,56 @@ internal fun compilePilotIntake(
     val analysis = conversation.activities.lastOrNull {
         it.authorityHash == objective.hash && it.authorityType in setOf(REQUIREMENT_ANALYSIS, REQUIREMENT_ANALYSIS_FAILED)
     }
+    val actionReview = conversation.requirementAttention?.actionReview
+    val waiting = actionReview?.waitingForUser().orEmpty()
+    val independentActions = actionReview?.refinableActions().orEmpty()
+    val reviews = actionReview?.relationshipReviews.orEmpty()
+    val linkReviewStatus = if (reviews.isEmpty()) null else {
+        val counts = reviews.groupingBy { it.kind }.eachCount().entries.joinToString { "${it.key}: ${it.value}" }
+        "Review candidate relationships ($counts). No links or model identities are inferred."
+    }
+    val openQuestions = conversation.requirementAttention?.let {
+        it.openQuestions + it.sourceQuestionReviews
+    }.orEmpty().filter { it.disposition == null }
+    val openQuestionStatus = if (openQuestions.isEmpty()) null else
+        "Questions awaiting review: ${openQuestions.size}. A proposed link alone does not block work."
+    val engineeringQuestions = conversation.requirementAttention?.engineeringQuestions.orEmpty()
+    val engineeringStatus = if (engineeringQuestions.isEmpty()) null else
+        "Nonblocking engineering review: " + engineeringQuestions.map { "${it.concern}: ${it.question}" }.distinct().joinToString(" ")
+    val openQuestionReviews = openQuestions.mapIndexed { index, question ->
+        PilotAction(
+            if (question.kind == IntakeQuestionReviewKind.OPEN) "review-intake-open-question-${index + 1}"
+            else "review-intake-source-question-${question.clauseIndex + 1}", "POST",
+            "/api/conversation-objectives/${objective.objectiveId}/open-question-review", "HUMAN_AUTHORITY",
+            "Review '${question.question}' against current source. Choose OPTIONAL, ANSWERED_FROM_SOURCE with a pinned " +
+                "sourceAnswer, or CONFIRMED_GAP with exact affectedActions.",
+            buildJsonObject {
+                put("expectedObjectiveHash", objective.hash)
+                put("review", buildJsonObject {
+                    put("analysisReference", question.analysisReference)
+                    put("clauseIndex", question.clauseIndex)
+                    put("questionIndex", question.questionIndex)
+                    if (question.kind != IntakeQuestionReviewKind.OPEN) {
+                        put("kind", question.kind.name)
+                    }
+                    put("actor", "HUMAN")
+                })
+            },
+            requiredInputs = listOf("review.disposition", "review.rationale"),
+        )
+    }
+    val nextQuestion = waiting.firstOrNull()
+    val clarificationStatus = when {
+        nextQuestion != null -> "User input needed: ${nextQuestion.question.question}" +
+            (if (nextQuestion.actionBlocks.isNotEmpty())
+                " Affected draft actions: ${nextQuestion.actionBlocks.joinToString { it.target.actionQuote }}." else "") +
+            if (independentActions.isEmpty()) "" else " Independent actions can still be refined."
+        actionReview?.questionWork.orEmpty().any { it.answerReference != null } ->
+            "The supplied answers still need review; they are not verification."
+        reviews.isNotEmpty() || openQuestions.isNotEmpty() -> null
+        analysis != null && actionReview != null -> "No additional source-grounded intake question is currently identified."
+        else -> null
+    }
     val recommended = if (conversation.requirementAttention?.assignment != null && analysis == null && clarification == null) {
         listOf(PilotAction(
             "analyze-intake-requirements", "POST", "/api/conversation-objectives/${objective.objectiveId}/requirements",
@@ -99,11 +154,35 @@ internal fun compilePilotIntake(
             buildJsonObject { put("expectedObjectiveHash", objective.hash) },
         ))
     } else emptyList()
+    fun feedbackAction(id: String, cost: String, reason: String, intent: String, target: String? = null) =
+        PilotAction(id, "POST", messagePath, cost, reason, buildJsonObject {
+            put("expectedSequence", sequence)
+            put("clientMessageId", "pilot-$id-$sequence")
+            put("objectiveId", objective.objectiveId)
+            put("expectedObjectiveHash", objective.hash)
+            put("actor", "HUMAN")
+            put("intent", intent)
+            target?.let { put("intakeTarget", it) }
+        }, requiredInputs = listOf("content"))
+    val refinements = if (waiting.isEmpty()) {
+        listOf(feedbackAction("refine-intake-objective", "MODEL_CONVERSATION",
+            "Turn your feedback into a new revision of this objective, without admitting it.", MESSAGE_INTENT_OBJECTIVE_REFINEMENT))
+    } else {
+        waiting.mapIndexed { index, work ->
+            feedbackAction("answer-intake-question-${index + 1}", "HUMAN_AUTHORITY",
+                work.question.question, MESSAGE_INTENT_INTAKE_ANSWER, work.question.reference())
+        } + independentActions.mapIndexed { index, action ->
+            feedbackAction("refine-intake-action-${index + 1}", "HUMAN_AUTHORITY",
+                "Refine '${action.quote}' in the requirement '${action.clauseQuote}' without rewriting the rest of the proposal.",
+                MESSAGE_INTENT_SCOPED_INTAKE_REFINEMENT, action.reference())
+        }
+    }
     if (objective.canRefineIntake()) return decision(
         "ACTION_REQUIRED", listOfNotNull(
             recommended.firstOrNull()?.reason, analysis?.summary,
+            clarificationStatus, linkReviewStatus, openQuestionStatus, engineeringStatus,
             plan?.next?.requirement?.purpose, clarification?.summary,
-            "Submit feedback to refine the objective, or explicitly admit the unchanged revision.",
+            "Review the current revision before any admission.",
         ).joinToString(" ") + conversation.intakeReview?.notice().orEmpty(),
         *recommended.toTypedArray(),
         PilotAction(
@@ -117,19 +196,8 @@ internal fun compilePilotIntake(
                 put("actor", "HUMAN")
             },
         ),
-        PilotAction(
-            "refine-intake-objective", "POST", messagePath, "MODEL_CONVERSATION",
-            "Turn your feedback into a new revision of this objective, without admitting it.",
-            buildJsonObject {
-                put("expectedSequence", sequence)
-                put("clientMessageId", "pilot-intake-refinement-$sequence")
-                put("objectiveId", objective.objectiveId)
-                put("expectedObjectiveHash", objective.hash)
-                put("actor", "HUMAN")
-                put("intent", MESSAGE_INTENT_OBJECTIVE_REFINEMENT)
-            },
-            requiredInputs = listOf("content"),
-        ),
+        *openQuestionReviews.toTypedArray(),
+        *refinements.toTypedArray(),
     )
     val commands = conversation.commands.filter {
         it.proposal.mutation && it.proposal.objectiveId == objective.objectiveId &&
@@ -178,7 +246,8 @@ internal fun compilePilotIntake(
         )
     }
     if (conversation.messages.any {
-        it.objectiveId == objective.objectiveId && it.role == MESSAGE_ROLE_USER && it.intent != MESSAGE_INTENT_OBJECTIVE_REFINEMENT
+        it.objectiveId == objective.objectiveId && it.role == MESSAGE_ROLE_USER &&
+            it.intent != MESSAGE_INTENT_OBJECTIVE_REFINEMENT && !isScopedIntakeIntent(it.intent)
     }) {
         return decision("BLOCKED", "The project proposal was not produced or was rejected. Review the conversation; do not repeat it automatically.")
     }
